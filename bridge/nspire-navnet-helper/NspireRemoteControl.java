@@ -204,8 +204,8 @@ public final class NspireRemoteControl {
             if (command.equals("info")) return;
             if (command.equals("download") && args.length == 3) {
                 java.nio.file.Path destination = new File(args[2]).toPath();
-                if (!args[1].startsWith("/") || !destination.isAbsolute()) {
-                    throw new IllegalArgumentException("download requires absolute remote and local paths");
+                if (!destination.isAbsolute()) {
+                    throw new IllegalArgumentException("download requires an absolute local path (remote paths are relative to /documents)");
                 }
                 // CREATE_NEW reserves the output without replacing user data.
                 java.nio.file.Files.createFile(destination);

@@ -1,4 +1,4 @@
-/* NspireAI chat page for TI-Nspire CX II CAS 6.2.0.333 (Ndless OS id 46).
+/* NspireAI chat page for TI-Nspire CX II CAS 6.2.0.333 and 6.4.0.74 (Ndless OS ids 46, 49).
  *
  * The calculator is a thin terminal: the bridge host renders answers
  * (Markdown, LaTeX, CJK) and menus into grayscale images and keeps the
@@ -58,11 +58,44 @@
 #define OP_IME_PICK 22 /* page -> host: "letters<TAB>text<TAB>letters left" (learning) */
 #define OP_BYE 23      /* page -> host: the page is closing; send nothing for a while */
 
-/* ---- CX II CAS 6.2.0.333 private ABI (Ndless IDC map + disassembly) ---- */
+/* ---- CX II CAS private ABI (Ndless IDC map + disassembly) ----
+ * Nucleus TCC_Task_Sleep is not in the Ndless maps.  6.2.0.333: found by hand
+ * (docs/test-status.md, 2026-09-29).  6.4.0.74: identified in an osdump taken
+ * from the handheld on 2026-10-23 (scripts/analyze-osdump.py: called by
+ * usbd_delay_ms, Check_Stack/Protect, suspend(current, NU_SLEEP_SUSPEND),
+ * tail call to Unprotect; TCC_Suspend_Task and TCC_Resume_Task follow).
+ * Before the page calls it, sleep_fn_ok() compares the code there with the
+ * prologue seen in that dump, so an unexpected OS image fails safely. */
 typedef void (*tcc_task_sleep_t)(unsigned ticks);
 extern unsigned int nl_osid(void); /* Ndless ext syscall, not in SDK headers */
 #define CX2_CAS_6_2_0_333_OSID 46u
-#define TCC_TASK_SLEEP ((tcc_task_sleep_t)(uintptr_t)0x1042A1C4u)
+#define CX2_CAS_6_4_0_74_OSID 49u
+static tcc_task_sleep_t tcc_task_sleep;
+#define TCC_TASK_SLEEP(ticks) tcc_task_sleep(ticks)
+
+static int sleep_fn_ok(uintptr_t addr) {
+    static const uint32_t prologue[] = {
+        0xE92D4010u, /* push {r4, lr} */
+        0xE24DD008u, /* sub sp, sp, #8 */
+        0xE1A04000u, /* mov r4, r0 (ticks) */
+    };
+    const volatile uint32_t *code = (const volatile uint32_t *)addr;
+    for (unsigned i = 0; i < sizeof(prologue) / sizeof(prologue[0]); ++i)
+        if (code[i] != prologue[i]) return 0;
+    return code[9] == 0xE3A01002u; /* mov r1, #2 (NU_SLEEP_SUSPEND) */
+}
+
+static int resolve_os_abi(void) {
+    uintptr_t sleep;
+    switch (nl_osid()) {
+    case CX2_CAS_6_2_0_333_OSID: sleep = 0x1042A1C4u; break;
+    case CX2_CAS_6_4_0_74_OSID: sleep = 0x1042A28Cu; break;
+    default: return 0;
+    }
+    if (!sleep_fn_ok(sleep)) return 0;
+    tcc_task_sleep = (tcc_task_sleep_t)sleep;
+    return 1;
+}
 #define TICKS_PER_FRAME 3 /* 100 ticks/s -> ~30 ms */
 
 /* PL190-style interrupt controller: +0 read/enable, +4 disable. */
@@ -1859,8 +1892,8 @@ static void lut_init(void) {
 }
 
 int main(void) {
-    if (nl_osid() != CX2_CAS_6_2_0_333_OSID)
-        return fail("This build needs a TI-Nspire CX II CAS with OS 6.2.0.333.");
+    if (!resolve_os_abi())
+        return fail("This build needs a TI-Nspire CX II CAS with OS 6.2.0.333 or 6.4.0.74.");
     back = malloc(W * H * 2);
     rx_buf = malloc(RX_CAP);
     rx_frame = malloc(RX_FRAME_CAP);
