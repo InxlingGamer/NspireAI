@@ -295,5 +295,97 @@ class WindowsEntrypointTests(unittest.TestCase):
         self.assertEqual([d['product'] for d in report['other_ti_devices']], [0xACE1])
 
 
+class ServerWatchTests(unittest.TestCase):
+    def row(self, pid=2, parent=99):
+        return {"ProcessId": pid, "ParentProcessId": parent, "Name": "java.exe",
+                "CommandLine": "java " + winhost.SERVER,
+                "CreationDate": str(504911232000000120)}
+
+    def test_descendant_preferred_shared_only_when_unambiguous(self):
+        shared = self.row(1, 0)
+        child = self.row(2, 50)
+        middle = {"ProcessId": 50, "ParentProcessId": 99}
+        self.assertIs(winhost.find_server([shared, child, middle], 99, {1}, shared=True), child)
+        self.assertIsNone(winhost.find_server([shared], 99, {1}))
+        self.assertIs(winhost.find_server([shared], 99, {1}, shared=True), shared)
+        self.assertIsNone(winhost.find_server([shared, self.row(3, 88)], 99, {1}, shared=True))
+
+    def kernel(self, ticks=123):
+        kernel = Mock()
+        kernel.OpenProcess.return_value = 987
+        def times(handle, created, *args):
+            created._obj.dwLowDateTime = ticks
+            created._obj.dwHighDateTime = 0
+            return True
+        kernel.GetProcessTimes.side_effect = times
+        kernel.WaitForSingleObject.return_value = 0
+        return kernel
+
+    def test_native_handle_wait_checks_identity_and_closes(self):
+        kernel = self.kernel()
+        self.assertTrue(winhost.wait_server_exit(self.row(), threading.Event(), kernel))
+        kernel.OpenProcess.assert_called_once_with(0x101000, False, 2)
+        kernel.WaitForSingleObject.assert_called_once_with(987, 500)
+        kernel.CloseHandle.assert_called_once_with(987)
+
+    def test_pid_reuse_never_waits_on_new_process(self):
+        kernel = self.kernel(ticks=456)
+        self.assertTrue(winhost.wait_server_exit(self.row(), threading.Event(), kernel))
+        kernel.WaitForSingleObject.assert_not_called()
+        kernel.CloseHandle.assert_called_once()
+
+    def test_native_wait_cancellation_and_failure_close_handle(self):
+        kernel = self.kernel()
+        cancel = threading.Event()
+        kernel.WaitForSingleObject.side_effect = lambda *args: cancel.set() or 258
+        self.assertFalse(winhost.wait_server_exit(self.row(), cancel, kernel))
+        kernel.CloseHandle.assert_called_once()
+        kernel = self.kernel()
+        kernel.GetProcessTimes.side_effect = OSError("fake failure")
+        with self.assertRaises(OSError):
+            winhost.wait_server_exit(self.row(), threading.Event(), kernel)
+        kernel.CloseHandle.assert_called_once()
+
+    def test_discovery_slow_poll_then_single_native_wait(self):
+        owner, cancel, exited = Mock(before=set()), Mock(), Mock()
+        cancel.is_set.return_value = False
+        cancel.wait.return_value = False
+        row = self.row()
+        with patch.object(winhost, "processes", side_effect=[[], [], [], [row]]) as listing, patch.object(winhost, "wait_server_exit", return_value=True) as wait:
+            winhost.watch_server(owner, 99, cancel, exited, fast_polls=2)
+        self.assertEqual([c.args[0] for c in cancel.wait.call_args_list], [1, 1, 15])
+        self.assertEqual(listing.call_count, 4)
+        wait.assert_called_once_with(row, cancel)
+        exited.assert_called_once()
+
+    def test_discovery_failure_retries_and_cancel_suppresses_callback(self):
+        cancel, exited = Mock(), Mock()
+        cancel.is_set.side_effect = [False, False, True]
+        cancel.wait.return_value = False
+        with patch.object(winhost, "processes", side_effect=[OSError("fake CIM error"), [self.row()]]), patch.object(winhost, "wait_server_exit", return_value=True):
+            winhost.watch_server(Mock(before=set()), 99, cancel, exited)
+        cancel.wait.assert_called_once_with(1)
+        exited.assert_not_called()
+
+    def test_open_process_disappeared_or_access_denied(self):
+        kernel = self.kernel()
+        kernel.OpenProcess.return_value = 0
+        with patch.object(winhost.ctypes, "get_last_error", return_value=87):
+            self.assertTrue(winhost.wait_server_exit(self.row(), threading.Event(), kernel))
+        with patch.object(winhost.ctypes, "get_last_error", return_value=5):
+            with self.assertRaises(OSError):
+                winhost.wait_server_exit(self.row(), threading.Event(), kernel)
+        kernel.CloseHandle.assert_not_called()
+
+    def test_never_found_keeps_polling_until_cancel(self):
+        cancel = Mock()
+        cancel.is_set.return_value = False
+        cancel.wait.side_effect = [False, False, True]
+        with patch.object(winhost, "processes", return_value=[]), patch.object(winhost, "wait_server_exit") as wait:
+            winhost.watch_server(Mock(before=set()), 99, cancel, Mock(), fast_polls=1)
+        self.assertEqual(cancel.wait.call_count, 3)
+        wait.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

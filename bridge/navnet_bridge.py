@@ -68,11 +68,18 @@ class NavNetBridge:
             self.server_owner = ServerOwner()
         else:
             command, cwd = [helper, "--stdio"], None
-        self.process = subprocess.Popen(
-            command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            text=True, encoding="utf-8", bufsize=1,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
-        )
+        self.command, self.cwd = command, cwd
+        self._closing = threading.Event()
+        self._helper_lock = threading.RLock()
+        self._watch_cancel = threading.Event()
+        self._retired = None
+        self.helper_restarts = 0
+        self.helper_state = "running"
+        self.restart_delays = (10.0, 20.0, 40.0, 60.0)
+        self._failures = 0
+        self._restart_attempts = 0
+        self._started_at = time.monotonic()
+        self.process = self._spawn_helper()
         self.processed: set[tuple[int, int]] = set()
         self.canceled: set[tuple[int, int]] = set()
         self.conversation_id: Optional[int] = None
@@ -100,25 +107,126 @@ class NavNetBridge:
         self.dump_waiters: dict[int, tuple[threading.Event, list]] = {}
         self.control = None
 
+    def _spawn_helper(self):
+        return subprocess.Popen(
+            self.command, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
+        )
+
     def send(self, frame: bytes) -> None:
-        if not hasattr(self, "send_lock"):
-            self.send_lock = threading.Lock()
-        if self.process.stdin is None:
-            raise RuntimeError("helper stdin is closed")
-        with self.send_lock:
-            self.process.stdin.write("SEND " + frame.hex() + "\n")
-            self.process.stdin.flush()
+        self.helper_command("SEND " + frame.hex())
 
     def helper_command(self, line: str) -> None:
-        """A control line for the Java helper (see NspireNavnetHelper)."""
+        """Drop commands while the helper link is unavailable."""
         if not hasattr(self, "send_lock"):
             self.send_lock = threading.Lock()
-        process = getattr(self, "process", None)
-        if process is None or process.stdin is None:
-            return
         with self.send_lock:
-            process.stdin.write(line + "\n")
-            process.stdin.flush()
+            process = getattr(self, "process", None)
+            if (getattr(self, "_closed", False) or
+                    getattr(self, "helper_state", "running") != "running" or
+                    process is None or process.stdin is None):
+                print("helper unavailable; dropping command", file=sys.stderr, flush=True)
+                return
+            try:
+                process.stdin.write(line + "\n")
+                process.stdin.flush()
+            except (OSError, ValueError):
+                print("helper pipe closed; dropping command", file=sys.stderr, flush=True)
+
+    def _stop_helper(self, process) -> None:
+        # A write stuck on a full pipe (helper hung) holds send_lock; then
+        # skip the polite EOF and terminate below instead of waiting forever.
+        if self.send_lock.acquire(timeout=2):
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.send_lock.release()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+
+    def _retire_helper(self, process) -> None:
+        if self._retired is process:
+            return
+        self._watch_cancel.set()
+        self._stop_helper(process)
+        if self.server_owner is not None:
+            self.server_owner.cleanup(process.pid)
+        self._retired = process
+        if process.stdout is not None:
+            process.stdout.close()
+
+    def _server_exited(self, process) -> None:
+        with self._helper_lock:
+            if self._closing.is_set() or self.process is not process or self._watch_cancel.is_set():
+                return
+            print("TI NavNet server exited; restarting helper", file=sys.stderr, flush=True)
+            self.helper_state = "restarting"
+            # Unblock the stdout reader; it owns cleanup and the restart loop.
+            self._stop_helper(process)
+
+    def _watch_helper(self, process) -> None:
+        if self.server_owner is None:
+            return
+        from .winhost import watch_server
+        threading.Thread(target=watch_server,
+                         args=(self.server_owner, process.pid, self._watch_cancel,
+                               lambda: self._server_exited(process)),
+                         name="nspire-server-watch", daemon=True).start()
+
+    def _restart_helper(self, process) -> bool:
+        with self._helper_lock:
+            if self._closing.is_set():
+                return False
+            self.helper_state = "restarting"
+            if time.monotonic() - self._started_at >= 300:
+                self._failures = 0
+            self.page_conversation = None
+            self.fragments = FragmentReassembler()
+        while not self._closing.is_set():
+            retired = False
+            try:
+                with self._helper_lock:
+                    if self._closing.is_set():
+                        return False
+                    self._retire_helper(process)
+                    retired = True
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"helper cleanup waiting: {exc}", file=sys.stderr, flush=True)
+            delay = self.restart_delays[min(self._failures, len(self.restart_delays) - 1)]
+            self._failures += 1
+            self._restart_attempts += 1
+            print(f"helper restart attempt {self._restart_attempts}: waiting {delay:g} s", file=sys.stderr, flush=True)
+            if self._closing.wait(delay):
+                return False
+            if not retired:
+                continue
+            try:
+                if self.server_owner is not None:
+                    from .winhost import require_student_closed
+                    require_student_closed()
+                with self._helper_lock:
+                    if self._closing.is_set():
+                        return False
+                    self.process = self._spawn_helper()
+                    self.helper_restarts += 1
+                    self._started_at = time.monotonic()
+                    self._watch_cancel = threading.Event()
+                    self.helper_state = "running"
+                    return True
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                print(f"helper restart waiting: {exc}", file=sys.stderr, flush=True)
+        return False
 
     def send_message(self, opcode: int, request_id: int, conversation_id: int, payload: bytes) -> None:
         # One logical message at a time: the page reassembles fragments in a
@@ -142,44 +250,64 @@ class NavNetBridge:
         service_id = os.environ.get("NSPIRE_SERVICE_ID", "0x5001")
         print(f"navnet bridge starting: service={service_id}; waiting for helper and calculator", flush=True)
         try:
-            for line in self.process.stdout:
-                line = line.strip()
-                if not line:
-                    continue
-                if not line.startswith("RX "):
-                    # Preserve helper lifecycle diagnostics. Previously these
-                    # were silently discarded, making READY/CONNECTED impossible
-                    # to distinguish from a dead USB path.
-                    print("helper: " + line, file=sys.stderr, flush=True)
-                    continue
+            while not self._closing.is_set():
+                process = self.process
+                self._watch_helper(process)
                 try:
-                    frame = bytes.fromhex(line[3:])
-                    opcode, request_id, conversation_id, payload = decode(frame)
-                    # PING/PONG now flow every second as keepalive; only log
-                    # frames that carry chat traffic.
-                    if opcode == OP_PONG:
-                        # Page telemetry rides on the PONG payload; it
-                        # arrives with every keepalive, so keep only the
-                        # latest (shown by the control "status" command).
-                        self.telemetry = payload.decode("ascii", "replace")
-                        now = time.monotonic()
-                        # A heartbeat line every 10 s shows in the log when
-                        # the page loop stopped, if it ever does.
-                        if now - getattr(self, "telemetry_logged", 0.0) >= 10.0:
-                            print(f"page {self.telemetry}", flush=True)
-                            self.telemetry_logged = now
-                        self.telemetry_at = now
-                    elif opcode not in (OP_PING, OP_FRAGMENT):
-                        extra = f" {payload.decode('ascii', 'replace')}" if opcode == 9 else ""
-                        print(f"RX opcode={opcode} request={request_id} conversation={conversation_id} bytes={len(payload)}{extra}", flush=True)
-                    self.handle_frame(frame)
-                except Exception as exc:
-                    print(f"navnet frame error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            return self.process.wait()
+                    self._read_helper(process)
+                except (OSError, ValueError):
+                    if not self._closing.is_set():
+                        raise
+                if not self._closing.is_set():
+                    if self.helper_state == "running":
+                        print("helper stdout ended; restarting helper", file=sys.stderr, flush=True)
+                    if not self._restart_helper(process):
+                        break
+            return 0
         finally:
             self.close()
 
+    def _read_helper(self, process) -> None:
+        for line in process.stdout:
+            if self._closing.is_set():
+                break
+            line = line.strip()
+            if line == "NODE 1":
+                self._failures = 0
+            if not line:
+                continue
+            if not line.startswith("RX "):
+                # Preserve helper lifecycle diagnostics. Previously these
+                # were silently discarded, making READY/CONNECTED impossible
+                # to distinguish from a dead USB path.
+                print("helper: " + line, file=sys.stderr, flush=True)
+                continue
+            try:
+                frame = bytes.fromhex(line[3:])
+                opcode, request_id, conversation_id, payload = decode(frame)
+                # PING/PONG now flow every second as keepalive; only log
+                # frames that carry chat traffic.
+                if opcode == OP_PONG:
+                    # Page telemetry rides on the PONG payload; it
+                    # arrives with every keepalive, so keep only the
+                    # latest (shown by the control "status" command).
+                    self.telemetry = payload.decode("ascii", "replace")
+                    now = time.monotonic()
+                    # A heartbeat line every 10 s shows in the log when
+                    # the page loop stopped, if it ever does.
+                    if now - getattr(self, "telemetry_logged", 0.0) >= 10.0:
+                        print(f"page {self.telemetry}", flush=True)
+                        self.telemetry_logged = now
+                    self.telemetry_at = now
+                elif opcode not in (OP_PING, OP_FRAGMENT):
+                    extra = f" {payload.decode('ascii', 'replace')}" if opcode == 9 else ""
+                    print(f"RX opcode={opcode} request={request_id} conversation={conversation_id} bytes={len(payload)}{extra}", flush=True)
+                self.handle_frame(frame)
+            except Exception as exc:
+                print(f"navnet frame error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+
     def close(self) -> None:
+        self._closing.set()
         with self._close_lock:
             self._close()
 
@@ -203,29 +331,11 @@ class NavNetBridge:
                     (path.parent / "bridge.token").unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            if self.process.stdin is not None:
-                self.process.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-        # Give the helper a moment to see EOF and run its own NavNet
-        # disconnect; a hard terminate can leave the calculator holding a
-        # half-open session until its liveness timeout.
-        try:
-            self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            pass
-        if self.process.poll() is None:
-            self.process.terminate()
-        try:
-            self.ui_executor.shutdown(wait=False, cancel_futures=True)
-            self.executor.shutdown(wait=True, cancel_futures=False)
-        finally:
-            if self.process.poll() is None:
-                self.process.kill()
-            self.process.wait()
-            if getattr(self, "server_owner", None) is not None:
-                self.server_owner.cleanup(self.process.pid)
+        with self._helper_lock:
+            self.helper_state = "restarting"
+            self._retire_helper(self.process)
+        self.ui_executor.shutdown(wait=False, cancel_futures=True)
+        self.executor.shutdown(wait=True, cancel_futures=False)
 
     def stop(self) -> None:
         """Clean shutdown entry point for embedders and console controls."""
@@ -420,7 +530,9 @@ class NavNetBridge:
                     "page": state == "open", "page_state": state,
                     "last_rx_age": now - self.last_rx_at if self.last_rx_at is not None else None,
                     "page_host": self.page_host is not None,
-                    "page_host_error": self.page_host_error}
+                    "page_host_error": self.page_host_error,
+                    "helper_restarts": getattr(self, "helper_restarts", 0),
+                    "helper_state": getattr(self, "helper_state", "running")}
         if command == "inject":
             self.inject(request.get("data", "").encode("latin-1"))
             return {"ok": True}

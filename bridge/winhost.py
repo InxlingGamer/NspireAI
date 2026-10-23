@@ -3,12 +3,15 @@
 No USB calls occur during discovery, compilation or process enumeration.
 """
 from __future__ import annotations
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 SERVER = "com.ti.eps.navnet.server.RemoteNavnetServer"
 STUDENT = "TI-Nspire CX CAS Student Software.exe"
@@ -125,3 +128,76 @@ class ServerOwner:
                 # Recheck identity in the same CIM operation that stops it.
                 created = str(p["CreationDate"]).replace("'", "''")
                 powershell_json(f"$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if ($p -and $p.CreationDate.ToUniversalTime().Ticks.ToString() -eq '{created}' -and $p.CommandLine -match '{re.escape(SERVER)}') {{ $result=Invoke-CimMethod -InputObject $p -MethodName Terminate; if ($result.ReturnValue -ne 0) {{ throw 'RemoteNavnetServer termination failed' }}; $deadline=(Get-Date).AddSeconds(3); do {{ $remaining=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; if (-not $remaining -or $remaining.CreationDate.ToUniversalTime().Ticks.ToString() -ne '{created}') {{ break }}; if ((Get-Date) -gt $deadline) {{ throw 'RemoteNavnetServer did not exit' }}; Start-Sleep -Milliseconds 100 }} while ($true) }}; '[]'")
+
+
+def find_server(rows, helper_pid, before, *, shared=False):
+    descendants = {helper_pid}
+    for _ in rows:
+        added = {p["ProcessId"] for p in rows if p.get("ParentProcessId") in descendants}
+        if added <= descendants:
+            break
+        descendants.update(added)
+    owned = [p for p in rows if is_server(p) and p["ProcessId"] in descendants]
+    if len(owned) == 1:
+        return owned[0]
+    servers = [p for p in rows if is_server(p)]
+    if shared and len(servers) == 1 and servers[0]["ProcessId"] in before:
+        return servers[0]
+    return None
+
+
+def wait_server_exit(row, cancel, kernel=None):
+    """Wait on one process identity, never on a potentially reused PID."""
+    kernel = kernel or ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+    kernel.GetProcessTimes.restype = wintypes.BOOL
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x00100000 | 0x1000, False, int(row["ProcessId"]))
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # The process disappeared between enumeration and open.
+            return True
+        raise ctypes.WinError(error)
+    try:
+        created, exited, system, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), ctypes.byref(exited),
+                                      ctypes.byref(system), ctypes.byref(user)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        # CIM uses .NET ticks since year 1 with microsecond precision;
+        # FILETIME starts at 1601 and retains the extra 100 ns digit.
+        if (ticks + 504911232000000000) // 10 != int(row["CreationDate"]) // 10:
+            return True
+        while not cancel.is_set():
+            result = kernel.WaitForSingleObject(handle, 500)
+            if result == 0:
+                return True
+            if result != 258:
+                raise ctypes.WinError(ctypes.get_last_error())
+        return False
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def watch_server(owner, helper_pid, cancel, on_exit, fast_polls=60,
+                 poll_seconds=1.0, slow_seconds=15.0):
+    polls = 0
+    while not cancel.is_set():
+        try:
+            row = find_server(processes(), helper_pid, owner.before, shared=polls >= fast_polls)
+            if row is not None:
+                if wait_server_exit(row, cancel) and not cancel.is_set():
+                    on_exit()
+                return
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"TI NavNet server watch waiting: {exc}", file=sys.stderr, flush=True)
+        polls += 1
+        if polls == fast_polls:
+            print("TI NavNet server not found; continuing slow discovery", file=sys.stderr, flush=True)
+        if cancel.wait(poll_seconds if polls <= fast_polls else slow_seconds):
+            return

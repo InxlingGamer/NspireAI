@@ -116,7 +116,10 @@ static int resolve_os_abi(void) {
  * when nothing has come back for a while. */
 #define IDLE_PING_SECONDS 5
 #define SESSION_DEAD_SECONDS 20
-/* Allow up to 90 s for a blocked read to return during exit measurement. */
+/* Allow up to 90 s for a blocked read to return on exit.  With the cable
+ * pulled or the PC's TI server dead it returned after 30-40 s; a read that
+ * never returns ends resident (reset needed) whatever the cap, so a margin
+ * costs nothing in the cases that do recover. */
 #define EXIT_WAIT_TICKS 9000
 /* 1 shows the exit diagnostics line (seconds, last read status, step) and
  * holds it briefly before returning to the OS. */

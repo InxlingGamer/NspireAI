@@ -5,6 +5,9 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import io
+import subprocess
+import time
 import unittest
 import threading
 from unittest.mock import Mock, patch
@@ -328,6 +331,7 @@ class PageStateTests(unittest.TestCase):
                     "ok": True, "telemetry": "", "telemetry_age": None,
                     "page": state == "open", "page_state": state, "last_rx_age": now,
                     "page_host": False, "page_host_error": None,
+                    "helper_restarts": 0, "helper_state": "running",
                 })
 
     def test_stop_refused_open_or_silent(self):
@@ -349,6 +353,181 @@ class PageStateTests(unittest.TestCase):
                 reply = self.bridge.control_command({"cmd": "stop", "force": force})
                 self.assertTrue(reply["ok"])
                 thread.return_value.start.assert_called_once()
+
+
+class HelperRecoveryTests(unittest.TestCase):
+    def helper(self, pid):
+        process = Mock(pid=pid, stdin=io.StringIO(), stdout=io.StringIO())
+        process.wait.return_value = 0
+        process.poll.return_value = 0
+        return process
+
+    def bridge(self):
+        self.old, self.new = self.helper(100), self.helper(200)
+        self.launch = patch("bridge.navnet_bridge.subprocess.Popen", return_value=self.old)
+        self.popen = self.launch.start()
+        self.addCleanup(self.launch.stop)
+        bridge = NavNetBridge("fake", "echo", "", None, 1)
+        self.addCleanup(bridge.close)
+        bridge.restart_delays = (0.001, 0.002, 0.004, 0.006)
+        self.popen.return_value = self.new
+        return bridge
+
+    def test_eof_restarts_and_reads_new_stdout(self):
+        bridge = self.bridge()
+        frame = encode(OP_PONG, 7, 1, b"PONG recovered")
+        self.new.stdout = io.StringIO("NODE 1\nRX " + frame.hex() + "\n")
+        bridge.handle_frame = Mock(side_effect=lambda frame: bridge.stop())
+        self.assertEqual(bridge.run(), 0)
+        bridge.handle_frame.assert_called_once_with(frame)
+        self.assertEqual(bridge.telemetry, "PONG recovered")
+        self.assertEqual(bridge.helper_restarts, 1)
+        self.assertTrue(self.old.stdin.closed)
+        self.assertTrue(self.new.stdin.closed)
+        self.assertEqual(self.popen.call_count, 2)
+
+    def test_server_exit_cleanup_state_and_stale_notification(self):
+        bridge = self.bridge()
+        owner = bridge.server_owner = Mock()
+        host = bridge.page_host = object()
+        bridge.page_lifecycle = "open"
+        bridge.last_rx_at = time.monotonic()
+        bridge.page_conversation = 42
+        fragments = bridge.fragments
+        bridge._server_exited(self.old)
+        self.assertTrue(self.old.stdin.closed)
+        with patch("bridge.winhost.require_student_closed") as check:
+            self.assertTrue(bridge._restart_helper(self.old))
+        owner.cleanup.assert_called_once_with(100)
+        check.assert_called_once()
+        self.assertIs(bridge.page_host, host)
+        self.assertIsNone(bridge.page_conversation)
+        self.assertIsNot(bridge.fragments, fragments)
+        self.assertEqual(bridge.page_lifecycle, "open")
+        self.assertEqual(bridge.page_state(bridge.last_rx_at + 7), "silent")
+        self.assertEqual(bridge.helper_state, "running")
+        bridge._server_exited(self.old)
+        self.assertFalse(self.new.stdin.closed)
+
+    def test_backoff_sequence_and_both_resets(self):
+        bridge = self.bridge()
+        delays = []
+        with patch.object(bridge._closing, "wait", side_effect=lambda delay: delays.append(delay) or False):
+            for _ in range(6):
+                self.popen.return_value = self.helper(300 + len(delays))
+                bridge._restart_helper(bridge.process)
+            self.assertEqual(delays, [0.001, 0.002, 0.004, 0.006, 0.006, 0.006])
+            bridge._read_helper(Mock(stdout=io.StringIO("NODE 1\n")))
+            bridge._restart_helper(bridge.process)
+            self.assertEqual(delays[-1], 0.001)
+            bridge._failures = 10
+            bridge._started_at = time.monotonic() - 301
+            bridge._restart_helper(bridge.process)
+            self.assertEqual(delays[-1], 0.001)
+
+    def test_student_and_launch_failures_keep_retrying(self):
+        bridge = self.bridge()
+        bridge.server_owner = Mock()
+        self.popen.side_effect = [OSError("launch failed"), self.new]
+        with patch("bridge.winhost.require_student_closed", side_effect=[RuntimeError("Student Software"), None, None]) as check:
+            self.assertTrue(bridge._restart_helper(self.old))
+        self.assertEqual(check.call_count, 3)
+        self.assertEqual(bridge._failures, 3)
+        self.assertEqual(bridge.helper_restarts, 1)
+
+    def test_cleanup_failure_is_paced_and_retried_before_launch(self):
+        bridge = self.bridge()
+        bridge.server_owner = Mock()
+        bridge.server_owner.cleanup.side_effect = [RuntimeError("cleanup failed"), None]
+        with patch.object(bridge._closing, "wait", return_value=False) as wait, patch("bridge.winhost.require_student_closed"):
+            self.assertTrue(bridge._restart_helper(self.old))
+        self.assertEqual([c.args[0] for c in wait.call_args_list], [0.001, 0.002])
+        self.assertEqual(bridge.server_owner.cleanup.call_count, 2)
+        bridge.server_owner.cleanup.side_effect = None
+
+    def test_stop_interrupts_backoff_and_never_spawns(self):
+        bridge = self.bridge()
+        bridge.restart_delays = (60,)
+        waiting = threading.Event()
+        real_wait = bridge._closing.wait
+        def wait(delay):
+            waiting.set()
+            return real_wait(delay)
+        with patch.object(bridge._closing, "wait", side_effect=wait):
+            thread = threading.Thread(target=bridge._restart_helper, args=(self.old,))
+            thread.start()
+            self.assertTrue(waiting.wait(1))
+            started = time.monotonic()
+            bridge.stop()
+            thread.join(1)
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(self.popen.call_count, 1)
+        bridge._server_exited(self.old)
+        self.assertFalse(bridge._restart_helper(self.old))
+
+    def test_stop_during_student_check_prevents_launch(self):
+        bridge = self.bridge()
+        bridge.server_owner = Mock()
+        with patch("bridge.winhost.require_student_closed", side_effect=bridge.close):
+            self.assertFalse(bridge._restart_helper(self.old))
+        self.assertEqual(self.popen.call_count, 1)
+
+    def test_close_waits_for_launch_in_progress_and_reaps_new_helper(self):
+        bridge = self.bridge()
+        launching, release = threading.Event(), threading.Event()
+        def spawn():
+            launching.set()
+            self.assertTrue(release.wait(2))
+            return self.new
+        with patch.object(bridge, "_spawn_helper", side_effect=spawn):
+            restart = threading.Thread(target=bridge._restart_helper, args=(self.old,))
+            restart.start()
+            self.assertTrue(launching.wait(1))
+            close = threading.Thread(target=bridge.close)
+            close.start()
+            self.assertTrue(bridge._closing.wait(1))
+            release.set()
+            restart.join(1)
+            close.join(1)
+        self.assertFalse(restart.is_alive())
+        self.assertFalse(close.is_alive())
+        self.assertTrue(self.new.stdin.closed)
+        self.new.wait.assert_called()
+
+    def test_gap_and_closed_pipe_do_not_break_answer_worker(self):
+        bridge = self.bridge()
+        bridge.helper_state = "restarting"
+        self.assertEqual(bridge.control_command({"cmd": "status"})["helper_state"], "restarting")
+        bridge.conversation_id = 1
+        bridge.in_flight.add((1, 1))
+        bridge.executor.submit(bridge._answer, (1, 1), b"hello").result(1)
+        bridge.helper_command("IDLE 3000")
+        self.assertNotIn((1, 1), bridge.in_flight)
+        self.assertEqual(self.old.stdin.getvalue(), "")
+        self.old.stdin.close()
+        bridge.helper_state = "running"
+        bridge.executor.submit(bridge._answer, (1, 2), b"again").result(1)
+        status = bridge.control_command({"cmd": "status"})
+        self.assertEqual(status["helper_restarts"], 0)
+        self.assertEqual(status["helper_state"], "running")
+
+    def test_shutdown_waits_for_watchdog_then_escalates(self):
+        bridge = self.bridge()
+        self.old.wait.side_effect = [subprocess.TimeoutExpired("fake", 10),
+                                     subprocess.TimeoutExpired("fake", 3), 0]
+        bridge._stop_helper(self.old)
+        self.assertEqual([c.kwargs for c in self.old.wait.call_args_list],
+                         [{"timeout": 10}, {"timeout": 3}, {}])
+        self.old.terminate.assert_called_once()
+        self.old.kill.assert_called_once()
+        self.old.wait.side_effect = None
+
+    def test_non_java_has_no_server_watcher(self):
+        bridge = self.bridge()
+        with patch("bridge.navnet_bridge.threading.Thread") as thread:
+            bridge._watch_helper(self.old)
+        thread.assert_not_called()
 
 
 if __name__ == "__main__":

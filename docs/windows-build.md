@@ -85,6 +85,15 @@ Normal shutdown closes helper stdin, waits for Java, and then cleans up its
 server. Use Ctrl+C, Ctrl+Break, `pagectl.py stop`, or `NavNetBridge.stop()`;
 forcibly killing Python bypasses that cleanup.
 
+The bridge watches the Windows Java helper's RemoteNavnetServer process and
+restarts the helper if that server dies or helper stdout ends. After helper
+shutdown and owned-server cleanup it waits 10 s, backing off to 20, 40, then
+60 s on repeated failures (reset by `NODE 1` or five minutes of uptime).
+Student Software blocks each retry until it closes; stopping interrupts the
+wait. Status includes `helper_restarts` (successful replacement launches) and
+`helper_state` (`running` or `restarting`). Sessions and the page host survive;
+an open page becomes `silent` with age and only BYE reports it `closed`.
+
 Windows configuration and sessions use `%APPDATA%\NspireAI`, with
 `NSPIREAI_HOME` overriding the whole location. The env file defaults to
 `%APPDATA%\NspireAI\env` (`NSPIREAI_ENV` overrides it); it is parsed as

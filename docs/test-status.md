@@ -4239,3 +4239,17 @@ At the user's request the exit result line and its hold are disabled
 (`EXIT_REPORT 0`; set 1 to show the diagnostics again). Page build
 `9cf58831…` (alloc 50,112) is `84cb617f…` without that line; built, not yet
 on the handheld.
+
+## 2026-10-23: page `9cf58831…` (exit result line off) on the handheld
+
+Uploaded with sha readback (44,140 bytes, `9cf58831…` verified), echo bridge.
+One message answered, ~2 min idle (2 s keepalive), Esc: "Closing..." about
+2 s, no result line, document list; `page closed (BYE)` in the log. Reopened
+at once (HELLO `st=1;sr=1001`, no "NavNet busy"), Esc again: same, BYE logged.
+
+Exit wait decision: `EXIT_WAIT_TICKS` stays 90 s. Every measured failure
+(cable pulled, PC's TI server dead) had the read return within 30-40 s and
+then closed cleanly with the BYE gate; the cap only matters when the read
+never returns, which needs a reset whatever the wait. A shorter cap would
+turn a late (60-90 s) read into an avoidable reset to save 30 s of
+"Closing..." in a case that is already a failure.
