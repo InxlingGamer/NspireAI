@@ -6,12 +6,16 @@ uploads or downloads a TI document.
 """
 from __future__ import annotations
 
+from .hostconfig import default_home
+
 import argparse
 import json
 import os
 import signal
 import socket
 import socketserver
+import secrets
+import hmac
 import subprocess
 import sys
 import threading
@@ -52,12 +56,21 @@ class NavNetBridge:
         # Do that before opening the USB helper so a startup error cannot leave
         # a Java process holding the calculator interface.
         self.backend = make_backend(backend_name, model, os.environ.get("OPENAI_API_KEY"), base_url, timeout)
+        self.server_owner = None
+        if os.name == "nt" and helper == "java":
+            from .winhost import helper_command, require_student_closed, ServerOwner
+            require_student_closed()
+            os.environ.setdefault("NSPIRE_CLIENT_SERVICE_ID", "0x5001")
+            if os.environ["NSPIRE_CLIENT_SERVICE_ID"] != "0":
+                os.environ.setdefault("NSPIRE_NAVNET_INITIAL_READ_DELAY_MS", "0")
+            command, cwd = helper_command()
+            self.server_owner = ServerOwner()
+        else:
+            command, cwd = [helper, "--stdio"], None
         self.process = subprocess.Popen(
-            [helper, "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, encoding="utf-8", bufsize=1,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
         )
         self.processed: set[tuple[int, int]] = set()
         self.canceled: set[tuple[int, int]] = set()
@@ -69,6 +82,7 @@ class NavNetBridge:
         self.in_flight: set[tuple[int, int]] = set()
         self.backend_lock = threading.Lock()
         self._closed = False
+        self._close_lock = threading.Lock()
         # Protocol 2 (thin-terminal page).  Created on the first HELLO; when
         # the rendering modules are unavailable the page gets plain text.
         self.page_host = None
@@ -163,6 +177,10 @@ class NavNetBridge:
             self.close()
 
     def close(self) -> None:
+        with self._close_lock:
+            self._close()
+
+    def _close(self) -> None:
         """Stop the helper and model worker exactly once.
 
         The bridge is normally stopped with Ctrl-C or SIGTERM from a shell
@@ -174,9 +192,12 @@ class NavNetBridge:
         self._closed = True
         if self.control is not None:
             server, path = self.control
-            threading.Thread(target=server.shutdown, daemon=True).start()
+            server.shutdown()
+            server.server_close()
             try:
                 path.unlink()
+                if getattr(self, "control_tcp", False):
+                    (path.parent / "bridge.token").unlink(missing_ok=True)
             except OSError:
                 pass
         try:
@@ -200,6 +221,12 @@ class NavNetBridge:
             if self.process.poll() is None:
                 self.process.kill()
             self.process.wait()
+            if getattr(self, "server_owner", None) is not None:
+                self.server_owner.cleanup(self.process.pid)
+
+    def stop(self) -> None:
+        """Clean shutdown entry point for embedders and console controls."""
+        self.close()
 
     def handle_frame(self, frame: bytes) -> None:
         """Decode one calculator frame and dispatch complete logical messages."""
@@ -363,6 +390,9 @@ class NavNetBridge:
 
     def control_command(self, request: dict) -> dict:
         command = request.get("cmd")
+        if command == "stop":
+            threading.Thread(target=self.stop, name="nspire-stop", daemon=True).start()
+            return {"ok": True}
         if command == "status":
             age = time.monotonic() - self.telemetry_at if self.telemetry_at else None
             return {"ok": True, "telemetry": self.telemetry, "telemetry_age": age,
@@ -393,25 +423,44 @@ class NavNetBridge:
             return {"ok": True, "bytes": len(payload), "seconds": time.monotonic() - started}
         return {"ok": False, "error": f"unknown command {command!r}"}
 
-    def start_control(self, path: Path) -> None:
+    def start_control(self, path: Path, *, tcp: Optional[bool] = None) -> None:
         bridge = self
+        tcp = os.name == "nt" if tcp is None else tcp
+        token = secrets.token_hex(32) if tcp else None
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                line = self.rfile.readline()
+                self.request.settimeout(5)
                 try:
-                    reply = bridge.control_command(json.loads(line))
+                    request = json.loads(self.rfile.readline(1048576))
+                    supplied = request.pop("token", "")
+                    if tcp and (not isinstance(supplied, str) or not hmac.compare_digest(supplied, token)):
+                        reply = {"ok": False, "error": "invalid control token"}
+                    else:
+                        reply = bridge.control_command(request)
                 except Exception as exc:
                     reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
 
         path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
-        server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
-        server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, name="nspire-control", daemon=True).start()
-        self.control = (server, path)
+        if tcp:
+            server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            path = path.parent / "bridge.port"
+        else:
+            path.unlink(missing_ok=True)
+            server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
+        try:
+            if tcp:
+                # Publish port last; the launcher holds the instance lock.
+                (path.parent / "bridge.token").write_text(token, encoding="ascii")
+                path.write_text(str(server.server_address[1]), encoding="ascii")
+            server.daemon_threads = True
+            self.control_tcp = tcp
+            self.control = (server, path)
+            threading.Thread(target=server.serve_forever, name="nspire-control", daemon=True).start()
+        except BaseException:
+            server.server_close()
+            raise
 
     def _reset_backend(self, reset) -> None:
         # Run after earlier answers, without blocking the USB receive loop.
@@ -449,7 +498,7 @@ class NavNetBridge:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Persistent Ndless NavNet AI bridge")
-    parser.add_argument("--helper", default=os.environ.get("NSPIRE_USB_HELPER", "bridge/nspire-helper/target/debug/nspireai-usb-helper"))
+    parser.add_argument("--helper", default=os.environ.get("NSPIRE_USB_HELPER", ("java" if os.name == "nt" else "bridge/nspire-helper/target/debug/nspireai-usb-helper")))
     parser.add_argument("--backend", choices=("echo", "openai", "deepseek"), default="echo")
     parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5"))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
@@ -459,20 +508,38 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv or sys.argv[1:])
-    bridge = NavNetBridge(args.helper, args.backend, args.model, args.base_url, args.api_timeout)
-    # matplotlib scans the system fonts on first use (many seconds); do it
-    # now, off the request path, so the first answer is not delayed.
-    threading.Thread(target=bridge._page_host, name="nspire-warmup", daemon=True).start()
-    home = Path(os.environ.get("NSPIREAI_HOME", str(Path.home() / ".config" / "nspireai")))
+    from .hostlock import InstanceLock
+    home = default_home()
     try:
+        lock = InstanceLock(home / "bridge.lock")
+    except BlockingIOError as exc:
+        print(str(exc), file=sys.stderr)
+        return 75
+    bridge = None
+    previous = {}
+    try:
+        if os.name == "nt":
+            from .winhost import require_student_closed
+            require_student_closed()
+        bridge = NavNetBridge(args.helper, args.backend, args.model, args.base_url, args.api_timeout)
+        threading.Thread(target=bridge._page_host, name="nspire-warmup", daemon=True).start()
         bridge.start_control(home / "bridge.sock")
-    except OSError as exc:
-        print(f"control socket unavailable: {exc}", file=sys.stderr, flush=True)
-    def stop(_signum, _frame):
-        bridge.close()
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-    return bridge.run()
+        def stop(_signum, _frame):
+            # Avoid blocking a signal handler inside an interrupted send lock.
+            threading.Thread(target=bridge.stop, daemon=True).start()
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+            signum = getattr(signal, name, None)
+            if signum is not None:
+                previous[signum] = signal.signal(signum, stop)
+        return bridge.run()
+    finally:
+        try:
+            if bridge is not None:
+                bridge.close()
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
+            lock.close()
 
 
 if __name__ == "__main__":

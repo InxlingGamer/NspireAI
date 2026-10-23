@@ -1,3 +1,8 @@
+
+# unittest discover -s bridge adds bridge/ ahead of the repository.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import logging
 import os
 import unittest
@@ -10,10 +15,10 @@ try:
     from . import imagecodec, render, render_samples
     from .render import RenderConfig
 except ImportError:  # direct `python bridge/test_render.py`
-    import imagecodec
-    import render
-    import render_samples
-    from render import RenderConfig
+    from bridge import imagecodec
+    from bridge import render
+    from bridge import render_samples
+    from bridge.render import RenderConfig
 
 CJK_PARAGRAPH = (
     "一元二次方程的求根公式可以通过配方法推导出来：先把二次项系数化为一，"

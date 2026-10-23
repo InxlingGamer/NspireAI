@@ -28,6 +28,11 @@ as LaTeX source in the monospace font; rendering never raises.
 """
 from __future__ import annotations
 
+try:
+    from .hostconfig import default_home
+except ImportError:  # direct scripts supported by the existing tools
+    from hostconfig import default_home
+
 import glob
 import html
 import importlib.util
@@ -301,7 +306,7 @@ def _warn_once(key: str, message: str, *args) -> None:
 
 def _user_font_directory() -> Path:
     home = os.environ.get("NSPIREAI_HOME")
-    base = Path(home).expanduser() if home else Path.home() / ".config" / "nspireai"
+    base = Path(home).expanduser() if home else default_home()
     return base / "fonts"
 
 

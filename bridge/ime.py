@@ -20,6 +20,8 @@ long input can always be entered piece by piece.
 """
 from __future__ import annotations
 
+from .hostconfig import default_home
+
 import bisect
 import gzip
 import json
@@ -90,7 +92,7 @@ class PinyinIME:
         cache = cache_dir if cache_dir is not None else os.environ.get(
             "NSPIREAI_CACHE", str(Path.home() / ".cache" / "nspireai"))
         home = user_dir if user_dir is not None else os.environ.get(
-            "NSPIREAI_HOME", str(Path.home() / ".config" / "nspireai"))
+            "NSPIREAI_HOME", str(default_home()))
         self.cache_path = Path(cache) / f"ime-v{INDEX_VERSION}.json.gz"
         self.user_path = Path(home) / "ime-user.json"
         self.ready = False

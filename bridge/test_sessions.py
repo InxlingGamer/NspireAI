@@ -1,3 +1,8 @@
+
+# unittest discover -s bridge adds bridge/ ahead of the repository.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import json
 import logging
 import os
@@ -11,8 +16,8 @@ try:
     from . import sessions
     from .sessions import DEFAULT_TITLE, Session, SessionStore, context_messages, make_title
 except ImportError:  # direct `python bridge/test_sessions.py`
-    import sessions
-    from sessions import DEFAULT_TITLE, Session, SessionStore, context_messages, make_title
+    from bridge import sessions
+    from bridge.sessions import DEFAULT_TITLE, Session, SessionStore, context_messages, make_title
 
 
 class StoreTestCase(unittest.TestCase):
@@ -41,7 +46,8 @@ class HomeTests(unittest.TestCase):
     def test_default_home(self):
         environment = {key: value for key, value in os.environ.items() if key != "NSPIREAI_HOME"}
         with mock.patch.dict(os.environ, environment, clear=True):
-            self.assertEqual(sessions.default_home(), Path.home() / ".config" / "nspireai")
+            expected = (Path(os.environ["APPDATA"]) / "NspireAI" if os.name == "nt" else Path.home() / ".config" / "nspireai")
+            self.assertEqual(sessions.default_home(), expected)
 
 
 class SessionStoreTests(StoreTestCase):

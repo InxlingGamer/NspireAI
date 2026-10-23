@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .hostconfig import default_home
+
 import argparse
 import json
 import os
@@ -336,7 +338,7 @@ def read_env_file(path: Path) -> dict[str, str]:
 
 
 def env_file_path() -> Path:
-    return Path(os.environ.get("NSPIREAI_ENV", str(Path.home() / ".config" / "nspireai" / "env")))
+    return Path(os.environ.get("NSPIREAI_ENV", str(default_home() / "env")))
 
 
 class SetupNeededBackend:
@@ -391,6 +393,13 @@ DEEPSEEK_KEY_MISSING = (
     "terminal, then ask again (no restart needed):\n\n"
     "```\nprintf 'DEEPSEEK_API_KEY=%s\\n' 'YOUR-KEY' > ~/.config/nspireai/env\n```"
 )
+
+if os.name == "nt":
+    DEEPSEEK_KEY_MISSING = (
+        "**DeepSeek is not set up on the computer.** Add a line "
+        "`DEEPSEEK_API_KEY=YOUR-KEY` to `" + str(env_file_path()) +
+        "` using a text editor, then ask again (no restart needed)."
+    )
 
 
 def make_backend(name: str, model: str, api_key: Optional[str], base_url: Optional[str], timeout: float):

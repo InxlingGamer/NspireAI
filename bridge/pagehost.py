@@ -6,6 +6,8 @@ rendering answers into image blocks.
 """
 from __future__ import annotations
 
+from .hostconfig import default_home
+
 import itertools
 import json
 import logging
@@ -269,7 +271,7 @@ class PageHost:
         # Info notes are tinted gray by the page; render them in full ink.
         self.cfg = render.RenderConfig.from_env(max_height=3000, info_ink=0)
         self.home = Path(home) if home else Path(os.environ.get(
-            "NSPIREAI_HOME", str(Path.home() / ".config" / "nspireai")))
+            "NSPIREAI_HOME", str(default_home())))
         self.store = SessionStore(self.home)
         self.commands = CommandSet.load(
             Path(__file__).with_name("commands.default.json"),

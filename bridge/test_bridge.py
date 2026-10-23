@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+# unittest discover -s bridge adds bridge/ ahead of the repository.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import tempfile
 import unittest
 from pathlib import Path
@@ -242,7 +247,9 @@ class SetupTests(unittest.TestCase):
         with self.assertRaises(SetupNeeded) as raised:
             backend.complete([{"role": "user", "content": "hi"}], effort="low")
         self.assertIn("DEEPSEEK_API_KEY", str(raised.exception))
-        self.assertIn("~/.config/nspireai/env", str(raised.exception))
+        from bridge.bridge import env_file_path
+        expected = str(env_file_path()) if os.name == "nt" else "~/.config/nspireai/env"
+        self.assertIn(expected, str(raised.exception))
 
     def test_the_key_is_picked_up_without_a_restart(self):
         import os, tempfile

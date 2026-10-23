@@ -1,3 +1,8 @@
+
+# unittest discover -s bridge adds bridge/ ahead of the repository.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dataclasses
 import json
 import logging
@@ -11,8 +16,8 @@ try:
     from . import commands
     from .commands import Category, Command, CommandSet, Item
 except ImportError:  # direct `python bridge/test_commands.py`
-    import commands
-    from commands import Category, Command, CommandSet, Item
+    from bridge import commands
+    from bridge.commands import Category, Command, CommandSet, Item
 
 DEFAULT_PATH = Path(__file__).resolve().with_name("commands.default.json")
 

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import platform
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -100,18 +101,42 @@ def linux_devices() -> list[dict]:
     return found
 
 
+def windows_devices() -> list[dict]:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from bridge.winhost import powershell_json
+    rows = powershell_json("[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new(); @(Get-CimInstance Win32_PnPEntity | Where-Object { $_.PNPDeviceID -match 'VID_0451' -and $_.Present -ne $false } | Select-Object Name,PNPDeviceID) | ConvertTo-Json -Compress")
+    rows = rows if isinstance(rows, list) else [rows]
+    found = []
+    for row in rows:
+        identity = row.get("PNPDeviceID", "")
+        match = re.search(r"VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", identity, re.I)
+        if match:
+            found.append({"vendor": int(match[1], 16), "product": int(match[2], 16),
+                          "name": row.get("Name") or "", "serial": "", "location": identity,
+                          "speed": None, "path": [identity]})
+    return found
+
+
 def main(argv: list[str]) -> int:
     system = platform.system()
     try:
-        devices = macos_devices() if system == "Darwin" else linux_devices()
+        student_running = False
+        if system == "Windows":
+            devices = windows_devices()
+            from bridge.winhost import processes, STUDENT
+            student_running = any(p.get("Name", "").casefold() == STUDENT.casefold() for p in processes())
+        else:
+            devices = macos_devices() if system == "Darwin" else linux_devices()
     except Exception as exc:  # a probe must never crash its caller
         print(f"STATE=USB_PROBE_FAILED reason={type(exc).__name__}")
         return 2
     handhelds = [d for d in devices if is_handheld(d)]
     others = [d for d in devices if d["vendor"] == TI_VENDOR and not is_handheld(d)]
     if "--json" in argv:
-        print(json.dumps({"handhelds": handhelds, "other_ti_devices": others}, indent=1))
+        print(json.dumps({"handhelds": handhelds, "other_ti_devices": others, "student_software_running": student_running}, indent=1))
         return 0 if handhelds else 1
+    if student_running:
+        print("STUDENT_SOFTWARE=running; close TI-Nspire CX CAS Student Software.exe before starting the bridge (exclusive USB ownership)", file=sys.stderr)
     if not handhelds:
         if not devices:
             print("STATE=NO_USB_TREE")

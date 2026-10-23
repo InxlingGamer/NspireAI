@@ -32,12 +32,10 @@ INDEX_VERSION = 1
 SESSION_VERSION = 1
 
 
-def default_home() -> Path:
-    """``$NSPIREAI_HOME``, or ``~/.config/nspireai``."""
-    override = os.environ.get("NSPIREAI_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "nspireai"
+try:
+    from .hostconfig import default_home
+except ImportError:  # direct scripts supported by the existing tools
+    from hostconfig import default_home
 
 
 def make_title(text: str, limit: int = MAX_TITLE_CHARS) -> str:

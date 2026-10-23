@@ -48,12 +48,10 @@ USER_FILE_NAME = "commands.json"
 _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 
-def default_home() -> Path:
-    """``$NSPIREAI_HOME``, or ``~/.config/nspireai``."""
-    override = os.environ.get("NSPIREAI_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".config" / "nspireai"
+try:
+    from .hostconfig import default_home
+except ImportError:  # direct scripts supported by the existing tools
+    from hostconfig import default_home
 
 
 def _is_printable_ascii(text: str) -> bool:

@@ -1,0 +1,265 @@
+"""Host-only Windows regressions: no real helper or USB operations."""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import importlib.util
+import io
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch, Mock
+from bridge import winhost
+from bridge.hostlock import InstanceLock
+from bridge.navnet_bridge import NavNetBridge
+from bridge.control import call
+from bridge.hostconfig import default_home
+
+
+class WindowsHostTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.ti = self.root / 'TI install with spaces'
+        for name in ('lib/navnet.jar', 'lib/navnet.dll', 'jre/bin/java.exe'):
+            p = self.ti / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        (self.ti / 'lib/connectors').mkdir()
+        self.env = patch.dict(os.environ, {'NSPIRE_TI_HOME': str(self.ti)}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def helper_tree(self):
+        source = self.root / 'bridge/nspire-navnet-helper'
+        source.mkdir(parents=True)
+        for name in ('NspireNavnetHelper', 'NspireRemoteControl'):
+            (source / (name + '.java')).touch()
+        return source
+
+    def prebuilt(self, source):
+        (source / 'build').mkdir()
+        for name in ('NspireNavnetHelper', 'NspireRemoteControl'):
+            (source / 'build' / (name + '.class')).touch()
+
+    def test_override_and_invalid_override(self):
+        self.assertEqual(winhost.locate_ti_home(), self.ti.resolve())
+        with patch.dict(os.environ, {'NSPIRE_TI_HOME': str(self.root / 'missing')}):
+            with self.assertRaisesRegex(RuntimeError, 'NSPIRE_TI_HOME'):
+                winhost.locate_ti_home()
+
+    def test_default_precedes_registry_and_registry_fallback(self):
+        os.environ.pop('NSPIRE_TI_HOME')
+        os.environ['ProgramFiles'] = str(self.root)
+        expected = self.root / 'TI Education/TI-Nspire CX CAS Student Software'
+        with patch.object(winhost, 'registry_installs', return_value=iter([self.ti])):
+            self.assertEqual(winhost.locate_ti_home(), self.ti.resolve())
+        expected.parent.mkdir(exist_ok=True)
+        self.ti.rename(expected)
+        with patch.object(winhost, 'registry_installs', side_effect=AssertionError('registry should not be needed')):
+            self.assertEqual(winhost.locate_ti_home(), expected.resolve())
+
+    def test_prebuilt_command_cwd_and_no_unneeded_compile(self):
+        source = self.helper_tree()
+        self.prebuilt(source)
+        with patch.object(winhost, 'locate_javac', side_effect=AssertionError('fresh build')):
+            command, cwd = winhost.helper_command(self.root)
+        self.assertEqual(cwd, self.ti / 'lib')
+        self.assertEqual(command[-2:], ['NspireNavnetHelper', '--stdio'])
+        self.assertIn(';', command[2])
+        self.assertEqual(command[0], str((self.ti / 'jre/bin/java.exe').resolve()))
+
+    def test_missing_and_stale_classes(self):
+        source = self.helper_tree()
+        with patch.object(winhost, 'locate_javac', return_value=None):
+            with self.assertRaisesRegex(RuntimeError, 'No prebuilt'):
+                winhost.helper_command(self.root)
+        self.prebuilt(source)
+        for p in source.glob('*.java'):
+            os.utime(p, (2000000000, 2000000000))
+        with patch.object(winhost, 'locate_javac', return_value=None), patch.object(winhost.subprocess, 'run') as run:
+            winhost.helper_command(self.root)
+            run.assert_not_called()
+        with patch.object(winhost, 'locate_javac', return_value='fake javac'), patch.object(winhost.subprocess, 'run') as run:
+            winhost.helper_command(self.root)
+            args = run.call_args.args[0]
+            self.assertEqual(args[1:3], ['--release', '22'])
+            self.assertEqual(args[-2:], [str(p) for p in sorted(source.glob('*.java'))])
+
+    def test_windows_java_launch_uses_lifetime_pipe_and_owned_cleanup(self):
+        owner = Mock()
+        command = ['fake java.exe', '-cp', 'build;lib/*', 'NspireNavnetHelper', '--stdio']
+        with patch('bridge.navnet_bridge.os.name', 'nt'), patch.object(winhost, 'helper_command', return_value=(command, self.ti / 'lib')), patch.object(winhost, 'require_student_closed') as check, patch.object(winhost, 'ServerOwner', return_value=owner), patch('bridge.navnet_bridge.subprocess.Popen') as popen:
+            process = popen.return_value
+            bridge = NavNetBridge('java', 'echo', '', None, 1)
+            self.assertEqual(popen.call_args.args[0], command)
+            self.assertEqual(popen.call_args.kwargs['cwd'], self.ti / 'lib')
+            self.assertEqual(popen.call_args.kwargs['stdin'], subprocess.PIPE)
+            check.assert_called_once()
+            bridge.stop()
+            process.stdin.close.assert_called_once()
+            owner.cleanup.assert_called_once_with(process.pid)
+
+    def test_missing_runtime(self):
+        (self.ti / 'jre/bin/java.exe').unlink()
+        with self.assertRaisesRegex(RuntimeError, 'Java runtime missing'):
+            winhost.helper_command(self.root)
+
+    def test_appdata_and_home_override(self):
+        with patch('bridge.hostconfig.sys.platform', 'win32'), patch.dict(os.environ, {'APPDATA': str(self.root)}):
+            self.assertEqual(default_home(), self.root / 'NspireAI')
+            os.environ['NSPIREAI_HOME'] = str(self.root / 'custom')
+            self.assertEqual(default_home(), self.root / 'custom')
+
+    def test_student_software_refusal(self):
+        with self.assertRaisesRegex(RuntimeError, 'exclusively'):
+            winhost.require_student_closed([{'Name': winhost.STUDENT}])
+        winhost.require_student_closed([{'Name': 'java.exe'}])
+        from bridge.navnet_bridge import main
+        with patch('bridge.navnet_bridge.os.name', 'nt'), patch('bridge.navnet_bridge.default_home', return_value=self.root), patch.object(winhost, 'require_student_closed', side_effect=RuntimeError('exclusive USB')), patch('bridge.navnet_bridge.subprocess.Popen') as popen:
+            with self.assertRaisesRegex(RuntimeError, 'exclusive USB'):
+                main(['--helper', 'custom'])
+            popen.assert_not_called()
+
+
+    def test_cleanup_preserves_preexisting_and_unrelated_servers(self):
+        def server(pid, parent):
+            return {'ProcessId': pid, 'ParentProcessId': parent, 'Name': 'java.exe', 'CommandLine': 'java -cp x ' + winhost.SERVER, 'CreationDate': '123'}
+        before = [server(1, 0)]
+        after = before + [server(2, 99), server(3, 88), {'ProcessId': 4, 'ParentProcessId': 99, 'Name': 'editor.exe', 'CommandLine': winhost.SERVER}]
+        with patch.object(winhost, 'processes', side_effect=[before, after]), patch.object(winhost, 'powershell_json') as stop:
+            owner = winhost.ServerOwner()
+            owner.cleanup(99)
+            stop.assert_called_once()
+            self.assertIn('ProcessId=2', stop.call_args.args[0])
+            self.assertIn('Ticks', stop.call_args.args[0])
+
+    def test_lock_excludes_other_process_and_releases_on_crash(self):
+        path = self.root / 'bridge.lock'
+        lock = InstanceLock(path)
+        with self.assertRaises(BlockingIOError):
+            InstanceLock(path)
+        script = 'from bridge.hostlock import InstanceLock; from pathlib import Path; import sys; lock=InstanceLock(Path(sys.argv[1])); import os; os._exit(0)'
+        result = subprocess.run([sys.executable, '-c', script, str(path)], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        lock.close()
+        result = subprocess.run([sys.executable, '-c', script, str(path)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with InstanceLock(path):
+            pass
+
+
+class TCPTests(unittest.TestCase):
+    def test_token_required_and_pagectl_client(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            bridge = NavNetBridge.__new__(NavNetBridge)
+            requests = []
+            bridge.control_command = lambda request: requests.append(request) or {'ok': True}
+            bridge.start_control(home / 'bridge.sock', tcp=True)
+            server, path = bridge.control
+            try:
+                self.assertEqual(server.server_address[0], '127.0.0.1')
+                for token in (None, 'wrong'):
+                    with socket.create_connection(server.server_address) as sock:
+                        request = {'cmd': 'status'}
+                        if token is not None:
+                            request['token'] = token
+                        sock.sendall((json.dumps(request) + '\n').encode())
+                        reply = json.loads(sock.makefile('rb').readline())
+                        self.assertFalse(reply['ok'])
+                self.assertEqual(requests, [])
+                self.assertTrue(call({'cmd': 'status'}, home=home, tcp=True)['ok'])
+                self.assertEqual(requests, [{'cmd': 'status'}])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_fake_helper_lifetime_and_endpoint_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # A plain Python child consumes stdin until EOF, just like Java.
+            real_popen = subprocess.Popen
+            def fake_helper(*args, **kwargs):
+                return real_popen([sys.executable, '-c', 'import sys; sys.stdin.read()'], **kwargs)
+            with patch('bridge.navnet_bridge.subprocess.Popen', side_effect=fake_helper):
+                bridge = NavNetBridge('fake', 'echo', '', None, 1)
+            self.addCleanup(bridge.process.stdout.close)
+            self.addCleanup(bridge.stop)
+            bridge.start_control(Path(directory) / 'bridge.sock', tcp=True)
+            bridge.stop()
+            bridge.stop()
+            self.assertIsNotNone(bridge.process.poll())
+            self.assertFalse((Path(directory) / 'bridge.port').exists())
+            self.assertFalse((Path(directory) / 'bridge.token').exists())
+
+
+class WindowsEntrypointTests(unittest.TestCase):
+    @staticmethod
+    def load_script(name, relative):
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parents[1] / relative)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def setUp(self):
+        self.launcher = self.load_script('run_bridge_win_test', 'scripts/win/run_bridge.py')
+        self.environment = patch.dict(os.environ, {'NSPIRE_SKIP_USB_GATE': '1'}, clear=True)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.env = patch.object(self.launcher, 'read_env_file', return_value={})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.path = patch.object(self.launcher, 'env_file_path', return_value=Path('unused'))
+        self.path.start()
+        self.addCleanup(self.path.stop)
+        self.home = patch.object(self.launcher, 'default_home', return_value=Path('unused'))
+        self.home.start()
+        self.addCleanup(self.home.stop)
+
+    def test_takeover_disabled_never_contacts_or_starts_helper(self):
+        os.environ['NSPIREAI_NO_TAKEOVER'] = '1'
+        with patch.object(self.launcher, 'InstanceLock', side_effect=BlockingIOError), patch.object(self.launcher, 'call') as call_control:
+            self.assertEqual(self.launcher.main(['echo']), 75)
+            call_control.assert_not_called()
+
+    def test_takeover_waits_for_lock_then_launches_client_mode(self):
+        lock = Mock()
+        with patch.object(self.launcher, 'InstanceLock', side_effect=[BlockingIOError, BlockingIOError, lock]), patch.object(self.launcher, 'call', return_value={'ok': True}) as call_control, patch.object(self.launcher.time, 'sleep') as sleep, patch.object(winhost, 'require_student_closed'), patch('bridge.navnet_bridge.main', return_value=0) as run:
+            self.assertEqual(self.launcher.main(['echo']), 0)
+            call_control.assert_called_once()
+            self.assertEqual(call_control.call_args.args[0], {'cmd': 'stop'})
+            sleep.assert_any_call(8)
+            lock.close.assert_called_once()
+            run.assert_called_once_with(['--backend', 'echo'])
+            self.assertEqual(os.environ['NSPIRE_CLIENT_SERVICE_ID'], '0x5001')
+            self.assertEqual(os.environ['NSPIRE_NAVNET_INITIAL_READ_DELAY_MS'], '0')
+
+    def test_failed_control_never_kills_or_starts_anything(self):
+        with patch.object(self.launcher, 'InstanceLock', side_effect=BlockingIOError), patch.object(self.launcher, 'call', side_effect=OSError('unreachable')), patch('bridge.navnet_bridge.main') as run:
+            self.assertEqual(self.launcher.main(['echo']), 75)
+            run.assert_not_called()
+
+    def test_launcher_refuses_student_software_even_with_gate_skipped(self):
+        with patch.object(self.launcher, 'InstanceLock'), patch.object(winhost, 'require_student_closed', side_effect=RuntimeError('exclusive USB')), patch('bridge.navnet_bridge.main') as run:
+            with self.assertRaisesRegex(RuntimeError, 'exclusive USB'):
+                self.launcher.main(['echo'])
+            run.assert_not_called()
+
+    def test_probe_windows_descriptors_and_running_app_report(self):
+        probe = self.load_script('probe_usb_win_test', 'scripts/probe-nspire-usb.py')
+        rows = [{'Name': 'CX II', 'PNPDeviceID': r'USB\VID_0451&PID_E022\123'},
+                {'Name': 'dock', 'PNPDeviceID': r'USB\VID_0451&PID_ACE1\456'}]
+        with patch.object(winhost, 'powershell_json', return_value=rows), patch.object(winhost, 'processes', return_value=[{'Name': winhost.STUDENT}]), patch.object(probe.platform, 'system', return_value='Windows'), patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(probe.main(['--json']), 0)
+            report = json.loads(out.getvalue())
+        self.assertTrue(report['student_software_running'])
+        self.assertEqual([d['product'] for d in report['handhelds']], [0xE022])
+        self.assertEqual([d['product'] for d in report['other_ti_devices']], [0xACE1])
+
+
+if __name__ == '__main__':
+    unittest.main()

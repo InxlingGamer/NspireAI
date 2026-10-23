@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-import fcntl
+from .hostlock import InstanceLock
 import subprocess
 import tempfile
 from pathlib import Path
@@ -55,11 +55,13 @@ class NLinkTransport:
         # N-Link opens the calculator exclusively.  A second bridge instance
         # must not start another CLI operation while the first one is active.
         self._lock_file = Path(tempfile.gettempdir()) / "nspireai-nlink.lock"
-        self._lock_handle = self._lock_file.open("w")
         try:
-            fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock = InstanceLock(self._lock_file)
         except BlockingIOError as exc:
             raise TransportError("another N-Link bridge instance already owns the USB session") from exc
+
+    def close(self):
+        self._lock.close()
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess[str]:
         try:
