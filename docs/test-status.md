@@ -4268,3 +4268,20 @@ the ProtonVPN case).
 `pagectl status` afterwards: `helper_restarts: 2`, `helper_state: running`.
 Not covered: a server that cannot be restarted (backoff path), and the VPN
 itself (check on the laptop).
+
+## 2026-10-23: ChatGPT plan usage works with the user's ChatGPT Plus account (PC only)
+
+- First `scripts\chatgpt.py signin`: the browser sign-in reached the
+  callback, then the code exchange failed with "ChatGPT network error".
+  Cause: Python's OpenSSL built auth.openai.com's chain (Let's Encrypt YE2 →
+  Root YE → ISRG Root X2 → X1) through an expired `ISRG Root X2 ← ISRG Root
+  X1` cross-certificate (notAfter 2025-09-15) in this PC's Windows store;
+  curl (schannel) and browsers were fine. Fix `9c55239`: sign-in HTTP uses
+  `truststore` (Windows verification). api.openai.com was not affected.
+- Second sign-in: success. `status`: signed in, plan usage enabled
+  (`chatgpt.tokens.use.direct` granted), token valid 1 h. `models`: 7 listed
+  (`gpt-6.1-sol` first, also gpt-6-astra/sol/luna, gpt-5.6-sol/terra/luna).
+- `ask "In one short sentence: what is the derivative of x^3?"` →
+  "The derivative of \(x^3\) is \(3x^2\)." streamed in 5 s (default model
+  `gpt-6.1-sol`). So **ChatGPT Plus is eligible** for the open-source plan
+  usage flow. Not yet tried from the calculator.
