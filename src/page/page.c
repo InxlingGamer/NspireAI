@@ -96,6 +96,86 @@ static int resolve_os_abi(void) {
     tcc_task_sleep = (tcc_task_sleep_t)sleep;
     return 1;
 }
+
+/* Callback task ABI: never enter Ndless's non-reentrant SWI handler on the
+ * verified path.  Exact SDK types, including Read's integer fifth argument.
+ * page/Makefile uses -marm; these word-aligned OS entry points are ARM code.
+ * Resolve once in main(), before StartService can dispatch any callback. */
+typedef uint16_t (*nn_read_t)(nn_ch_t, uint32_t, void *, uint32_t, uint32_t);
+typedef int16_t (*nn_write_t)(nn_ch_t, void *, uint32_t);
+typedef int (*local_control_interrupts_t)(int);
+static nn_read_t callback_read = TI_NN_Read;
+static nn_write_t callback_write = TI_NN_Write;
+static local_control_interrupts_t callback_interrupts = TCT_Local_Control_Interrupts;
+static int callback_direct; /* HELLO d=1: all three verified; d=0: legacy SWI */
+
+/* First instruction words at each entry, from an osdump taken on the handheld.
+ * Zero is an unfilled sentinel and is always rejected, even if ROM is zero.
+ * 6.2.0.333 has no dump, so it keeps the SWI path.  6.4.0.74 (2026-10-23):
+ * Read clamps its timeout (1..0xF22F -> 0xF230) and tail-branches to
+ * 0x100CC17C; Write is a one-word stub (b 0x100CC080), so its last two words
+ * belong to the next function and only fingerprint the OS image; interrupt
+ * control is the Nucleus leaf (mrs, swap the I/F bits, msr, bx lr). */
+static const uint32_t os46_nn_read_words[] = {0u, 0u, 0u};
+static const uint32_t os46_nn_write_words[] = {0u, 0u, 0u};
+static const uint32_t os46_interrupts_words[] = {0u, 0u, 0u};
+static const uint32_t os49_nn_read_words[] = {
+    0xE92D0030u, /* push {r4, r5} */
+    0xE59F4014u, /* ldr r4, =0xF22E */
+    0xE59FC014u, /* ldr ip, =0xF230 */
+};
+static const uint32_t os49_nn_write_words[] = {
+    0xEA00450Bu, /* b 0x100CC080 */
+    0xE59F3034u, /* (next function) ldr r3, [pc, #0x34] */
+    0xE52DE004u, /* (next function) str lr, [sp, #-4]! */
+};
+static const uint32_t os49_interrupts_words[] = {
+    0xE10F3000u, /* mrs r3, cpsr */
+    0xE20010C0u, /* and r1, r0, #0xC0 */
+    0xE3C320C0u, /* bic r2, r3, #0xC0 */
+};
+
+static int callback_fn_ok(uintptr_t addr, const uint32_t *words, unsigned count) {
+    const volatile uint32_t *code = (const volatile uint32_t *)addr;
+    for (unsigned i = 0; i < count; ++i)
+        if (!words[i] || code[i] != words[i]) return 0;
+    return 1;
+}
+
+static void resolve_callback_abi(void) {
+    uintptr_t read_addr, write_addr, interrupts_addr;
+    const uint32_t *read_words, *write_words, *interrupts_words;
+    switch (nl_osid()) {
+    case CX2_CAS_6_2_0_333_OSID:
+        read_addr = 0x100BAC30u; write_addr = 0x100BAC58u;
+        interrupts_addr = 0x1042BCA0u;
+        read_words = os46_nn_read_words; write_words = os46_nn_write_words;
+        interrupts_words = os46_interrupts_words;
+        break;
+    case CX2_CAS_6_4_0_74_OSID:
+        read_addr = 0x100BAC24u; write_addr = 0x100BAC4Cu;
+        interrupts_addr = 0x1042BD70u;
+        read_words = os49_nn_read_words; write_words = os49_nn_write_words;
+        interrupts_words = os49_interrupts_words;
+        break;
+    default: return; /* retain today's SWI fallback */
+    }
+    if (!callback_fn_ok(read_addr, read_words, 3) ||
+        !callback_fn_ok(write_addr, write_words, 3) ||
+        !callback_fn_ok(interrupts_addr, interrupts_words, 3)) return;
+    callback_read = (nn_read_t)read_addr;
+    callback_write = (nn_write_t)write_addr;
+    callback_interrupts = (local_control_interrupts_t)interrupts_addr;
+    callback_direct = 1;
+}
+
+/* No libc dependency in the callback: volatile byte accesses also prevent
+ * GCC from replacing this loop with an out-of-line memcpy/memset call. */
+static void callback_copy(void *dst, const void *src, uint32_t len) {
+    volatile uint8_t *d = (volatile uint8_t *)dst;
+    const volatile uint8_t *s = (const volatile uint8_t *)src;
+    while (len--) *d++ = *s++;
+}
 #define TICKS_PER_FRAME 3 /* 100 ticks/s -> ~30 ms */
 
 /* PL190-style interrupt controller: +0 read/enable, +4 disable. */
@@ -124,6 +204,7 @@ static int resolve_os_abi(void) {
 /* 1 shows the exit diagnostics line (seconds, last read status, step) and
  * holds it briefly before returning to the OS. */
 #define EXIT_REPORT 0
+#define HANG_DIAG 1
 /* Display only (fork): the title bar says "offline" once the host has been
  * silent this long.  The host keepalive is at most 2 s apart, but with the
  * cable pulled the callback sits in TI_NN_Read for half a minute before the
@@ -190,7 +271,71 @@ static int exit_why; /* 0 clean, 1 session still active, 2 callbacks remained */
  * it is about to run; the callback reports both in its PONG payload. */
 static volatile uint32_t loop_beat;
 static volatile int loop_step;
-#define STEP(n) (loop_step = (n))
+#if HANG_DIAG
+/* UI steps (decimal; LCD shows hex):
+ * 1 service check, 2 link/status, 3 message check, 4 poll keys,
+ * 5 frame work done, 6 render pending, 7 present pending, 8 sleep, 9 exit,
+ * 10 handle_message before, 11 after, 12 BLOCK image_decode before,
+ * 13 image malloc returned, 14 image decode returned, 15 blocks_add before,
+ * 16 blocks_add after, 17 blocks_drop_first before, 18 block free before,
+ * 19 block free after, 20 blocks_drop_first after, 21 RESPONSE/ERROR begin,
+ * 22 RESPONSE/ERROR end, 23 state_apply before, 24 after,
+ * 25 screens_clear begin/image free before, 26 image free after/keys free before,
+ * 27 keys free after, 28 screens_clear end, 29 PREVIEW begin, 30 end,
+ * 31 key read before, 32 after, 33 touchpad_scan before, 34 after,
+ * 35 render begin, 36 end, 37 present copy before, 38 clean_dcache before,
+ * 39 clean_dcache after, 40 LCD_BASE switched, 41 frame sleep returned,
+ * 42 preview free before, 43 after, 44 failed image free before, 45 after,
+ * 46 response malloc returned, 47 response free before, 48 after.
+ * Callback steps (decimal; LCD shows hex):
+ * 0 idle, 1 Read before, 2 Read returned, 3 Write HELLO before,
+ * 4 Write PONG before, 5 Write fragment before, 6 Write BYE before,
+ * 7 Write other before, 8 Write returned, 9 rx_wait_free waiting,
+ * 10 message posted, 11 sleeping, 12 fairness yield.
+ * LCD: UU/CCOORR = UI, callback, last rx opcode, request low byte, all hex.
+ * Fragment offset/total are retained in KB for a memory inspection. */
+static volatile uint8_t ui_step, callback_step, last_rx_opcode, last_rx_request;
+static volatile uint32_t last_frag_kb, last_frag_total_kb;
+
+static char crumb_hex(unsigned v) {
+    v &= 15;
+    return (char)(v < 10 ? '0' + v : 'a' + v - 10);
+}
+
+/* No OS, libc, shared scratch or whole-cache operations.  Each portrait
+ * column's bottom nine pixels occupy one aligned 32-byte cache line. */
+static void crumb_paint(void) {
+    if (!scan[0]) return;
+    char text[9];
+    unsigned u = ui_step, c = callback_step, o = last_rx_opcode, r = last_rx_request;
+    text[0] = crumb_hex(u >> 4); text[1] = crumb_hex(u); text[2] = '/';
+    text[3] = crumb_hex(c >> 4); text[4] = crumb_hex(c);
+    text[5] = crumb_hex(o >> 4); text[6] = crumb_hex(o);
+    text[7] = crumb_hex(r >> 4); text[8] = crumb_hex(r);
+    for (int i = 0; i < 2; ++i) {
+        for (int n = 0; n < 9; ++n) {
+            const char *glyph = MBCharSet8x6_definition[(unsigned char)text[n]];
+            for (int x = 0; x < 6; ++x) {
+                unsigned bits = (unsigned char)glyph[x];
+                volatile uint16_t *col = scan[i] + (264 + n * 6 + x) * 240;
+                for (int y = 0; y < CH; ++y)
+                    col[CH - 1 - y] = y < 8 && (bits & (1u << y)) ? 0 : 0xFFE0;
+                __asm volatile("mcr p15, 0, %0, c7, c10, 1"
+                               : : "r"(col) : "memory");
+            }
+        }
+    }
+    __asm volatile("mov r0, #0\n"
+                   "mcr p15, 0, r0, c7, c10, 4" : : : "r0", "memory");
+}
+#define USTEP(n) do { ui_step = (n); crumb_paint(); } while (0)
+#define CSTEP(n) do { callback_step = (n); crumb_paint(); } while (0)
+#else
+#define crumb_paint() ((void)0)
+#define USTEP(n) ((void)0)
+#define CSTEP(n) ((void)0)
+#endif
+#define STEP(n) do { loop_step = (n); USTEP(n); } while (0)
 static uint16_t conversation_id = 1; /* RTC-seeded per launch */
 /* Largest frame payload the page accepts.  (TI_NN_GetConnMaxPktSize is not
  * in the 6.2.0.333 syscall map; calling it crashed the NavNet task.) */
@@ -268,15 +413,19 @@ static int send_frame(nn_ch_t ch, int opcode, uint32_t request,
                       const void *payload, uint32_t len) {
     unsigned char frame[HEADER_SIZE + MAX_FRAME_PAYLOAD];
     if (len > MAX_FRAME_PAYLOAD) len = MAX_FRAME_PAYLOAD;
-    memcpy(frame, "NSAI", 4);
+    callback_copy(frame, "NSAI", 4);
     frame[4] = 1;
     frame[5] = (unsigned char)opcode;
     put_u32(frame + 6, request);
     frame[10] = conversation_id >> 8;
     frame[11] = conversation_id & 0xFF;
     put_u32(frame + 12, len);
-    if (len) memcpy(frame + HEADER_SIZE, payload, len);
-    return (int16_t)TI_NN_Write(ch, frame, HEADER_SIZE + len);
+    if (len) callback_copy(frame + HEADER_SIZE, payload, len);
+    CSTEP(opcode == OP_HELLO ? 3 : opcode == OP_PONG ? 4 :
+          opcode == OP_FRAGMENT ? 5 : opcode == OP_BYE ? 6 : 7);
+    int result = (int16_t)callback_write(ch, frame, HEADER_SIZE + len);
+    CSTEP(8);
+    return result;
 }
 
 /* Sends one message, as OP_FRAGMENT frames when it exceeds a frame. */
@@ -291,7 +440,7 @@ static int send_message(nn_ch_t ch, int opcode, uint32_t id,
         part[1] = 0;
         put_u32(part + 2, len);
         put_u32(part + 6, offset);
-        memcpy(part + FRAGMENT_HEADER_SIZE, data + offset, chunk);
+        callback_copy(part + FRAGMENT_HEADER_SIZE, data + offset, chunk);
         int w = send_frame(ch, OP_FRAGMENT, id, part, FRAGMENT_HEADER_SIZE + chunk);
         if (w < 0) return w;
         offset += chunk;
@@ -307,6 +456,7 @@ static int session_current(uint32_t gen) {
 static int rx_wait_free(uint32_t gen) {
     while (rx_ready) {
         if (!session_current(gen)) return 0;
+        CSTEP(9);
         TCC_TASK_SLEEP(1);
     }
     return 1;
@@ -317,6 +467,7 @@ static void rx_post(int opcode, uint32_t id, uint32_t len) {
     rx_id = id;
     rx_len = len;
     rx_ready = 1;
+    CSTEP(10);
 }
 
 static volatile int start_attempts, start_result;
@@ -335,6 +486,7 @@ static int send_hello(nn_ch_t ch) {
     /* How the service registration went: attempts, last result (+1000). */
     n += fmt_kv(hello + n, ";st=", (uint32_t)start_attempts);
     n += fmt_kv(hello + n, ";sr=", (uint32_t)(start_result + 1000));
+    n += fmt_kv(hello + n, ";d=", (uint32_t)callback_direct);
     return send_frame(ch, OP_HELLO, 1, hello, (uint32_t)n);
 }
 
@@ -350,7 +502,10 @@ static void service_session(nn_ch_t ch) {
     /* Only wait: closing a channel that another task is reading froze the
      * handheld.  When the host goes away its side closes and the old
      * session's read fails by itself. */
-    for (int i = 0; i < 100 && session_active; ++i) TCC_TASK_SLEEP(5);
+    for (int i = 0; i < 100 && session_active; ++i) {
+        CSTEP(11);
+        TCC_TASK_SLEEP(5);
+    }
     if (session_active || gen != session_gen) return;
     session_active = 1;
     session_last_rx = RTC_SECONDS;
@@ -359,6 +514,9 @@ static void service_session(nn_ch_t ch) {
     int frag_open = 0;
     uint32_t beat_seen = loop_beat, pong_beat = loop_beat - 1;
     int frames_since_beat = 0;
+#if HANG_DIAG
+    uint32_t beat_at = RTC_SECONDS, stall_sent = beat_at - 1;
+#endif
     session_step = 2;
     if (send_hello(ch) < 0) goto done;
 
@@ -381,35 +539,56 @@ static void service_session(nn_ch_t ch) {
         /* TI_NN_Read blocks until a frame arrives whatever timeout is
          * passed; the host's keepalive is what paces this loop. */
         session_step = 1;
-        int status = (int16_t)TI_NN_Read(ch, 1, frame, RX_FRAME_CAP,
+        CSTEP(1);
+        int status = (int16_t)callback_read(ch, 1, frame, RX_FRAME_CAP,
                                          (uint32_t)&received);
+        CSTEP(2);
         /* This task outranks the page loop: give the loop a turn whenever it
          * has not run for a while, so the screen and Esc never starve. */
         if (loop_beat == beat_seen) {
             if (++frames_since_beat >= 16) {
+                CSTEP(12);
                 TCC_TASK_SLEEP(1);
                 frames_since_beat = 0;
             }
         } else {
             beat_seen = loop_beat;
+#if HANG_DIAG
+            beat_at = RTC_SECONDS;
+#endif
             frames_since_beat = 0;
         }
         if (status < 0) {
             last_read_status = status;
             if (read_errors < 99) read_errors++;
             if (status == -257) break;
+            CSTEP(11);
             TCC_TASK_SLEEP(2); /* never spin in the OS NavNet context */
             continue;
         }
-        if (received < HEADER_SIZE || memcmp(frame, "NSAI", 4) != 0 ||
+        if (
+#if HANG_DIAG
+            received > RX_FRAME_CAP ||
+#endif
+            received < HEADER_SIZE || frame[0] != 'N' || frame[1] != 'S' ||
+            frame[2] != 'A' || frame[3] != 'I' ||
             frame[4] != 1) {
+#if HANG_DIAG
+            frag_open = 0;
+            frag_total = frag_next = 0;
+#endif
             if (empty_reads < 99) empty_reads++;
+            CSTEP(11);
             TCC_TASK_SLEEP(1); /* an empty or foreign read: do not spin */
             continue;
         }
         session_last_rx = RTC_SECONDS;
         int opcode = frame[5];
         uint32_t request = get_u32(frame + 6);
+#if HANG_DIAG
+        last_rx_opcode = (uint8_t)opcode;
+        last_rx_request = (uint8_t)request;
+#endif
         uint32_t length = get_u32(frame + 12);
         const unsigned char *payload = frame + HEADER_SIZE;
         if (length > received - HEADER_SIZE) length = received - HEADER_SIZE;
@@ -417,22 +596,53 @@ static void service_session(nn_ch_t ch) {
         if (opcode == OP_PING) {
             /* At most one answer per page frame: a burst of pings that
              * queued up before the page opened needs no answer each. */
+#if HANG_DIAG
+            uint32_t ping_now = RTC_SECONDS;
+            /* The fairness sleep above may just have let the UI advance. */
+            if (loop_beat != beat_seen) {
+                beat_seen = loop_beat;
+                beat_at = ping_now;
+            }
+            uint32_t stall = ping_now - beat_at;
+            if ((int32_t)(ping_now - session_last_rx) >= LINK_QUIET_SECONDS) continue;
+            if (stall >= 2 && stall_sent == ping_now) continue;
+            if (loop_beat == pong_beat && stall < 2) continue;
+            if (stall >= 2) stall_sent = ping_now;
+#else
             if (loop_beat == pong_beat) continue;
+#endif
             pong_beat = loop_beat;
-            char pong[48] = "PONG b=";
+            /* Diagnostic maximum: 44 chars + NUL (b/stall uint32,
+             * s=0..9, u=0..255), within this 48-byte buffer. */
+            char pong[48];
+            callback_copy(pong, "PONG b=", 7);
             int n = 7;
             n += fmt_uint(pong + n, loop_beat);
             n += fmt_kv(pong + n, " s=", (uint32_t)loop_step);
+#if HANG_DIAG
+            n += fmt_kv(pong + n, " u=", (uint32_t)ui_step);
+            if (stall >= 2) n += fmt_kv(pong + n, " stall=", stall);
+#endif
             session_step = 2;
             if (send_frame(ch, OP_PONG, request, pong, (uint32_t)n) < 0) break;
         } else if (opcode == OP_PONG) {
             /* liveness only */
         } else if (opcode == OP_FRAGMENT) {
-            if (length < FRAGMENT_HEADER_SIZE) continue;
+            if (length < FRAGMENT_HEADER_SIZE) {
+#if HANG_DIAG
+                frag_open = 0;
+                frag_total = frag_next = 0;
+#endif
+                continue;
+            }
             int orig = payload[0];
             uint32_t total = get_u32(payload + 2);
             uint32_t offset = get_u32(payload + 6);
             uint32_t chunk = length - FRAGMENT_HEADER_SIZE;
+#if HANG_DIAG
+            last_frag_kb = offset >> 10;
+            last_frag_total_kb = total >> 10;
+#endif
             if (offset == 0) {
                 if (!rx_wait_free(gen)) break;
                 frag_total = total;
@@ -442,13 +652,28 @@ static void service_session(nn_ch_t ch) {
                 frag_skip = total > RX_CAP; /* too large: drop it whole */
                 frag_open = 1;
             }
+#if HANG_DIAG
+            if (!frag_open || request != frag_id || offset != frag_next ||
+                orig != frag_opcode || total != frag_total || frag_next > frag_total ||
+                chunk > frag_total - frag_next ||
+                (!frag_skip && (frag_next > RX_CAP || chunk > RX_CAP - frag_next))) {
+                frag_open = 0;
+                frag_total = frag_next = 0;
+                continue;
+            }
+            if (!frag_skip)
+                callback_copy(rx_buf + frag_next, payload + FRAGMENT_HEADER_SIZE, chunk);
+            frag_next += chunk;
+            if (frag_next == frag_total) {
+#else
             if (!frag_open || request != frag_id || offset != frag_next ||
                 orig != frag_opcode)
                 continue;
             if (!frag_skip && frag_next + chunk <= RX_CAP)
-                memcpy(rx_buf + frag_next, payload + FRAGMENT_HEADER_SIZE, chunk);
+                callback_copy(rx_buf + frag_next, payload + FRAGMENT_HEADER_SIZE, chunk);
             frag_next += chunk;
             if (frag_next >= frag_total) {
+#endif
                 if (!frag_skip) rx_post(frag_opcode, frag_id, frag_total);
                 frag_total = frag_next = 0;
                 frag_open = 0;
@@ -458,8 +683,11 @@ static void service_session(nn_ch_t ch) {
              * fragmented message that was still arriving is given up (the
              * host sends messages one at a time; this is only a guard). */
             frag_open = 0;
+#if HANG_DIAG
+            frag_total = frag_next = 0;
+#endif
             if (!rx_wait_free(gen)) break;
-            memcpy(rx_buf, payload, length);
+            callback_copy(rx_buf, payload, length);
             rx_post(opcode, request, length);
         }
     }
@@ -479,6 +707,7 @@ done:
     /* Always: a session that takes over sets link_up again itself. */
     link_up = 0;
     session_step = 0;
+    CSTEP(0);
     session_active = 0;
 }
 
@@ -486,15 +715,15 @@ static void service_callback(nn_ch_t ch, void *data) {
     (void)data;
     /* The counter guards the image against being freed under a callback, so
      * its updates must not be lost to a concurrent callback. */
-    int mask = TCT_Local_Control_Interrupts(-1);
+    int mask = callback_interrupts(-1);
     int others = callbacks_running++;
-    TCT_Local_Control_Interrupts(mask);
+    callback_interrupts(mask);
     /* One session and at most one waiting to take over: connections that
      * piled up while no page was listening must not all queue up here. */
     if (others < 2) service_session(ch);
-    mask = TCT_Local_Control_Interrupts(-1);
+    mask = callback_interrupts(-1);
     callbacks_running--;
-    TCT_Local_Control_Interrupts(mask);
+    callback_interrupts(mask);
 }
 
 /* ------------------------------------------------------------------ */
@@ -521,13 +750,18 @@ static int scroll_px; /* 0 = newest visible */
  * view, so a long answer is read from its beginning.  -1 = follow the end. */
 static int anchor = -1;
 static int dirty = 1;
+static int ctrl_latched, prev_ctrl, ctrl_used;
+static int shift_latched, prev_shift, shift_used;
+static int ineq_open, ineq_del, ineq_arrow;
 static uint16_t ink_lut[KIND_COUNT][16];
 
 static void blocks_drop_first(int count) {
     if (count > nblocks) count = nblocks;
     for (int i = 0; i < count; ++i) {
         block_bytes -= blocks[i].bytes;
+        USTEP(18);
         free(blocks[i].data);
+        USTEP(19);
     }
     memmove(blocks, blocks + count, sizeof(blocks[0]) * (size_t)(nblocks - count));
     nblocks -= count;
@@ -557,8 +791,11 @@ static void blocks_remove_echo(uint32_t id) {
 /* Takes ownership of `data`. */
 static void blocks_add(int kind, int bpp, int gap, int w, int h, uint32_t id,
                        uint8_t *data, uint32_t bytes) {
-    while (nblocks >= MAX_BLOCKS || (nblocks > 0 && block_bytes + bytes > BLOCK_BUDGET))
+    while (nblocks >= MAX_BLOCKS || (nblocks > 0 && block_bytes + bytes > BLOCK_BUDGET)) {
+        USTEP(17);
         blocks_drop_first(1);
+        USTEP(20);
+    }
     struct block *b = &blocks[nblocks++];
     b->kind = (uint8_t)kind;
     b->bpp = (uint8_t)bpp;
@@ -662,6 +899,7 @@ static uint8_t *image_decode(int bpp, int w, int h, int encoding,
     uint32_t want = row * (uint32_t)h;
     if (want > BLOCK_BUDGET / 2) return NULL;
     uint8_t *out = malloc(want);
+    USTEP(13);
     if (!out) return NULL;
     int ok;
     if (encoding == 0) {
@@ -670,8 +908,11 @@ static uint8_t *image_decode(int bpp, int w, int h, int encoding,
     } else {
         ok = encoding == 1 && packbits_decode(data, len, out, want);
     }
+    USTEP(14);
     if (!ok) {
+        USTEP(44);
         free(out);
+        USTEP(45);
         return NULL;
     }
     *bytes = want;
@@ -702,12 +943,17 @@ static struct screen *screen_find(int id) {
 }
 
 static void screens_clear(void) {
+    USTEP(25);
     for (int i = 0; i < nscreens; ++i) {
+        USTEP(25);
         free(screens[i].image);
+        USTEP(26);
         free(screens[i].keys);
+        USTEP(27);
     }
     nscreens = 0;
     overlay = 0;
+    USTEP(28);
 }
 
 static void screen_store(const uint8_t *p, uint32_t len) {
@@ -1123,6 +1369,7 @@ static void render_history(void) {
 }
 
 static void render(void) {
+    USTEP(35);
     fill_rect(0, 0, W, H, C_BG);
     render_history();
 
@@ -1140,6 +1387,8 @@ static void render(void) {
             left[n++] = *t;
         left[n] = '\0';
         draw_text(4, 3, left, C_BAR_TEXT);
+        if (ctrl_latched || shift_latched)
+            draw_text(128, 3, ctrl_latched ? (shift_latched ? "c+s" : "ctrl") : "shft", C_OK);
         char tag[16] = "th:";
         n = 3;
         for (const char *l = think_levels[think_level]; *l; ++l) tag[n++] = *l;
@@ -1257,7 +1506,10 @@ static void render(void) {
             fill_rect(cx, cy, CW, 1, C_USER);
         }
     }
-    draw_text(1, H - CH, "menu cmds  cat chats  var think  ctrl+spc zh", C_DIM);
+    if (ineq_open)
+        draw_text(1, H - CH, "1 =/=  2 <=  3 >=  4 <  5 >  6 ~=   esc", C_OK);
+    else
+        draw_text(1, H - CH, "menu cmds  cat chats  var think  ctrl+spc zh", C_DIM);
 
     if (overlay) {
         const struct screen *s = screen_find(overlay);
@@ -1269,6 +1521,7 @@ static void render(void) {
             draw_image(x, y, s->w, s->bpp, s->image, 0, s->h, ink_lut[KIND_AI]);
         }
     }
+    USTEP(36);
 }
 
 /* The LCD DMA reads RAM, not the data cache.  libndls clear_cache() also
@@ -1284,6 +1537,7 @@ static void clean_dcache(void) {
 }
 
 static void present(void) {
+    USTEP(37);
     if (!scan[0]) { /* fallback: draw into the OS buffer */
         if (hww) {
             for (int x = 0; x < W; ++x)
@@ -1292,7 +1546,9 @@ static void present(void) {
         } else {
             memcpy(fb, back, W * H * 2);
         }
+        USTEP(38);
         clean_dcache();
+        USTEP(39);
         return;
     }
     uint16_t *dst = scan[scan_front ^ 1];
@@ -1301,9 +1557,12 @@ static void present(void) {
         uint16_t *col = dst + (239 - y);
         for (int x = 0; x < W; ++x, col += 240) *col = row[x];
     }
+    USTEP(38);
     clean_dcache();
+    USTEP(39);
     scan_front ^= 1;
     LCD_BASE = (uint32_t)(uintptr_t)dst;
+    USTEP(40); /* repaint BOTH buffers after the copy and LCD switch */
 }
 
 /* Framebuffer dump for the host: u16 width, u16 height, u8 format (1),
@@ -1341,7 +1600,7 @@ enum {
  *   pi H I J K L M N flag ->  a s d f g h j k l
  *   ,  O P Q R S T U      ->  z x c v b n m p      (return stays Enter)
  *      V W X Y Z          ->  , ? ! ' -
- * `ctrl` is the character typed with Ctrl held (LaTeX and other symbols);
+ * `ctrl` is the character typed with Ctrl held or latched (LaTeX and other symbols);
  * a 0 means the key types nothing in that layout. */
 struct keymap { const t_key *key; char lower, upper, qlower, qupper, ctrl; };
 static const struct keymap chars[] = {
@@ -1366,19 +1625,29 @@ static const struct keymap chars[] = {
     {&KEY_NSPIRE_0, '0', '0', '0', '0', '%'}, {&KEY_NSPIRE_1, '1', '1', '1', '1', '!'},
     {&KEY_NSPIRE_2, '2', '2', '2', '2', '@'}, {&KEY_NSPIRE_3, '3', '3', '3', '3', '#'},
     {&KEY_NSPIRE_4, '4', '4', '4', '4', '<'}, {&KEY_NSPIRE_5, '5', '5', '5', '5', '>'},
-    {&KEY_NSPIRE_6, '6', '6', '6', '6', '\''}, {&KEY_NSPIRE_7, '7', '7', '7', '7', '['},
-    {&KEY_NSPIRE_8, '8', '8', '8', '8', ']'}, {&KEY_NSPIRE_9, '9', '9', '9', '9', '"'},
+    {&KEY_NSPIRE_6, '6', '6', '6', '6', '\''}, {&KEY_NSPIRE_7, '7', '7', '7', '7', '{'},
+    {&KEY_NSPIRE_8, '8', '8', '8', '8', '}'}, {&KEY_NSPIRE_9, '9', '9', '9', '9', '"'},
     {&KEY_NSPIRE_SPACE, ' ', ' ', ' ', ' ', 0}, {&KEY_NSPIRE_PERIOD, '.', '.', '.', '.', ';'},
     {&KEY_NSPIRE_PLUS, '+', '+', '+', '+', '|'}, {&KEY_NSPIRE_MINUS, '-', '-', '-', '-', '_'},
     {&KEY_NSPIRE_NEGATIVE, '-', '-', '-', '-', '~'},
-    {&KEY_NSPIRE_MULTIPLY, '*', '*', '*', '*', '&'},
+    {&KEY_NSPIRE_MULTIPLY, '*', '*', '*', '*', '"'},
     {&KEY_NSPIRE_DIVIDE, '/', '/', '/', '/', '\\'}, {&KEY_NSPIRE_EXP, '^', '^', '^', '^', '`'},
-    {&KEY_NSPIRE_LP, '(', '(', '(', '(', '{'}, {&KEY_NSPIRE_RP, ')', ')', ')', ')', '}'},
-    {&KEY_NSPIRE_EQU, '=', '=', '=', '=', '$'}, {&KEY_NSPIRE_COLON, ':', ':', ':', ':', ';'},
+    {&KEY_NSPIRE_LP, '(', '(', '(', '(', '['}, {&KEY_NSPIRE_RP, ')', ')', ')', ')', ']'},
+    {&KEY_NSPIRE_EQU, '=', '=', '=', '=', 0}, {&KEY_NSPIRE_COLON, ':', ':', ':', ':', ';'},
     {&KEY_NSPIRE_APOSTROPHE, '\'', '"', '\'', '"', 0}, {&KEY_NSPIRE_QUOTE, '"', '"', '"', '"', 0},
     {&KEY_NSPIRE_LTHAN, '<', '<', '<', '<', 0}, {&KEY_NSPIRE_GTHAN, '>', '>', '>', '>', 0},
 };
 #define NCHARS (int)(sizeof(chars) / sizeof(chars[0]))
+
+/* Modifier strings share chars[]'s press state, including while overlaid. */
+struct modkey { const t_key *key; const char *ctrl, *shift; };
+static const struct modkey modkeys[] = {
+    {&KEY_NSPIRE_DIVIDE, "\\frac{", "\\"},
+    {&KEY_NSPIRE_EXP, "\\sqrt[]{}", 0},
+    {&KEY_NSPIRE_MINUS, 0, "\\frac{d}{dx}"},
+    {&KEY_NSPIRE_PLUS, 0, "\\int "},
+};
+#define NMODKEYS (int)(sizeof(modkeys) / sizeof(modkeys[0]))
 
 /* Math keys type text; with Ctrl they type the LaTeX form. */
 struct strkey { const t_key *key; const char *text, *ctrl; int abc_only; };
@@ -1424,9 +1693,47 @@ static int ctl_down(int k) {
     case K_CHATS: return isKeyPressed(KEY_NSPIRE_CAT);
     case K_IME: /* Chinese / English: ctrl+space, or the scratchpad key */
         return isKeyPressed(KEY_NSPIRE_SCRATCHPAD) ||
-               (isKeyPressed(KEY_NSPIRE_CTRL) && isKeyPressed(KEY_NSPIRE_SPACE));
+               ((isKeyPressed(KEY_NSPIRE_CTRL) || ctrl_latched) &&
+                isKeyPressed(KEY_NSPIRE_SPACE));
     }
     return 0;
+}
+
+static void consume_ctrl(void) {
+    if (ctrl_latched) {
+        ctrl_latched = 0;
+        dirty = 1;
+    }
+}
+
+static void consume_modifiers(void) {
+    consume_ctrl();
+    if (shift_latched) {
+        shift_latched = 0;
+        dirty = 1;
+    }
+}
+
+/* Physical keys only; a null key cancels without inserting. */
+static void ineq_key(const t_key *key) {
+    if (!ineq_open) return;
+    static const t_key *const digits[] = {
+        &KEY_NSPIRE_1, &KEY_NSPIRE_2, &KEY_NSPIRE_3,
+        &KEY_NSPIRE_4, &KEY_NSPIRE_5, &KEY_NSPIRE_6,
+    };
+    static const char *const text[] = {
+        "\\ne ", "\\le ", "\\ge ", "<", ">", "\\approx ",
+    };
+    for (int i = 0; i < 6; ++i) {
+        if (key == digits[i] && !overlay) {
+            ime_commit_raw();
+            input_append_str(text[i]);
+            break;
+        }
+    }
+    ineq_open = 0;
+    consume_modifiers();
+    dirty = 1;
 }
 
 static int handle_event(int ev);
@@ -1651,34 +1958,92 @@ static int poll_keys(void) {
         if (ev && !handle_event(ev)) stay = 0;
     }
 
-    int shift = isKeyPressed(KEY_NSPIRE_SHIFT);
-    int ctrl = isKeyPressed(KEY_NSPIRE_CTRL);
+    USTEP(31);
+    int held_shift = isKeyPressed(KEY_NSPIRE_SHIFT);
+    int held_ctrl = isKeyPressed(KEY_NSPIRE_CTRL);
+    USTEP(32);
+    int menu_block = ineq_open;
+    if (held_shift && !prev_shift) shift_used = 0;
+    if (held_ctrl && !prev_ctrl) ctrl_used = 0;
+    if (held_ctrl && held_shift) ctrl_used = shift_used = 1;
+    if (menu_block && ((held_ctrl && !prev_ctrl) || (held_shift && !prev_shift))) {
+        ctrl_used = shift_used = 1;
+        ineq_key(0);
+    }
+    if (!held_shift && prev_shift && !shift_used) {
+        shift_latched = !shift_latched;
+        dirty = 1;
+    }
+    prev_shift = held_shift;
+    if (!held_ctrl && prev_ctrl && !ctrl_used) {
+        ctrl_latched = !ctrl_latched;
+        dirty = 1;
+    }
+    prev_ctrl = held_ctrl;
+    /* Capture the chord before the space key consumes the latch. */
+    int ime_down = ctl_down(K_IME);
+    int ctrl_space = (held_ctrl || ctrl_latched) && isKeyPressed(KEY_NSPIRE_SPACE);
     for (int i = 0; i < NSTRINGS; ++i) {
         int down = isKeyPressed(*strings[i].key) ? 1 : 0;
-        if (down && !prev_string[i] && !overlay && !(strings[i].abc_only && QWERTY)) {
+        int ctrl = held_ctrl || ctrl_latched;
+        if (down && held_ctrl) ctrl_used = 1;
+        if (down && held_shift) shift_used = 1;
+        if (down && !prev_string[i] && !menu_block && !overlay && !(strings[i].abc_only && QWERTY)) {
             ime_commit_raw();
             input_append_str(ctrl ? strings[i].ctrl : strings[i].text);
+        }
+        /* In QWERTY the shared pi/EE keys are handled by chars[] below. */
+        if (down && !prev_string[i] && !(strings[i].abc_only && QWERTY)) {
+            if (menu_block) ineq_key(strings[i].key);
+            consume_modifiers();
         }
         prev_string[i] = (uint8_t)down;
     }
     for (int i = 0; i < NCHARS; ++i) {
         int down = isKeyPressed(*chars[i].key) ? 1 : 0;
+        int ctrl = held_ctrl || ctrl_latched;
+        if (down && held_ctrl) ctrl_used = 1;
+        if (down && held_shift) shift_used = 1;
+        int shift = held_shift || shift_latched;
         /* ctrl+space switches Chinese / English (K_IME); it types nothing. */
-        if (ctrl && chars[i].key == &KEY_NSPIRE_SPACE) down = 0;
         char c = ctrl ? chars[i].ctrl
                : QWERTY ? (shift ? chars[i].qupper : chars[i].qlower)
                         : (shift ? chars[i].upper : chars[i].lower);
-        if (down && !prev_char[i] && c && !handle_event((unsigned char)c)) stay = 0;
+        if (down && !prev_char[i]) {
+            const char *text = 0;
+            for (int m = 0; m < NMODKEYS; ++m)
+                if (chars[i].key == modkeys[m].key)
+                    text = ctrl ? modkeys[m].ctrl : shift ? modkeys[m].shift : 0;
+            if (menu_block) {
+                ineq_key(chars[i].key);
+            } else if (ctrl && chars[i].key == &KEY_NSPIRE_EQU) {
+                if (!overlay) { ineq_open = 1; dirty = 1; }
+            } else if (text) {
+                if (!overlay) {
+                    ime_commit_raw();
+                    int old_len = input_len;
+                    input_append_str(text);
+                    if (ctrl && chars[i].key == &KEY_NSPIRE_EXP && input_len > old_len) {
+                        cursor -= 3; /* ASCII template: just after '['. */
+                        dirty = 1;
+                    }
+                }
+            } else if (c && !(ctrl_space && chars[i].key == &KEY_NSPIRE_SPACE) &&
+                       !handle_event((unsigned char)c)) stay = 0;
+            consume_modifiers();
+        }
         prev_char[i] = (uint8_t)down;
     }
     for (int k = 0; k < K_COUNT; ++k) {
-        int down = ctl_down(k);
+        int down = k == K_IME ? ime_down : ctl_down(k);
+        if (down && held_ctrl) ctrl_used = 1;
+        if (down && held_shift) shift_used = 1;
         int pressed = down && !prev_ctl[k];
         int ev = 0;
         switch (k) {
         case K_ENTER: ev = EV_ENTER; break;
         case K_ESC: ev = EV_ESC; break;
-        case K_TAB: ev = shift ? EV_DOWN : EV_UP; break;
+        case K_TAB: ev = (held_shift || shift_latched) ? EV_DOWN : EV_UP; break;
         case K_THINK: ev = EV_THINK; break;
         case K_LAYOUT: ev = EV_LAYOUT; break;
         case K_MENU: ev = EV_MENU; break;
@@ -1687,19 +2052,38 @@ static int poll_keys(void) {
         case K_DEL:
             ev = EV_DEL;
             del_hold = down ? del_hold + 1 : 0;
-            if (del_hold > 15) pressed = 1; /* auto-repeat */
+            if (!down) ineq_del = 0;
+            if (ineq_del) pressed = 0;
+            if (!ineq_del && del_hold > 15) pressed = 1; /* auto-repeat */
             break;
         }
-        if (pressed && !handle_event(ev)) stay = 0;
+        if (pressed) {
+            int cancel = k == K_ESC && (ctrl_latched || shift_latched);
+            if (menu_block) {
+                ineq_key(0);
+                if (k == K_DEL) ineq_del = 1;
+            }
+            consume_modifiers();
+            if (!menu_block && !cancel && !handle_event(ev)) stay = 0;
+        }
         prev_ctl[k] = (uint8_t)down;
     }
-    if (arrows_enabled) {
+    if (arrows_enabled) { /* "arrows off" must keep the touchpad unread */
         touchpad_report_t report;
         int arrow = 0;
+        USTEP(33);
         if (touchpad_scan(&report) == 0 && report.pressed) arrow = (int)report.arrow;
+        USTEP(34);
+        if (arrow && held_ctrl) ctrl_used = 1;
+        if (arrow && held_shift) shift_used = 1;
+        if (!arrow) ineq_arrow = 0;
+        if (arrow && arrow != prev_arrow) {
+            if (menu_block) { ineq_key(0); ineq_arrow = 1; }
+            consume_modifiers();
+        }
         arrow_hold = arrow && arrow == prev_arrow ? arrow_hold + 1 : 0;
         /* Act on the press, then auto-repeat while held. */
-        if (arrow && (arrow != prev_arrow || (arrow_hold > 12 && arrow_hold % 3 == 0))) {
+        if (!menu_block && !ineq_arrow && arrow && (arrow != prev_arrow || (arrow_hold > 12 && arrow_hold % 3 == 0))) {
             if (arrow == TPAD_ARROW_UP) handle_event(EV_UP);
             if (arrow == TPAD_ARROW_DOWN) handle_event(EV_DOWN);
             if (arrow == TPAD_ARROW_LEFT) handle_event(EV_LEFT);
@@ -1752,15 +2136,19 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
     switch (opcode) {
     case OP_RESPONSE:
     case OP_ERROR:
+        USTEP(21);
         if (id != awaited_id) break;
         if (len) {
             char *text = malloc(len + 1);
+            USTEP(46);
             if (text) {
                 memcpy(text, p, len);
                 text[len] = '\0';
                 text_add(opcode == OP_ERROR ? "! " : "", text,
                          opcode == OP_ERROR ? KIND_INFO : KIND_AI, 0);
+                USTEP(47);
                 free(text);
+                USTEP(48);
             }
         }
         waiting = 0;
@@ -1768,6 +2156,7 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         dirty = 1;
         break;
     case OP_BLOCK: {
+        USTEP(12);
         if (len < 12) break;
         int kind = p[0], bpp = p[1], encoding = p[6], flags = p[7];
         int w = (int)get_u16(p + 2), h = (int)get_u16(p + 4);
@@ -1776,7 +2165,9 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         if (!data) break;
         if (kind >= KIND_COUNT) kind = KIND_AI;
         if (kind == KIND_USER) blocks_remove_echo(block_id);
+        USTEP(15);
         blocks_add(kind, bpp, (flags & 1) ? 0 : 5, w, h, block_id, data, bytes);
+        USTEP(16);
         if (kind == KIND_AI && !(flags & 1)) anchor = nblocks - 1;
         else if (kind == KIND_USER) anchor = -1;
         break;
@@ -1785,7 +2176,9 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         screen_store(p, len);
         break;
     case OP_STATE:
+        USTEP(23);
         state_apply((const char *)p, len);
+        USTEP(24);
         break;
     case OP_CLEAR:
         blocks_clear();
@@ -1832,6 +2225,7 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         break;
     }
     case OP_PREVIEW: {
+        USTEP(29);
         if (id != input_rev) break; /* rendered from text that has changed since */
         if (len < 12) {
             preview_clear();
@@ -1843,7 +2237,9 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         if (h > PREVIEW_MAX_H) break;
         uint8_t *data = image_decode(bpp, w, h, encoding, p + 12, len - 12, &bytes);
         if (!data) break;
+        USTEP(42);
         free(preview.data);
+        USTEP(43);
         preview.data = data;
         preview.bpp = (uint8_t)bpp;
         preview.w = (uint16_t)w;
@@ -1865,6 +2261,10 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
             tx_post(TX_DUMP, OP_DUMP, id, dump_buf, dump_encode(dump_buf));
         break;
     }
+#if HANG_DIAG
+    if (opcode == OP_RESPONSE || opcode == OP_ERROR) USTEP(22);
+    if (opcode == OP_PREVIEW) USTEP(30);
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -1927,6 +2327,7 @@ static void lut_init(void) {
 }
 
 int main(void) {
+    resolve_callback_abi();
     if (!resolve_os_abi())
         return fail("This build needs a TI-Nspire CX II CAS with OS 6.2.0.333 or 6.4.0.74.");
     back = malloc(W * H * 2);
@@ -1972,6 +2373,9 @@ int main(void) {
     for (int i = 0; i < NCHARS; ++i) prev_char[i] = 1;
     for (int i = 0; i < NSTRINGS; ++i) prev_string[i] = 1;
     for (int i = 0; i < K_COUNT; ++i) prev_ctl[i] = 1;
+    ctrl_latched = prev_ctrl = ctrl_used = 0;
+    shift_latched = prev_shift = shift_used = 0;
+    ineq_open = ineq_del = ineq_arrow = 0;
 
     for (;;) {
         loop_beat++;
@@ -2022,7 +2426,9 @@ int main(void) {
         }
         STEP(3);
         if (rx_ready) {
+            USTEP(10);
             handle_message(rx_opcode, rx_id, rx_buf, rx_len);
+            USTEP(11);
             rx_ready = 0;
         }
         STEP(4);
@@ -2057,12 +2463,14 @@ int main(void) {
          * still touches the LCD registers now and then. */
         STEP(7);
         present();
+        crumb_paint();
         if (scan[0] && LCD_BASE != (uint32_t)(uintptr_t)scan[scan_front])
             LCD_BASE = (uint32_t)(uintptr_t)scan[scan_front];
         LCD_CURSOR_CLIP = 0x3F3Fu;
         LCD_CURSOR_XY = 0x03FF03FFu;
         STEP(8);
         TCC_TASK_SLEEP(TICKS_PER_FRAME);
+        USTEP(41);
     }
     STEP(9);
 

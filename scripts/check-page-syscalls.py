@@ -6,6 +6,8 @@ define jumps into nowhere and takes the OS down (TI_NN_GetConnMaxPktSize did,
 on 2026-09-29).  Source-level check: every TI_NN_*/TCT_*/TCC_*/touchpad_*
 call in the given C files must be in the map of every supported OS
 (CX II CAS 6.2.0.333 and 6.4.0.74).
+Also check the callback's direct Read/Write/interrupt entry addresses against
+those maps; the runtime instruction-word checks remain mandatory.
 
 The maps come from the Ndless checkout: $NDLESS_ROOT, else .deps/ndless,
 else %LOCALAPPDATA%/NspireAI/ndless (where scripts/win/build-calc.sh puts it).
@@ -29,6 +31,11 @@ WRAPPERS = {"touchpad_scan": "touchpad_read"}
 IGNORED = {"TCC_TASK_SLEEP", "TCC_CREATE_TASK"}
 # Both map styles: MakeName(0X1000A9F0, "x") and MakeName\t(0x1000a9f0,  "x").
 MAKENAME = re.compile(r'MakeName\s*\(\s*0[xX][0-9A-Fa-f]+\s*,\s*"([^"]+)"\s*\)')
+MAP_ADDRESS = re.compile(r'MakeName\s*\(\s*(0[xX][0-9A-Fa-f]+)\s*,\s*"([^"]+)"\s*\)')
+CALLBACK_OS_IDS = {"6.2.0.333": "CX2_CAS_6_2_0_333_OSID",
+                   "6.4.0.74": "CX2_CAS_6_4_0_74_OSID"}
+CALLBACK_TARGETS = {"read_addr": "TI_NN_Read", "write_addr": "TI_NN_Write",
+                    "interrupts_addr": "TCT_Local_Control_Interrupts"}
 
 
 def ndless_root() -> Path:
@@ -44,10 +51,25 @@ def ndless_root() -> Path:
 def main(paths: list[str]) -> int:
     idc_dir = ndless_root() / IDC_DIR
     maps = {v: set(MAKENAME.findall((idc_dir / f"OS_cascx2-{v}.idc").read_text())) for v in OS_VERSIONS}
+    addresses = {
+        v: {(name, int(addr, 16)) for addr, name in MAP_ADDRESS.findall(
+            (idc_dir / f"OS_cascx2-{v}.idc").read_text())}
+        for v in OS_VERSIONS
+    }
     failed = False
     for path in paths:
         text = Path(path).read_text()
         text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        if "resolve_callback_abi" in text:
+            resolver = text.split("static void resolve_callback_abi(void)", 1)[1]
+            for version, os_id in CALLBACK_OS_IDS.items():
+                case = re.search(r"case\s+" + os_id + r"\s*:(.*?)\bbreak;", resolver, re.S)
+                for variable, target in CALLBACK_TARGETS.items():
+                    value = re.search(r"\b" + variable + r"\s*=\s*(0[xX][0-9A-Fa-f]+)u?\s*;",
+                                      case[1] if case else "")
+                    if not value or (target, int(value[1], 16)) not in addresses[version]:
+                        print(f"FAIL: {path}: direct {target} address disagrees with OS {version} map")
+                        failed = True
         for name in sorted(set(re.findall(r"\b((?:TI_NN|TCT|TCC|touchpad)_\w+)\s*\(", text))):
             if name in IGNORED:
                 continue

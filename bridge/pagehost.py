@@ -90,16 +90,26 @@ HELP_PAGES = [
 **0** next page
 """,
     """\
-## Symbols: hold ctrl
-- `(` `)` give `{` `}` · `7` `8` give `[` `]`
-- `÷` gives `\\` · `−` gives `_` · `=` gives `$`
-- `×` gives `&` · `+` gives `|` · `.` gives `;`
-- `1` `!` · `2` `@` · `3` `#` · `0` `%` · `4` `5` `<` `>`
+## Symbols
+Tap ctrl/shift, then the key, or hold it.
+Ctrl mappings:
+- `(` `)` -> `[` `]`; `7` `8` -> `{` `}`
+- `=` opens inequality menu: choose **1-6**
+- `×` -> `"`; `÷` -> `\\frac{`; `^` -> `\\sqrt[]{}`
+  Type index, right twice, radicand, right once.
+- `−` -> `_`; `+` -> `|`; `.` -> `;`
+- `1` `2` `3` -> `!` `@` `#`
+- `4` `5` `6` `9` `0` -> `<` `>` `'` `"` `%`
+Shift mappings:
+- `÷` -> `\\`; `−` -> `d/dx` (`\\frac{d}{dx}`)
+- `+` -> `\\int `; letters -> upper case
+Esc cancels latched ctrl/shift or the menu.
 
 ## Math keys
 - `x²` types `^2`; with ctrl `\\sqrt{`
 - fraction key types `\\frac{`; with ctrl `}{`
 - `e^x` `10^x` `trig` type `e^` `10^` `\\sin(`
+- With ctrl: `\\ln(` `\\log(` `\\cos(`
 """,
 ]
 HELP_TEXT = "\n".join(HELP_PAGES)  # part of the menu version

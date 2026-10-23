@@ -293,9 +293,9 @@ class NavNetBridge:
                     # latest (shown by the control "status" command).
                     self.telemetry = payload.decode("ascii", "replace")
                     now = time.monotonic()
-                    # A heartbeat line every 10 s shows in the log when
-                    # the page loop stopped, if it ever does.
-                    if now - getattr(self, "telemetry_logged", 0.0) >= 10.0:
+                    # Log normal heartbeats every 10 s; stall telemetry
+                    # must reach the log immediately.
+                    if "stall=" in self.telemetry or now - getattr(self, "telemetry_logged", 0.0) >= 10.0:
                         print(f"page {self.telemetry}", flush=True)
                         self.telemetry_logged = now
                     self.telemetry_at = now

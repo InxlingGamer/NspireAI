@@ -175,9 +175,14 @@ or environment. The first visible model in server order is the default, also
 used if the configured slug is unavailable. Model lists are cached for the run
 and refreshed on account change. System text becomes Responses `instructions`;
 history is sent in full with `store:false` and `stream:true`. Web tools use the
-existing bounded tool loop. Low/high/max thinking map to low/high/high; off
-and default omit reasoning. If that model rejects reasoning, it is removed
-once and stays disabled for that model during the run.
+existing bounded tool loop. Low/high/max thinking map to low/high/high. The
+page opens at "off" every time, so off (or no tag) uses the PC default
+`CHATGPT_REASONING` (`off`, `low` or `high`; default **high**, chosen
+2026-10-23 for exact multi-step math such as backprop and Hessians; `off`
+omits reasoning). The stream read timeout is 180 s
+(`CHATGPT_READ_TIMEOUT_SECONDS`) because reasoning can be silent for a long
+time; the page gives up after 240 s. If that model rejects reasoning, it is
+removed once and stays disabled for that model during the run.
 
 Credentials live in `%APPDATA%\NspireAI\chatgpt\` (or
 `<NSPIREAI_HOME>\chatgpt\`). Each client/account pair has its own encrypted

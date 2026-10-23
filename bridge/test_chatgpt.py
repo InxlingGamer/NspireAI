@@ -436,7 +436,8 @@ class BackendTests(unittest.TestCase):
     def test_request_body_and_history(self):
         self.assertEqual(self.backend.complete(self.messages), "answer")
         self.assertEqual(self.http.bodies[0], dict(model="first", store=False, stream=True,
-            instructions="system text", input=[dict(role="user", content="hello")]))
+            instructions="system text", input=[dict(role="user", content="hello")],
+            reasoning={"effort": "high"}))
         self.assertEqual(self.messages[0]["role"], "system")
 
     def test_models_server_order_selection_and_cache(self):
@@ -527,9 +528,15 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(len(self.http.bodies), 1)
 
     def test_effort_mapping(self):
-        for effort, expected in ((None, None), ("off", None), ("low", "low"), ("high", "high"), ("max", "high")):
-            self.http.streams = [completed()]
-            self.backend.complete(self.messages, effort=effort)
+        for default, effort, expected in ((None, None, "high"), (None, "off", "high"), ("off", None, None),
+                                          ("off", "off", None), ("low", "off", "low"), ("off", "low", "low"),
+                                          ("off", "high", "high"), ("off", "max", "high")):
+            env = {"CHATGPT_REASONING": default} if default else {}
+            with patch.dict(os.environ, env), patch("bridge.chatgpt_backend.read_env_file", return_value={}):
+                if not default:
+                    os.environ.pop("CHATGPT_REASONING", None)
+                self.http.streams = [completed()]
+                self.backend.complete(self.messages, effort=effort)
             self.assertEqual(self.http.bodies[-1].get("reasoning"), {"effort": expected} if expected else None)
 
     def test_401_refresh_then_success(self):

@@ -1105,6 +1105,36 @@ def _normalize(latex: str, display: bool = False, strip_delimiters: bool = False
     return _normalize_tokens(_tokens(latex), display, strip_delimiters, 0).strip()
 
 
+_MANDATORY_ARGUMENTS = {
+    **dict.fromkeys(("\\frac", "\\dfrac", "\\binom", "\\overset", "\\underset"), 2),
+    **dict.fromkeys(("\\sqrt", "\\hat", "\\bar", "\\vec", "\\dot", "\\ddot", "\\tilde",
+                     "\\widehat", "\\widetilde", "\\overline", "\\underline", "\\mathbf",
+                     "\\mathrm", "\\mathit", "\\mathbb", "\\mathcal", "\\mathsf", "\\mathtt",
+                     "\\boldsymbol", "\\operatorname"), 1),
+}
+
+
+def _math_argument(tokens: Sequence[str], start: int) -> tuple[list[str], int]:
+    """One argument, including arguments of a bare nested math command."""
+    inner, end = _argument(tokens, start)
+    if len(inner) != 1:
+        return inner, end
+    index = start
+    while index < len(tokens) and tokens[index].isspace():
+        index += 1
+    if index >= len(tokens) or tokens[index] == "{":
+        return inner, end
+    command = _RENAME.get(inner[0], inner[0])
+    arity = _MANDATORY_ARGUMENTS.get(command, 0)
+    if command == "\\sqrt":
+        end = _optional_argument(tokens, end)
+    elif command == "\\operatorname" and end < len(tokens) and tokens[end] == "*":
+        end += 1
+    for _ in range(arity):
+        _inner, end = _math_argument(tokens, end)
+    return list(tokens[index:end]), end
+
+
 def _normalize_tokens(tokens: Sequence[str], display: bool, strip: bool, depth: int) -> str:
     # TeX primitives that split their whole group: {a \over b}, {n \choose k}.
     for primitive, command in (("\\over", "\\frac"), ("\\choose", "\\binom"), ("\\atop", "\\genfrac{}{}{0}{}")):
@@ -1175,18 +1205,36 @@ def _normalize_tokens(tokens: Sequence[str], display: bool, strip: bool, depth: 
             arrow = {"\\xrightarrow": "\\longrightarrow", "\\xleftarrow": "\\longleftarrow",
                      "\\xRightarrow": "\\Longrightarrow", "\\xLeftarrow": "\\Longleftarrow"}[token]
             out.append("\\overset{" + _normalize_tokens(inner, False, strip, depth + 1) + "}{" + arrow + "}")
+        elif (_RENAME.get(token, token) in _MANDATORY_ARGUMENTS
+              and (token not in _TEXT_COMMANDS or token == "\\mathrm")):
+            command = _RENAME.get(token, token)
+            arity = _MANDATORY_ARGUMENTS[command]
+            if command == "\\frac" and display and depth == 0:
+                command = "\\dfrac"
+            elif command == "\\dfrac" and strip:
+                command = "\\frac"
+            out.append(command)
+            if command == "\\sqrt":
+                end = _optional_argument(tokens, index)
+                out.append("".join(tokens[index:end]).strip())
+                index = end
+            for _ in range(arity):
+                inner, index = _math_argument(tokens, index)
+                out.append("{" + _normalize_tokens(inner, False, strip, depth + 1) + "}")
+        elif token in ("^", "_"):
+            end = index
+            while end < count and tokens[end].isspace():
+                end += 1
+            if end < count and _RENAME.get(tokens[end], tokens[end]) in _MANDATORY_ARGUMENTS:
+                inner, index = _math_argument(tokens, index)
+                out.append(token + "{" + _normalize_tokens(inner, False, strip, depth + 1) + "}")
+            else:
+                out.append(token)
         elif token in _TEXT_COMMANDS:
             inner, index = _argument(tokens, index)
             command = {"\\textbf": "\\mathbf", "\\textit": "\\mathit", "\\emph": "\\mathit",
                        "\\textsf": "\\mathsf", "\\texttt": "\\mathtt"}.get(token, "\\mathrm")
-            if token == "\\mathrm":
-                out.append("\\mathrm{" + _normalize_tokens(inner, False, strip, depth + 1) + "}")
-            else:
-                out.append(_math_text(_plain_text(inner), command))
-        elif token == "\\frac" and display and depth == 0:
-            out.append("\\dfrac")
-        elif token == "\\dfrac" and strip:
-            out.append("\\frac")
+            out.append(_math_text(_plain_text(inner), command))
         elif token == "\\not":
             following = tokens[index] if index < count else ""
             replacement = {"=": "\\neq ", "\\in": "\\notin ", "<": "\\nless ", ">": "\\ngtr ",
@@ -1934,6 +1982,22 @@ def _leading_operator(piece: Sequence[str]) -> str:
 
 def _display_math(latex: str, width: int, size: int, cfg: RenderConfig, plan: _FontPlan) -> list[_Placed]:
     """Lines of a display formula, each at most `width` wide; raises _MathError."""
+    try:
+        return _display_math_block(latex, width, size, cfg, plan)
+    except _MathError:
+        # Retry independent top-level source lines, without splitting groups or
+        # environments. Collect everything before painting, so failure is atomic.
+        tokens = [part for token in _tokens(latex)
+                  for part in (re.split(r"(\n)", token) if token.isspace() else [token]) if part]
+        rows = ["".join(row).strip() for row in _split_top(tokens, ("\n", "\\\\"))]
+        rows = [row for row in rows if row]
+        if len(rows) < 2:
+            raise
+        return [item for row in rows
+                for item in _display_math_block(row, width, size, cfg, plan)]
+
+
+def _display_math_block(latex: str, width: int, size: int, cfg: RenderConfig, plan: _FontPlan) -> list[_Placed]:
     latex = latex.strip()
     first, _last = _math_sizes(size)
     whole = _fit_size(latex, width, first, cfg, plan, True)

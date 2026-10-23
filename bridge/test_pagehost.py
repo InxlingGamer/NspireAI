@@ -124,6 +124,16 @@ class PageHostTests(unittest.TestCase):
         self.assertIn(OP_SCREEN, self.opcodes())
         self.assertIn(OP_CLEAR, self.opcodes())
 
+    def test_hello_accepts_callback_direct_marker(self):
+        for direct in (0, 1):
+            with self.subTest(direct=direct):
+                self.sent.clear()
+                self.host.on_hello(7, f"v=2;max=224;n=0;sid=0;mv=0;d={direct}".encode())
+                self.assertEqual(self.opcodes()[0], OP_STATE)
+                self.assertIn(OP_SCREEN, self.opcodes())
+                self.assertIn(OP_CLEAR, self.opcodes())
+                self.assertTrue(all(frame[2] == 7 for frame in self.sent))
+
     def test_answer_for_a_chat_the_user_left_is_not_shown(self):
         self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
         first = self.host.store.active()

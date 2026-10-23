@@ -28,7 +28,11 @@ def registry_installs():
                         with winreg.OpenKey(root, winreg.EnumKey(root, i)) as item:
                             name = winreg.QueryValueEx(item, "DisplayName")[0]
                             if "TI-Nspire" in name and "Student Software" in name:
-                                yield Path(winreg.QueryValueEx(item, "InstallLocation")[0])
+                                location = Path(winreg.QueryValueEx(item, "InstallLocation")[0])
+                                yield location
+                                # TI's installer can register the parent "TI Education"
+                                # directory, including for non-default installations.
+                                yield location / name
                     except OSError:
                         continue
         except OSError:

@@ -18,12 +18,14 @@ static const uint32_t ranges_6_2_0_333[][2] = {
     {0x10429800u, 0x1200u}, /* TCC_* incl. Create 0x1042A8C8 */
     {0x1042BC00u, 0x800u},  /* TCT_* control / protect */
     {0x103A5E00u, 0xA00u},  /* QUC_Receive/Send_To_Queue */
+    {0x100BAC00u, 0x100u},  /* TI_NN_Read 0x100BAC30, TI_NN_Write 0x100BAC58 */
 };
 
 static const uint32_t ranges_6_4_0_74[][2] = {
     {0x1048A300u, 0x600u},  /* usbd_delay_ms at 0x1048A534 */
     {0x10429800u, 0x1400u}, /* TCC_* incl. Create 0x1042A990, Sleep ~0x1042A28C */
     {0x1042BC00u, 0x900u},  /* TCT_* incl. Local_Control_Interrupts 0x1042BD70 */
+    {0x100BAB00u, 0x200u},  /* TI_NN_Read 0x100BAC24, TI_NN_Write 0x100BAC4C */
 };
 
 static int dump(const uint32_t (*ranges)[2], unsigned count) {

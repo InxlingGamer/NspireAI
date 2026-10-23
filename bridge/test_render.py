@@ -529,6 +529,86 @@ class MathTests(RenderTestCase):
             box = self.box(latex, display=True)
             self.assertGreater(box.height, single.height * 1.8, latex)
 
+    def test_bare_mandatory_arguments(self):
+        cases = [
+            (r"\sqrt3", r"\sqrt{3}"),
+            (r"9\sqrt3", r"9\sqrt{3}"),
+            (r"\sqrt[3]27", r"\sqrt[3]{2}7"),
+            (r"\sqrt[3]{27}", r"\sqrt[3]{27}"),
+            (r"\sqrt \pi", r"\sqrt{\pi}"),
+            (r"\sqrt\frac12", r"\sqrt{\frac{1}{2}}"),
+            (r"\frac\sqrt3\pi", r"\frac{\sqrt{3}}{\pi}"),
+            (r"x^\frac12", r"x^{\frac{1}{2}}"),
+            (r"x_\frac12", r"x_{\frac{1}{2}}"),
+            (r"x^\sqrt[3]27", r"x^{\sqrt[3]{2}}7"),
+            (r"\sqrt", r"\sqrt{}"),
+            (r"\frac1", r"\frac{1}{}"),
+            (r"\sqrt{9\cdot3}", r"\sqrt{9\cdot 3}"),
+            (r"\boxed{9\sqrt3}", r"{9\sqrt{3}}"),
+            (r"\text{a b}", r"\mathrm{a\ b}"),
+        ]
+        for command in ("frac", "dfrac", "tfrac", "cfrac", "binom", "dbinom", "tbinom"):
+            target = {"tfrac": "frac", "cfrac": "frac", "dbinom": "binom", "tbinom": "binom"}.get(command, command)
+            cases.append(("\\" + command + "12", "\\" + target + "{1}{2}"))
+        for command in ("hat", "bar", "vec", "dot", "ddot", "tilde", "overline", "underline",
+                        "mathbf", "mathrm", "mathit", "mathbb", "mathcal", "boldsymbol", "operatorname",
+                        "widehat", "widetilde", "mathsf", "mathtt"):
+            cases.append(("\\" + command + " x", "\\" + command + "{x}"))
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.assertEqual(render._normalize(source), expected)
+                # Empty/missing arguments may still use the existing fallback.
+                if source not in (r"\sqrt", r"\frac1"):
+                    self.assertGreater(render._mathtext_box(expected, 13, self.cfg.math_fontset, self.plan).width, 1)
+        self.assertEqual(render._normalize(r"\frac12", display=True), r"\dfrac{1}{2}")
+        self.assertEqual(render._normalize(r"\dfrac12", strip_delimiters=True), r"\frac{1}{2}")
+
+    def test_real_chatgpt_bare_root_answer_uses_mathtext(self):
+        answer = r"""\[
+3\sqrt{27}=3\sqrt{9\cdot3}
+=3\cdot3\sqrt3
+=\boxed{9\sqrt3}.
+\]"""
+        successes = []
+        original = render._mathtext_box
+
+        def count_success(*args, **kwargs):
+            box = original(*args, **kwargs)
+            successes.append(args[0])
+            return box
+
+        render._math_cache.clear()
+        self.addCleanup(render._math_cache.clear)
+        with mock.patch.object(render, "_mathtext_box", side_effect=count_success):
+            image = render.render_markdown(answer)
+        self.assert_has_ink(image)
+        self.assertGreater(len(successes), 0)
+        self.assertTrue(any(r"\sqrt{3}" in source for source in successes))
+        self.assertLess(count_of(image, render.CODE_BACKGROUND), 20)
+
+    def test_display_retries_independent_lines_after_failure(self):
+        original = render._display_math_block
+
+        def reject_block(source, *args):
+            if "\n" in source or r"\\" in source:
+                raise render._MathError("whole block rejected")
+            return original(source, *args)
+
+        for separator in ("\n", r"\\"):
+            with self.subTest(separator=separator):
+                with mock.patch.object(render, "_display_math_block", side_effect=reject_block):
+                    image = render.render_markdown(r"\[x=1" + separator + r"y=2\]")
+                self.assert_has_ink(image)
+                self.assertLess(count_of(image, render.CODE_BACKGROUND), 20)
+
+    def test_display_line_retry_preserves_groups_environments_and_failure(self):
+        for source in ("{x\ny}", "\\begin{matrix}x\ny\\end{matrix}", "x\n\\unknowncommand"):
+            with self.subTest(source=source):
+                with mock.patch.object(render, "_display_math_block", side_effect=render._MathError("rejected")):
+                    image = render.render_markdown(r"\[" + source + r"\]")
+                self.assert_has_ink(image)
+                self.assertGreater(count_of(image, render.CODE_BACKGROUND), 0)
+
     def test_matrices(self):
         plain = self.box("\\begin{matrix} a & b \\\\ c & d \\end{matrix}")
         self.assertGreater(plain.height, self.box("a").height * 2)

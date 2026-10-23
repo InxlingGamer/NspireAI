@@ -18,7 +18,10 @@ class InferenceHTTP(HTTP):
         except ImportError:
             self.client = None
         else:
-            self.client = httpx.Client(timeout=timeout, follow_redirects=False)
+            # Reasoning can stay silent for over a minute before the first
+            # text; the page itself gives up after 240 s.
+            read = max(timeout, float(os.environ.get("CHATGPT_READ_TIMEOUT_SECONDS", "180")))
+            self.client = httpx.Client(timeout=httpx.Timeout(timeout, read=read), follow_redirects=False)
 
     @contextmanager
     def stream(self, body, token):
@@ -228,6 +231,11 @@ class ChatGPTPlanBackend:
         instructions = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
         if instructions:
             body["instructions"] = instructions
+        if effort not in ("low", "high", "max"):
+            # The page opens at "off" every time, so "off" (and no tag) means
+            # the PC default: CHATGPT_REASONING = off|low|high, default high.
+            effort = (os.environ.get("CHATGPT_REASONING")
+                      or read_env_file(env_file_path()).get("CHATGPT_REASONING") or "high").strip().lower()
         if effort in ("low", "high", "max") and self.model not in self._no_reasoning:
             body["reasoning"] = {"effort": "low" if effort == "low" else "high"}
         if tools is not None:

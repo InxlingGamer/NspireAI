@@ -355,6 +355,26 @@ class PageStateTests(unittest.TestCase):
                 thread.return_value.start.assert_called_once()
 
 
+class PageTelemetryTests(unittest.TestCase):
+    def test_stall_pongs_log_immediately_and_preserve_payload(self):
+        bridge, _, _ = make_bridge()
+        bridge._closing = threading.Event()
+        bridge.handle_frame = Mock()
+        bridge.telemetry_logged = 100.0
+        payloads = [b"PONG b=42 s=3 u=12", b"PONG b=42 s=3 u=12 stall=2",
+                    b"PONG b=42 s=3 u=12 stall=3", b"PONG b=43 s=3 u=11",
+                    b"PONG b=44 s=8 u=8"]
+        process = Mock(stdout=io.StringIO("".join(
+            "RX " + encode(OP_PONG, 1, 7, p).hex() + "\n" for p in payloads)))
+        with patch("bridge.navnet_bridge.time.monotonic", side_effect=[101, 102, 103, 104, 113]), patch("builtins.print") as output:
+            bridge._read_helper(process)
+        self.assertEqual(output.call_args_list, [
+            unittest.mock.call("page " + payloads[i].decode("ascii"), flush=True)
+            for i in (1, 2, 4)])
+        self.assertEqual(bridge.telemetry, payloads[-1].decode("ascii"))
+        self.assertEqual(bridge.handle_frame.call_count, len(payloads))
+
+
 class HelperRecoveryTests(unittest.TestCase):
     def helper(self, pid):
         process = Mock(pid=pid, stdin=io.StringIO(), stdout=io.StringIO())

@@ -4305,3 +4305,132 @@ earlier answer redrawn from the session and a new "differentiate x^3sin(x)"
 answer (three-line `\[...\]` with `\left(\right)`, `\boxed{}`) both show as
 typeset formulas; the long one wraps at "=" onto a second row (page dump
 `var/chatgpt-math-fixed.png`).
+
+## 2026-10-23: calculator system prompt seen on the handheld
+
+Bridge `run-bridge.cmd chatgpt` started 11:14:35 with `DEFAULT_SYSTEM_PROMPT`
+(`2c565f0`), page `9cf58831…`, new chat from the page menu. One math question
+(request `70250498`, 28 bytes) answered; user: the answer showed short steps
+and a final answer, and the math rendered cleanly. Esc → BYE,
+`page_state: closed`.
+
+## 2026-10-23: reasoning default high; laptop package; keyboard; render braces
+
+- **Reasoning:** `CHATGPT_REASONING` (env file; default `high`) is used when the
+  page sends `#think:off` (the page always opens at off). Stream read timeout
+  180 s (`CHATGPT_READ_TIMEOUT_SECONDS`). A high-reasoning answer on the
+  calculator came back in < 10 s.
+- **Laptop package** (`scripts/win/make-laptop-package.py`, `packaging/laptop/`):
+  clean install from the zip into a scratch folder with spaces passed in 55 s
+  on this PC (venv, requirements, real mathtext self-check, three .lnk files);
+  `status.ps1`/`stop.ps1`/`start.ps1 -DryRun` correct. Details:
+  `docs/laptop-package-verification.md`. Not tried on the laptop.
+- **Keyboard (page `425e1363`, then `3d3e2046`):** one-shot ctrl and shift
+  (tap, then the key; held still works; "ctrl"/"shft"/"c+s" in the top bar;
+  Esc cancels only the latch), ctrl+( ) = [ ], ctrl+7/8 = { }, ctrl+= opens an
+  inequality strip (1-6: \ne \le \ge < > \approx), ctrl+x = ", ctrl+÷ =
+  \frac{, ctrl+^ = \sqrt[]{} with the cursor in [ ] (`3d3e2046`), shift+÷ = \,
+  shift+− = \frac{d}{dx}, shift++ = \int. User: "The keys worked" (on
+  `425e1363`). `3d3e2046` not yet checked key by key.
+- **Garbled answer:** `\[3\sqrt{27}=...=\boxed{9\sqrt3}.\]` was drawn as raw
+  LaTeX: mathtext rejects brace-less arguments (`\sqrt3`, `\frac12`,
+  `\tfrac13` was drawn as the word "tfrac"). Fixed in `bridge/render.py`
+  (TeX-style bracing of mandatory arguments, per-line fallback for multi-line
+  display math). `scripts/check-render-corpus.py` (ask/render) found 0 raw
+  segments and 0 unknown commands over 14 hand samples + 16 real ChatGPT
+  answers to CS 583-style questions (`var/render-corpus/`), all inspected.
+
+## 2026-10-23: hard freeze while typing a long math question (cause found, not fixed yet)
+
+Page `3d3e2046`, ChatGPT bridge. User typed
+`backprop z1=w0 x, z2=w1 ReLU(z1), L=1/2(z2-y)^2, x=1, ...`; at about 50
+characters the screen went black and the handheld hung (reset + Ndless).
+
+- Log: preview requests (opcode 18) / replies (19, 6-7 frames each) per typing
+  pause; the page went silent right after the reply for 50 characters
+  (`CLIENT silent for 35746 ms` 36 s later). `NspireRemoteControl info`: no
+  crash record. No earlier session had ever typed more than 25 characters.
+- Controlled tests with `pagectl type`-style injection (one character per
+  0.6 s, `scripts/page-typetest.py <label> <text> [dump_every]`):
+  1. 72 plain letters (no math, so empty previews): **alive**, second input
+     row fine.
+  2. The exact text, one character at a time (~50 previews): **froze at
+     character 51**, same point as the user.
+  3. Fresh page: first 46 characters in one injection (one preview), then
+     47..60 one at a time (~14 previews, same images incl. the ones before
+     both freezes): **alive at 60**.
+  So it depends on how many preview replies arrive, not on one image or on
+  the length.
+- Code review: no leak (each preview frees the previous one), all drawing and
+  decode paths bounds-checked. **Cause:** Ndless's SWI syscall handler is not
+  reentrant (`ndless/src/resources/ints.c`: caller spsr/lr kept in global
+  slots + one recursion pair; `syscalls.c`: "non-reentrant swi handler").
+  The page's NavNet callback task sits in `TI_NN_Read` (SWI) almost all the
+  time while the UI task makes SWI calls (malloc/free per preview,
+  touchpad_scan per frame, ...). When one task enters/leaves an SWI while the
+  other is inside one, a task returns through the other's saved lr/spsr:
+  hard freeze. Each 7-frame preview is another chance. Very likely also
+  upstream's "died after ~2 h" bug.
+- Fix in progress: the callback calls `TI_NN_Read`/`TI_NN_Write` directly at
+  the OS addresses the Ndless map gives (OS 49: 0x100BAC24 / 0x100BAC4C;
+  OS 46: 0x100BAC30 / 0x100BAC58), verified against instruction words from
+  an osdump taken on the handheld, falling back to SWI if they differ.
+  `osdump.tns` `b427ef95…` (adds those ranges) uploaded 2026-10-23 13:0x,
+  verified; the user has not run it yet.
+
+## 2026-10-23: typing freeze fixed (page `83ece8da…`, direct NavNet calls)
+
+- `osdump.tns` `b427ef95…` run on the handheld (OS 6.4.0.74, 9,504 bytes,
+  4 ranges). Disassembly (capstone): `TI_NN_Read` 0x100BAC24 = `push {r4,r5}`,
+  clamps a timeout of 1..0xF22F to 0xF230 (62 s), tail-branches to
+  0x100CC17C; `TI_NN_Write` 0x100BAC4C = one-word stub `b 0x100CC080`;
+  `TCT_Local_Control_Interrupts` 0x1042BD70 = Nucleus leaf (mrs, swap I/F
+  bits, msr, return 0/-1, bx lr). `analyze-osdump.py 49` still VERIFIED
+  TCC_Task_Sleep 0x1042A28C (same OS image).
+- `src/page/page.c` (Codex `task-mvl7dgfj-8h0e06`, reviewed): the callback
+  calls Read/Write/interrupt control through pointers resolved in `main()`
+  before `TI_NN_StartService`, verified against the first three words above
+  (OS 46 has no dump: stays on SWI); libc copies/compares in the callback
+  replaced by local loops; HELLO reports `d=1` (direct) / `d=0` (SWI).
+  Ndless's handler restores the caller's CPSR and runs the target in SVC
+  mode, so the direct call is equivalent minus the shared saved lr/spsr.
+  Disassembly of the built ELF: no `svc` reachable from `service_callback`
+  (only indirect calls: sleep/Read/Write/interrupt pointers).
+- Build `83ece8da…` (46,496 bytes; NGC alloc 52,508 <= 60,000), Zehn,
+  syscall map check, 481 host tests: pass. Uploaded, sha256 readback verified.
+- Handheld, ChatGPT bridge: HELLO `d=1`. `scripts/page-typetest.py`, one
+  character per 0.6 s: backprop question (80 chars) 3 times, then a
+  263-character softmax/backprop question (3 min 11 s nonstop): **page alive
+  every time; 414 preview replies (up to 12 frames each)** in this bridge run
+  (before: hard freeze after ~50). No SEVERE/ERR/DISCONNECTED in the log.
+- **Then a hang on the first answer** (same page session, ~10 min open, after
+  the 414 previews): injected the backprop question + Enter. Host sent the
+  question image (OP_BLOCK 13 frames; page alive after it, PONG b=15231), the
+  first answer strip (14 frames, 2,900 bytes), the second (4 frames), OP_RESPONSE,
+  OP_STATE; then no PONG, OP_DUMP_REQ unanswered, host writes `-2` within ~1 s,
+  `DISCONNECTED reason=node-removed` ~70 s later. User's photo: screen intact
+  (not black), top bar "thinking", question image drawn, answer not drawn, keys
+  dead. Reset + Ndless; `NspireRemoteControl info`: no crash record. The answer
+  (236 chars, saved in session 1) = two 120-row strips, 320 px: ordinary.
+  Codex read-only review (`task-mvl89x5m-pleya2`): no endless loop or overrun on
+  the answer path; only unbounded loop is `clean_dcache` (test-and-clean);
+  fragment reassembly has validation gaps (host never sends such input).
+  Cause unknown. Next: diagnostic build with on-screen breadcrumbs (both tasks'
+  step codes painted into the scanout buffers with a by-line cache clean, so a
+  photo after a hang shows where each task was) + stall telemetry PONGs.
+
+## 2026-10-23: diagnostic page `25332484…` (HANG_DIAG breadcrumbs, stall PONG)
+
+- Codex `task-mvl8i7eb-7g8l43` (reviewed): `HANG_DIAG 1` adds UI/callback step
+  codes painted into both scanout buffers (bottom-right, black on yellow, hex
+  `UU/CCOORR`), each painted column cleaned by MVA + write-buffer drain; stall
+  PONG (`u=`, `stall=` when the loop beat is >= 2 s old; bridge logs it at
+  once); fragment reassembly hardening (consistent total, exact completion,
+  subtraction bounds, oversized read). Claude removed ~150 per-key step
+  repaints per frame (timing). Font = page-local nspire-io table. ELF: no
+  `svc` reachable from `service_callback`. Alloc 54,132; 482 tests pass.
+- Handheld (HELLO `d=1`, same chat S1 as the hang): the hanging backprop
+  question + 4 other long math questions answered and rendered; then 4 x 80
+  chars of preview typing + send, and the 263-char run + send: all alive.
+  488 previews, 7 answers, no `stall=`, no SEVERE/ERR/DISCONNECTED.
+  The hang did not reproduce.
