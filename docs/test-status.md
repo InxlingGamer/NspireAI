@@ -4072,3 +4072,42 @@ Next test (needs the user to reset the handheld first): run the link at
 `NSPIRE_CLIENT_KEEPALIVE_MS=20 NSPIRE_CLIENT_IDLE_KEEPALIVE_MS=20`, about 12
 times the packet rate. A failure after about 10 minutes would confirm the
 packet count; if it again takes about two hours, time is the cause.
+
+---
+
+# Fork verification record (InxlingGamer/NspireAI)
+
+Target: TI-Nspire CX II CAS, **OS 6.4.0.74**, stock Ndless r2022 (installer
+sha256 `2370bc9e…`, resources `5994e509…`), host **Windows 10** with TI
+Student Software's NavNet stack and TI USB driver (no WinUSB).
+
+## 2026-10-23: TCC_Task_Sleep on 6.4.0.74 identified from a device dump
+
+- The first Windows-built probe was refused by Ndless with "requires at least
+  ndless 734003.2.0": MinGW's genzehn used the Microsoft bitfield layout and
+  wrote 8-byte Zehn entries. The probe never ran. Fixed (`-mno-ms-bitfields`,
+  struct-size assert) and every build now passes `scripts/check-zehn.py`.
+- `osdump.tns` (sha `3d395650…`) ran on the handheld and wrote
+  `osdump_out.tns` (8,984 bytes, sha `be523eaf…`). `scripts/analyze-osdump.py
+  49` prints `VERIFIED osid=49 TCC_Task_Sleep=0x1042A28C`: usbd_delay_ms calls
+  it; it calls TCT_Check_Stack, TCT_Protect, the internal suspend routine
+  0x1042A014 with r1=2, then tail-branches to TCT_Unprotect; TCC_Suspend_Task
+  follows at 0x1042A2D4 (r1=1, same routine) and TCC_Resume_Task at 0x1042A31C.
+
+## 2026-10-23: first page round trip on OS 6.4.0.74 through Windows
+
+Page `nspire_ai.tns` sha `b406fe22…` (alloc 50,188), resolving TCC_Task_Sleep
+per OS id with a prologue check. Bridge `scripts\win\run-bridge.cmd echo`.
+
+- Page opened, HELLO received: `RX opcode=9 ... v=2;w=320;h=240;bpp=4;max=224`.
+- Typing produced preview requests (opcode 18) and host previews (opcode 19).
+- Enter: `RX opcode=3 request=194768898 bytes=17`; the session file recorded
+  the user text exactly as `hello`; host sent the user block (265 B), the
+  answer block (841 B), RESPONSE and STATE; every helper write returned OK.
+- The page's own framebuffer, dumped over USB with `pagectl.py dump`, shows
+  `hello` and `Echo (turn 1, think off): hello` with status `linked`
+  (`docs/evidence/2026-10-23-first-echo-os64.png`).
+
+This satisfies proof-of-concept tests A (calculator → PC, exact text),
+B (PC → calculator, displayed) and C (round trip) with the echo backend.
+Tests D (repeated messages) and E (cable unplug/replug) are pending.
