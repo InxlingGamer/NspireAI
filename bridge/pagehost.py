@@ -56,10 +56,24 @@ IME_CANDIDATES = 60         # looked up per composition; shown nine to a page at
 IME_TEXT_BYTES = 47         # IME_TEXT_CAP - 1 in src/page/page.c
 MAX_TOOL_NOTES = 8          # progress notes shown for one question
 
-# The model gets no system prompt unless NSPIREAI_SYSTEM_PROMPT is set: the
-# page renders the Markdown and LaTeX the model writes by default, and the
-# web tools describe themselves.
-SYSTEM_PROMPT = os.environ.get("NSPIREAI_SYSTEM_PROMPT", "").strip()
+# Fork (user, 2026-10-23): a short prompt for the tiny screen.  The page
+# renders the Markdown and LaTeX the model writes, and the web tools describe
+# themselves.  NSPIREAI_SYSTEM_PROMPT replaces it; "none" sends no prompt.
+DEFAULT_SYSTEM_PROMPT = (
+    "You are answering on a TI-Nspire calculator with a tiny 320x240 screen. "
+    "Be minimal but absolutely correct: no filler, no repetition. "
+    "For math problems, show the work as short steps, then the final answer. "
+    "Write math in LaTeX ($...$ inline, \\[...\\] on its own line) and keep each "
+    "formula short enough for a narrow screen; no tables or wide layouts. "
+    "If you are not sure of something, say so instead of guessing."
+)
+_configured_prompt = os.environ.get("NSPIREAI_SYSTEM_PROMPT")
+if _configured_prompt is None:
+    SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
+elif _configured_prompt.strip().lower() in ("", "none", "off"):
+    SYSTEM_PROMPT = ""
+else:
+    SYSTEM_PROMPT = _configured_prompt.strip()
 
 HELP_PAGES = [
     """\

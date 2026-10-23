@@ -15,6 +15,7 @@ from bridge.bridge import EchoBackend
 from bridge.pagehost import (
     PREVIEW_MAX_H,
     SCREEN_ROOT,
+    SYSTEM_PROMPT,
     PageHost,
     ascii_label,
     auto_math,
@@ -385,8 +386,11 @@ class WebTests(unittest.TestCase):
                                         imagecodec.KIND_ASSISTANT])
         stored = self.host.store.active().messages
         self.assertIn("example.com", stored[-1]["content"])
-        # No system prompt: the conversation starts with the user's turn.
-        self.assertEqual(self.host._context(self.host.store.active().id, None, "x")[0]["role"], "user")
+        # The calculator prompt comes first, then the user's turn.
+        context = self.host._context(self.host.store.active().id, None, "x")
+        self.assertEqual(context[0], {"role": "system", "content": SYSTEM_PROMPT})
+        self.assertIn("show the work", context[0]["content"])
+        self.assertEqual(context[1]["role"], "user")
 
     def test_the_menu_switches_it_off_and_the_choice_is_kept(self):
         version = self.host.menu_version
