@@ -4253,3 +4253,18 @@ then closed cleanly with the BYE gate; the cap only matters when the read
 never returns, which needs a reset whatever the wait. A shorter cap would
 turn a late (60-90 s) read into an avoidable reset to save 30 s of
 "Closing..." in a case that is already a failure.
+
+## 2026-10-23: bridge restarts the helper when TI's server dies (`d19ab8f`)
+
+Echo bridge on the new code, page `9cf58831…`. The PC's
+`RemoteNavnetServer` was ended on purpose with `Stop-Process` (stands in for
+the ProtonVPN case).
+
+| Test | Result |
+| --- | --- |
+| Page closed (after a BYE), server killed 10:31:55 | `ERR NavNet.read=-2`, `TI NavNet server exited; restarting helper`, helper `STOPPED`, 10 s wait, new helper `READY`, `NODE 1` at 10:32:13 (18 s). Page opened, echo answered, Esc → BYE |
+| Page open, message answered, server killed 10:33:40 | Same restart; at 10:33:58 the page relinked by itself (HELLO, same conversation, `sid=1`), next message answered, Esc → BYE. 18 s from kill to relink, no Esc needed, no "NavNet busy" |
+
+`pagectl status` afterwards: `helper_restarts: 2`, `helper_state: running`.
+Not covered: a server that cannot be restarted (backoff path), and the VPN
+itself (check on the laptop).
