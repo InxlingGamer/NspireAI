@@ -15,3 +15,5 @@ ddgs>=9.0,<10
 
 # ChatGPT OAuth ID-token signature validation
 PyJWT[crypto]>=2.10,<3
+# ChatGPT sign-in: verify TLS with the OS (Windows) certificate logic
+truststore>=0.10,<1

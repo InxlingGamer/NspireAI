@@ -11,6 +11,7 @@ import math
 import os
 import re
 import secrets
+import ssl
 import tempfile
 import threading
 import time
@@ -21,7 +22,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from urllib.error import HTTPError, URLError
 
 from .hostconfig import default_home
@@ -68,10 +69,22 @@ class Reply:
         return self.body
 
 
+def tls_context():
+    """Verify certificates the way Windows does.  OpenSSL with the Windows
+    store can build auth.openai.com's chain through an expired ISRG Root X2
+    cross-certificate (seen on the dev PC, 2026-10-23) that Windows skips."""
+    try:
+        import truststore
+    except ImportError:
+        return ssl.create_default_context()
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 class HTTP:
     """Small injectable JSON/form transport; never includes request data in errors."""
     def __init__(self, timeout=45):
         self.timeout = timeout
+        self.context = tls_context()
 
     def request(self, method, url, *, data=None, headers=None):
         headers = dict(headers or {})
@@ -83,7 +96,7 @@ class HTTP:
                 class NoRedirect(HTTPRedirectHandler):
                     def redirect_request(self, *args, **kwargs):
                         return None
-                response = build_opener(NoRedirect).open(
+                response = build_opener(NoRedirect, HTTPSHandler(context=self.context)).open(
                     Request(url, data=data, headers=headers, method=method), timeout=self.timeout)
             except HTTPError as exc:
                 response = exc
