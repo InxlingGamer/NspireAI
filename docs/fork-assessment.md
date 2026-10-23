@@ -99,7 +99,7 @@ legal opinion.
 2. USB proof of concept on 6.4.0.74 + Windows: read-only probe confirms
    `TCC_Task_Sleep`; port Java helper; echo bridge; tests A–E on hardware.
 3. Windows bridge + tray app, diagnostics, recovery, host tests.
-4. Providers: ChatGPT plan usage, Claude CLI; each verified standalone.
+4. Providers: ChatGPT plan usage (done 2026-10-23, verified standalone and on the calculator). Claude CLI: deferred by the user.
 5. Calculator UI: provider/model switching, cancel, controls guide, math check.
 6. Full integration on hardware.
 7. QA: 2 h+ soak (upstream's open bug), unplug/replug, huge answers, odd input, provider outages.
