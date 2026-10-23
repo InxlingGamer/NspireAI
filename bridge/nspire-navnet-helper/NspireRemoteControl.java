@@ -102,8 +102,88 @@ public final class NspireRemoteControl {
         Thread.sleep(100L);
     }
 
+    /* Every build the old program's upload gates refuse or hold back (crashed,
+     * froze, or rejected on the handheld, see docs/test-status.md).  "put"
+     * refuses all of them outright. */
+    private static final java.util.Set<String> KNOWN_BAD_SHA256 = java.util.Set.of(
+            "0bf950738fcd16e69fe97163cbcf69b6edd96057415ddd14b2a2687d522e91ed",
+            "0d3156b7856b10e41a62578925b532972c0f1413fe053c48fb5c6149ce02cb99",
+            "1a5c052f6fd68233275451f3c028514c3e2dff1eeecc89da74a2648c97e14e1a",
+            "2a20676747b78f87fab2f2d11d1e56ad70d6390097c3c9319affc60bcf4aefa8",
+            "31d1d46554d72cf0958a55a84d9e93858cd849cab437f804b5062e640e07edd3",
+            "34345e069a1bbaacd1b4b289e37ada9d04d8f1105c11fa259b5d519937998f26",
+            "3b6f94808c9e34d920d80a59bfea1ae4aaefc7e9857c98021400fd01b1f25cf1",
+            "4092c01a6010b0e562fb1ca95e5573b0b5ee4cf929fb1281998b93c04398013e",
+            "45eba3c67e0d52e133d00a3132eea955d0a4ba2ca4dab1571082ac5f4b895091",
+            "4a2c20db2ab3e574d2dba5aa36a8c3bf41578446c1403df65e966771a0f1173c",
+            "51ca73922afbc0ba2f0b488a98f4ff703eaa8081c64edac951ba1335d833a301",
+            "53f5f14965d3c4280f86f82565f22916db7eabbace8f6b7b9a4c410b4d94db2e",
+            "5f3d5213ccc3ff5ef60054981541df03565f69b943ac734f0ea73dafeea62cc9",
+            "6430301d3edf5f214854c3f8be6b7c182ec520e832a11d095e7ac9d0e673ffc8",
+            "649f5dee4e58d643839c5c120e66af51b3f508e621e24c3f3bdf262a4bc00a94",
+            "64a29956816428a03b978e24fcfb627bf80a86b738d9ff29045d4d0059c8c602",
+            "66f822dab397de642ea7d7f723451a8c1d1c8f944862c5e7808646fab7045a05",
+            "6fbafc2c81be00e05baf62c898b895e3cbce4a0f6bddd58c5730254369759238",
+            "7afc998f9014236dbf45dd1cb33b74b5437329460c066516a66e25114163ba12",
+            "86b883f680a41f3c034167227ae3b0645d26652a8e8a299b2857b0d17a2f1ea1",
+            "8b713d32771211438be2e4ac28f53d8e80fa4f9bd3aeff2e97cd48a8f2909119",
+            "8fd7dacfaa9551e254e0595d21dfe23797f684c1cbb9894b72543a14388a9b94",
+            "91820a3ac0ec564a995f0136e64b2c8d384ce9507ea8d410d9f99bb97fb70858",
+            "9cdf132883b0001259aaee62725ae5b0232cf8e7c477c3b879f5cf27cfffee5a",
+            "a88bd700651bac3876a23e4b0e45428535102f1834524169219b04a249b499ef",
+            "b821080614c2d3eb839b38f8a1f45105485f7a4bee26f49dea149bba82e42d20",
+            "b96560ea025b9328a7ab98bd8552c28015a658ef872ba22fd178a5debd759245",
+            "bc2c2099934f622cf0b3c137f7bb46416f04c1c45f9935f2351f03763bdc495f",
+            "c45c42b7284f865c19a2dcce618f63410bb250b5e4788d30eb25ab0b7fec0876",
+            "c8c564c2910a2f907fc792b47329a591cbc93dcbfc9e8f61327e73d2ac75aadf",
+            "c8c7b9977ae933ef4efe2f7fc6f8dad717abc0fe21b7f45fa95a884df991dc06",
+            "cb1002135d4f669b71dd0fb0f5023e66c2459eb682905a194196d79f49786999",
+            "cc49702f6fa3aa182b0e8daf8ca1dd62eeee14136d17678b70c8bb35f823f14c",
+            "ce92ae85e1d60cf9c3d4fea08ff1e897d35e13718cafd0ce23080fddd9e13c6c",
+            "d30a62b4f96640f0f49acf2813f138910de2e0917d28e9a98c92e946150fb146",
+            "e0282e26c2d5017b76e893a15d51aa8c44a78f94cebcbf23a8d1ff651029d75c",
+            "e34b356d9e82e8fe3799016f59c9873a1ea77e6a609ff48684e96a7974f7c2eb",
+            "e46e13c8ba6a00efea305321378a7014f596792d2b1c5cd1fa20ba5fd3b375f6",
+            "e9e4938138cdaee41f0fb86c8a858e3356ed4a8066615e658df36fba1b1d21ec",
+            "ea71bdf2f15c2fdc37c8a91cc9259d5463c4be27cb654c87d50a83c7ce8e2b0f",
+            "f3e958e3aff470685ca5e5bd545f8a3478097ed8152ca9a8d24c7c5b3e14e822",
+            "fc7f3e32dec85b5e860cbd03e080e52d149dbabba63b552137ccf897bd063471"
+    );
+
+    private static String sha256(byte[] bytes) throws Exception {
+        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
+        StringBuilder hex = new StringBuilder();
+        for (byte value : digest) hex.append(String.format("%02x", value & 255));
+        return hex.toString();
+    }
+
+    /* Upload a .tns and read it back; the copy on the handheld must match byte
+     * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
+     * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
+    private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote) throws Exception {
+        File source = new File(local);
+        if (!source.isFile() || !source.getName().endsWith(".tns") || !remote.endsWith(".tns"))
+            throw new IllegalArgumentException("put requires an existing .tns and a .tns destination");
+        byte[] bytes = java.nio.file.Files.readAllBytes(source.toPath());
+        String want = sha256(bytes);
+        if (KNOWN_BAD_SHA256.contains(want))
+            throw new IllegalArgumentException("refusing a build recorded as crashing or rejected: " + want);
+        proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
+        java.nio.file.Path back = java.nio.file.Files.createTempFile("nspireai-readback", ".tns");
+        try {
+            java.nio.file.Files.delete(back);
+            proxy.receiveFileFromNode(node, remote, back.toString());
+            String got = sha256(java.nio.file.Files.readAllBytes(back));
+            if (!got.equals(want))
+                throw new IllegalStateException("readback mismatch for " + remote + ": " + got + " != " + want);
+        } finally {
+            java.nio.file.Files.deleteIfExists(back);
+        }
+        System.out.println("PUT " + remote + " bytes=" + bytes.length + " sha256=" + want + " verified");
+    }
+
     private static void usage() {
-        System.err.println("usage: NspireRemoteControl info|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>");
+        System.err.println("usage: NspireRemoteControl info|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put <local.tns> <remote.tns>");
         System.err.println("key names use TI tokens such as ~home~, ~menu~, ~down~, ~enter~");
         System.err.println("diagnostics: download <remote> <absolute-new-local-path>|verify-program <local.tns>|delete-legacy <approved-path>...|remove-failed-program");
     }
@@ -364,6 +444,10 @@ public final class NspireRemoteControl {
                     throw new IllegalArgumentException("refusing NGC lcd_init stage candidate without explicit upload confirmation");
                 proxy.sendFileToNode(node, source.getAbsolutePath(), args[2]);
                 System.out.println("UPLOADED " + args[2] + " bytes=" + source.length());
+                return;
+            }
+            if (command.equals("put") && args.length == 3) {
+                put(proxy, node, args[1], args[2]);
                 return;
             }
             if (command.equals("screen") && args.length == 2) {

@@ -1,4 +1,4 @@
-/* Dumps OS code ranges to /documents/osdump.tns so the host can disassemble
+/* Dumps OS code ranges to /documents/osdump_out.tns so the host can disassemble
  * them (CX II CAS 6.2.0.333 and 6.4.0.74).  Runs entirely in main(): no task,
  * no NavNet, it only reads OS code and writes one file.  Each range is
  * written as a 8-byte header (start, length, both little endian) followed by
@@ -27,7 +27,7 @@ static const uint32_t ranges_6_4_0_74[][2] = {
 };
 
 static int dump(const uint32_t (*ranges)[2], unsigned count) {
-    FILE *f = fopen("/documents/osdump.tns", "wb");
+    FILE *f = fopen("/documents/osdump_out.tns", "wb");
     if (!f) return 1;
     for (unsigned i = 0; i < count; ++i) {
         uint32_t header[2] = {ranges[i][0], ranges[i][1]};
