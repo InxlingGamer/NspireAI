@@ -1,0 +1,28 @@
+#!/bin/bash
+# Windows (MSYS2) replacement for the SDK's nspire-ld.
+# The SDK links through "nspire-gcc -fuse-ld=gold", which makes gcc run the
+# shell script bin/arm-none-eabi-ld.gold as its linker.  A native Windows gcc
+# cannot execute a shell script and silently links with the stock newlib
+# startup files instead.  So call the SDK's linker script directly and pass
+# the library directories gcc would have passed for this CPU.
+#
+# -u: newlib 4.x stdio references _free_r/_malloc_r before the group reaches
+# libsyscalls, so libc's own allocator (which needs _sbrk) got linked next to
+# Ndless's OS-heap one.  Asking for the symbols up front makes the linker take
+# them from libsyscalls, as the Debian newlib 3.3 build did.
+# stubs.o: see scripts/win/stubs.S.
+set -e
+here="$(cd "$(dirname "$0")/.." && pwd)"
+flags="-mcpu=arm926ej-s -marm"
+stubs="${NSPIREAI_WIN_CACHE:-${LOCALAPPDATA:-$HOME}/NspireAI}/stubs.o"
+if [ ! -f "$stubs" ] || [ "$here/stubs.S" -nt "$stubs" ]; then
+  mkdir -p "$(dirname "$stubs")"
+  arm-none-eabi-gcc $flags -c "$here/stubs.S" -o "$stubs"
+fi
+dir_of() { dirname "$(arm-none-eabi-gcc $flags "$@")"; }
+exec bash "$(nspire-tools path)/bin/arm-none-eabi-ld.gold" \
+  -u _malloc_r -u _free_r -u _realloc_r -u _calloc_r \
+  "$@" "$stubs" \
+  -L "$(dir_of -print-file-name=libc.a)" \
+  -L "$(dir_of -print-file-name=libstdc++.a)" \
+  -L "$(dir_of -print-libgcc-file-name)"
