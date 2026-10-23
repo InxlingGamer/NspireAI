@@ -116,6 +116,11 @@ static int resolve_os_abi(void) {
  * when nothing has come back for a while. */
 #define IDLE_PING_SECONDS 5
 #define SESSION_DEAD_SECONDS 20
+/* Display only (fork): the title bar says "offline" once the host has been
+ * silent this long.  The host keepalive is at most 2 s apart, but with the
+ * cable pulled the callback sits in TI_NN_Read for half a minute before the
+ * session is given up, so the bar would lag far behind otherwise. */
+#define LINK_QUIET_SECONDS 6
 #define START_DELAY_FRAMES 50 /* ~1.5 s before the NavNet service is registered */
 #define ANSWER_TIMEOUT_SECONDS 240 /* > the bridge's API timeout, thinking included */
 
@@ -156,6 +161,7 @@ static int scan_front;
 /* ------------------------------------------------------------------ */
 
 static volatile int link_up;
+static int link_quiet; /* page loop only: link_up but nothing heard lately */
 static volatile int quitting;
 static volatile int session_active;
 static volatile uint32_t session_gen; /* newest callback wins */
@@ -1116,8 +1122,9 @@ static void render(void) {
         draw_text(158, 3, tag, think_level ? C_OK : C_DIM);
         draw_text(230, 3, ime_on ? "zh" : "en", ime_on ? C_OK : C_DIM);
     }
-    const char *state = link_up ? (waiting ? "thinking" : "linked") : "offline";
-    uint16_t dot = link_up ? C_OK : C_WARN;
+    const int online = link_up && !link_quiet;
+    const char *state = online ? (waiting ? "thinking" : "linked") : "offline";
+    uint16_t dot = online ? C_OK : C_WARN;
     fill_rect(W - 6 - CW * (int)strlen(state) - 10, 4, 6, 6, dot);
     draw_text(W - 4 - CW * (int)strlen(state), 3, state, C_BAR_TEXT);
 
@@ -1960,6 +1967,17 @@ int main(void) {
                             : "Bridge disconnected; waiting...");
             if (!was_linked) waiting = 0;
             dirty = 1;
+        }
+        /* Display only: never acts on the channel.  Signed difference, read
+         * RTC first: a session_last_rx newer than "now" counts as fresh. */
+        {
+            uint32_t now = RTC_SECONDS;
+            int32_t silent = (int32_t)(now - session_last_rx);
+            int quiet = link_up && silent >= LINK_QUIET_SECONDS;
+            if (quiet != link_quiet) {
+                link_quiet = quiet;
+                dirty = 1;
+            }
         }
         /* No watchdog here: the page loop must never close a channel the
          * callback task is using.  (One did, when a second boundary fell

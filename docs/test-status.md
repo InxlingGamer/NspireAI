@@ -4111,3 +4111,22 @@ per OS id with a prologue check. Bridge `scripts\win\run-bridge.cmd echo`.
 This satisfies proof-of-concept tests A (calculator → PC, exact text),
 B (PC → calculator, displayed) and C (round trip) with the echo backend.
 Tests D (repeated messages) and E (cable unplug/replug) are pending.
+
+## 2026-10-23: tests D (repeated messages) and E (cable unplug/replug) pass
+
+Page `nspire_ai.tns` sha `4bfcc765…` (key-cap keyboard: each key types what it
+says, the qwerty layouts are gone at the user's request), echo bridge.
+
+- **D:** five messages in a row; the session file holds exactly `a`, `b`, `c`,
+  `hi`, `xyz` with echo turns 2-6 in order; no freeze, page kept running.
+- **E:** cable pulled with the page open. Bridge: `DISCONNECTED
+  reason=node-removed`, `NODE 0`, connect retries fail with -268 (invalid
+  node) without crashing. Replugged: `NODE 1`, `CONNECTED`, the page sent a
+  new HELLO in the same conversation with its 13 blocks kept, and the next
+  message was answered at once. User: the title bar took ~30-40 s to show
+  "offline", then showed "linked" immediately after replugging.
+- Follow-up (build `bc34c561…`, not yet on the handheld): the title bar shows
+  "offline" after 6 s without host traffic (display only; the session
+  teardown keeps upstream's 20 s rule and the callback is not touched).
+
+Proof-of-concept tests A-E have all passed on the handheld.
