@@ -1,0 +1,490 @@
+"""ChatGPT public-client OAuth and host-local, protected credentials."""
+from __future__ import annotations
+
+import base64
+import ctypes
+import hashlib
+import html
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+import uuid
+import warnings
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
+
+from .hostconfig import default_home
+from .hostlock import InstanceLock
+
+ISSUER = "https://auth.openai.com"
+RESOURCE = "https://api.openai.com/v1"
+AUTHORIZE = ISSUER + "/api/accounts/authorize"
+TOKEN = ISSUER + "/api/accounts/oauth/token"
+DIRECT_SCOPE = "chatgpt.tokens.use.direct"
+SCOPES = "openid profile email offline_access resource.invoke " + DIRECT_SCOPE
+SIGNIN = "Run bridge\\.venv\\Scripts\\python.exe scripts\\chatgpt.py signin on the PC."
+TERMINAL_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired",
+                    "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"}
+log = logging.getLogger(__name__)
+
+
+class ChatGPTError(RuntimeError):
+    """Only a short, sanitized message may reach the calculator or traceback."""
+
+
+def redact(value, secrets_to_hide=()):
+    sensitive = {"access_token", "refresh_token", "id_token", "id_token_hint", "code",
+                 "code_verifier", "authorization", "code_challenge", "nonce", "state"}
+    if isinstance(value, dict):
+        return {k: "[redacted]" if k.lower() in sensitive else redact(v, secrets_to_hide)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v, secrets_to_hide) for v in value]
+    if isinstance(value, str):
+        for secret in secrets_to_hide:
+            if secret:
+                value = value.replace(str(secret), "[redacted]")
+        # Never log server prose: it may echo credentials or request content.
+        return value
+    return value
+
+
+class Reply:
+    def __init__(self, status, body, headers=None):
+        self.status_code, self.body, self.headers = status, body, headers or {}
+
+    def json(self):
+        return self.body
+
+
+class HTTP:
+    """Small injectable JSON/form transport; never includes request data in errors."""
+    def __init__(self, timeout=45):
+        self.timeout = timeout
+
+    def request(self, method, url, *, data=None, headers=None):
+        headers = dict(headers or {})
+        if data is not None:
+            data = urlencode(data).encode("ascii")
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        try:
+            try:
+                class NoRedirect(HTTPRedirectHandler):
+                    def redirect_request(self, *args, **kwargs):
+                        return None
+                response = build_opener(NoRedirect).open(
+                    Request(url, data=data, headers=headers, method=method), timeout=self.timeout)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                raw = response.read()
+                try:
+                    body = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    body = {"error": {"message": "[non-JSON body omitted]"}}
+                return Reply(response.code, body, dict(response.headers))
+        except (OSError, URLError):
+            raise ChatGPTError("ChatGPT network error; try again later.") from None
+
+    def get(self, url, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+
+def error_fields(response):
+    try:
+        body = response.json()
+    except ValueError:
+        body = {"error": {"message": "[non-JSON body omitted]"}}
+    error = body.get("error", {}) if isinstance(body, dict) else {}
+    if not error and isinstance(body, dict) and isinstance(body.get("response"), dict):
+        error = body["response"].get("error", {})
+    if isinstance(error, str):
+        error = {"code": error}
+    if not isinstance(error, dict):
+        error = {}
+    return body, error
+
+
+def log_error(response, hidden=()):
+    body, error = error_fields(response)
+    # Keep the diagnostic body, replacing credentials even when echoed in prose.
+    def safe(value, key=""):
+        if key.lower() in {"access_token", "refresh_token", "id_token", "id_token_hint",
+                           "token", "authorization", "code_verifier", "nonce", "state"}:
+            return "[redacted]"
+        if isinstance(value, dict):
+            return {k: safe(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [safe(v) for v in value]
+        if isinstance(value, str):
+            value = redact(value, hidden)
+            value = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer [redacted]", value)
+            return re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[redacted]", value)
+        return value
+    log.warning("ChatGPT HTTP %s request_id=%s body=%s", response.status_code,
+                safe(response.headers.get("x-request-id", "")), safe(body))
+    return {key: safe(error.get(key)) for key in ("code", "param", "message")}
+
+
+def dpapi(data: bytes, decrypt=False) -> bytes:
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_ubyte))]
+
+    buffer = ctypes.create_string_buffer(data)
+    source = Blob(len(data), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_ubyte)))
+    target = Blob()
+    crypt = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    if decrypt:
+        function = crypt.CryptUnprotectData
+        function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.c_void_p,
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+        ok = function(ctypes.byref(source), None, None, None, None, 1, ctypes.byref(target))
+    else:
+        function = crypt.CryptProtectData
+        function.argtypes = [ctypes.POINTER(Blob), wintypes.LPCWSTR, ctypes.c_void_p,
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+        ok = function(ctypes.byref(source), "NspireAI ChatGPT", None, None, None, 1,
+                      ctypes.byref(target))
+    if not ok:
+        raise ChatGPTError("Cannot unlock ChatGPT credentials for this Windows user.")
+    try:
+        return ctypes.string_at(target.pbData, target.cbData)
+    finally:
+        kernel.LocalFree(target.pbData)
+
+
+class CredentialStore:
+    def __init__(self, home=None):
+        self.home = Path(home) if home is not None else default_home() / "chatgpt"
+        self.lock = threading.RLock()
+        if os.name != "nt":
+            warnings.warn("ChatGPT credentials use plaintext 0600 files: development only.")
+
+    @contextmanager
+    def locked(self):
+        with self.lock:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    lock = InstanceLock(self.home / "credentials.lock")
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise ChatGPTError("ChatGPT credentials are busy; try again.") from None
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock.close()
+
+    def _write(self, name, data):
+        self.home.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(dir=self.home, prefix=".chatgpt-")
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                os.chmod(temporary, 0o600)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.home / name)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def host_id(self):
+        path = self.home / "host-id"
+        if not path.exists():
+            self._write("host-id", ("urn:uuid:" + str(uuid.uuid4())).encode("ascii"))
+        return path.read_text(encoding="ascii")
+
+    def load(self):
+        try:
+            name = (self.home / "active").read_text(encoding="ascii")
+            if len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
+                raise ValueError()
+            raw = (self.home / (name + ".dat")).read_bytes()
+            return json.loads(dpapi(raw, decrypt=True) if os.name == "nt" else raw)
+        except FileNotFoundError:
+            return {}
+        except (ValueError, OSError):
+            raise ChatGPTError("Cannot read ChatGPT credentials; check the PC configuration.") from None
+
+    def save(self, record):
+        if record.get("client_id") == "dynamic_agent_client":
+            raise ChatGPTError("ChatGPT registration is incomplete.")
+        name = hashlib.sha256((record["client_id"] + "\0" + record.get("subject", "")).encode()).hexdigest()
+        raw = json.dumps(record).encode("utf-8")
+        self._write(name + ".dat", dpapi(raw) if os.name == "nt" else raw)
+        self._write("active", name.encode("ascii"))
+
+    def clear(self, record):
+        record = dict(record)
+        for key in ("id_token", "access_token", "refresh_token", "token_type", "expires_at",
+                    "scopes", "earliest_refresh_at"):
+            record.pop(key, None)
+        self.save(record)
+
+
+class AuthAttempt:
+    def __init__(self, record, host_id, redirect_uri):
+        self.record = dict(record)
+        self.host_id, self.redirect_uri = host_id, redirect_uri
+        self.state, self.nonce, self.verifier = (secrets.token_urlsafe(32) for _ in range(3))
+
+    def url(self, include_id_token=True):
+        params = dict(client_id=self.record.get("client_id", "dynamic_agent_client"),
+                      ext_agent_host_id=self.host_id, response_type="code",
+                      redirect_uri=self.redirect_uri, scope=SCOPES, resource=RESOURCE,
+                      state=self.state, nonce=self.nonce, code_challenge_method="S256",
+                      code_challenge=base64.urlsafe_b64encode(hashlib.sha256(
+                          self.verifier.encode("ascii")).digest()).decode("ascii").rstrip("="))
+        if self.record.get("client_id"):
+            if include_id_token and self.record.get("id_token"):
+                params["id_token_hint"] = self.record["id_token"]
+            if self.record.get("email"):
+                params["login_hint"] = self.record["email"]
+        else:
+            params["agent_name_hint"] = "NspireAI"
+        return AUTHORIZE + "?" + urlencode(params)
+
+    def callback(self, params):
+        if not secrets.compare_digest(params.get("state", ""), self.state):
+            raise ChatGPTError("ChatGPT sign-in state mismatch; start sign-in again.")
+        if params.get("error"):
+            raise ChatGPTError("ChatGPT sign-in cancelled." if params["error"] == "access_denied"
+                               else "ChatGPT sign-in failed; start sign-in again.")
+        saved = self.record.get("client_id")
+        issued = params.get("client_id") or saved
+        if saved and issued != saved:
+            raise ChatGPTError("ChatGPT sign-in returned a different client id.")
+        if not issued or issued == "dynamic_agent_client":
+            raise ChatGPTError("ChatGPT registration is incomplete; start sign-in again.")
+        if not params.get("code"):
+            raise ChatGPTError("ChatGPT sign-in returned no code.")
+        return issued, params["code"]
+
+
+class ChatGPTAuth:
+    def __init__(self, store=None, http=None, clock=time.time, timeout=45):
+        self.store = store if store is not None else CredentialStore()
+        self.http = http if http is not None else HTTP(timeout)
+        self.clock = clock
+
+    def configuration(self):
+        response = self.http.get(ISSUER + "/.well-known/openid-configuration")
+        if response.status_code != 200:
+            log_error(response)
+            raise ChatGPTError("ChatGPT identity configuration is unavailable.")
+        config = response.json()
+        for key in ("jwks_uri", "revocation_endpoint"):
+            url = urlsplit(config.get(key, ""))
+            if url.scheme != "https" or url.netloc != "auth.openai.com":
+                raise ChatGPTError("Invalid ChatGPT identity configuration.")
+        return config
+
+    def validate_id_token(self, token, client_id, nonce=None):
+        try:
+            import jwt
+        except ImportError:
+            raise ChatGPTError("Install bridge requirements on the PC before ChatGPT sign-in.") from None
+        config = self.configuration()
+        response = self.http.get(config["jwks_uri"])
+        if response.status_code != 200:
+            log_error(response)
+            raise ChatGPTError("ChatGPT signing keys are unavailable.")
+        try:
+            header = jwt.get_unverified_header(token)
+            keys = [k for k in response.json()["keys"] if k.get("kid") == header.get("kid")]
+            if len(keys) != 1 or header.get("alg") != "RS256":
+                raise ValueError()
+            key = jwt.PyJWK.from_dict(keys[0], algorithm="RS256").key
+            claims = jwt.decode(token, key, algorithms=["RS256"], audience=client_id,
+                                issuer=ISSUER, options={"require": ["exp", "iss", "aud", "sub"],
+                                    "verify_exp": False, "verify_iat": False, "verify_nbf": False})
+            if claims["exp"] <= self.clock() or not claims["sub"]:
+                raise ValueError()
+            if claims.get("nbf", 0) > self.clock():
+                raise ValueError()
+            if nonce is not None and claims.get("nonce") != nonce:
+                raise ValueError()
+            return claims
+        except Exception:
+            raise ChatGPTError("ChatGPT identity validation failed; start sign-in again.") from None
+
+    def _tokens(self, previous, result):
+        try:
+            updated = dict(previous)
+            for key in ("access_token", "refresh_token", "token_type"):
+                if not isinstance(result[key], str) or not result[key]:
+                    raise ValueError()
+                updated[key] = result[key]
+            if result["token_type"].lower() != "bearer":
+                raise ValueError()
+            lifetime = float(result["expires_in"])
+            if not math.isfinite(lifetime) or lifetime <= 0:
+                raise ValueError()
+            updated["expires_at"] = self.clock() + lifetime
+            # OAuth lets a refresh omit `scope` when the grant is unchanged;
+            # a first exchange without it grants nothing (fail closed).
+            updated["scopes"] = (result["scope"].split() if isinstance(result.get("scope"), str)
+                                 else list(previous.get("scopes", [])))
+            updated["saved_at"] = datetime.fromtimestamp(self.clock(), timezone.utc).isoformat()
+            updated.pop("earliest_refresh_at", None)
+            if result.get("earliest_refresh_at") is not None:
+                value = result["earliest_refresh_at"]
+                try:
+                    updated["earliest_refresh_at"] = float(value)
+                except ValueError:
+                    updated["earliest_refresh_at"] = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            if result.get("id_token"):
+                updated["id_token"] = result["id_token"]
+            return updated
+        except (KeyError, ValueError, TypeError):
+            raise ChatGPTError("ChatGPT returned incomplete credentials; sign in again.") from None
+
+    def exchange(self, attempt, params):
+        issued, code = attempt.callback(params)
+        response = self.http.post(TOKEN, data=dict(grant_type="authorization_code", client_id=issued,
+            code=code, code_verifier=attempt.verifier, redirect_uri=attempt.redirect_uri, resource=RESOURCE))
+        if response.status_code != 200:
+            log_error(response, (code, attempt.verifier, attempt.nonce, attempt.state,
+                *(attempt.record.get(k) for k in ("access_token", "refresh_token", "id_token"))))
+            raise ChatGPTError("ChatGPT code exchange failed; start sign-in again.")
+        result = response.json()
+        claims = self.validate_id_token(result.get("id_token", ""), issued, attempt.nonce)
+        if attempt.record.get("subject") and attempt.record["subject"] != claims["sub"]:
+            raise ChatGPTError("ChatGPT sign-in selected a different account.")
+        record = self._tokens(dict(email=claims.get("email", ""), issuer=ISSUER,
+            subject=claims["sub"], client_id=issued, ext_agent_host_id=attempt.host_id), result)
+        self.store.save(record)
+        return record
+
+    def credentials(self, force=False, rejected_token=None):
+        with self.store.locked():
+            record = self.store.load()
+            if not record.get("refresh_token") or not record.get("access_token"):
+                raise ChatGPTError("ChatGPT is not signed in. " + SIGNIN)
+            if DIRECT_SCOPE not in record.get("scopes", []):
+                raise ChatGPTError("ChatGPT plan usage is disabled. " + SIGNIN)
+            due = record.get("expires_at", 0) - self.clock() < 300
+            due |= bool(record.get("earliest_refresh_at") and self.clock() >= record["earliest_refresh_at"])
+            # Another process may already have replaced the rejected bearer.
+            if rejected_token and rejected_token != record["access_token"]:
+                return record
+            if not (force or due):
+                return record
+            response = self.http.post(TOKEN, data=dict(grant_type="refresh_token",
+                client_id=record["client_id"], refresh_token=record["refresh_token"], resource=RESOURCE))
+            if response.status_code != 200:
+                error = log_error(response, (record["access_token"], record["refresh_token"], record.get("id_token")))
+                code = error.get("code")
+                if code in TERMINAL_REFRESH:
+                    self.store.clear(record)
+                    raise ChatGPTError("ChatGPT sign-in was rejected; sign in again on the PC")
+                if code == "invalid_client":
+                    raise ChatGPTError("ChatGPT client configuration is invalid; check the PC setup.")
+                raise ChatGPTError("ChatGPT refresh unavailable; try again later.")
+            result = response.json()
+            if result.get("id_token"):
+                claims = self.validate_id_token(result["id_token"], record["client_id"])
+                if claims["sub"] != record["subject"]:
+                    raise ChatGPTError("ChatGPT refresh returned a different account.")
+            updated = self._tokens(record, result)
+            self.store.save(updated)
+            if DIRECT_SCOPE not in updated["scopes"]:
+                raise ChatGPTError("ChatGPT plan usage is disabled. " + SIGNIN)
+            return updated
+
+    def signout(self):
+        with self.store.locked():
+            record = self.store.load()
+            if not record.get("client_id"):
+                return True
+            confirmed = not record.get("refresh_token")
+            try:
+                if record.get("refresh_token"):
+                    endpoint = self.configuration()["revocation_endpoint"]
+                    response = self.http.post(endpoint, data=dict(token=record["refresh_token"],
+                        token_type_hint="refresh_token", client_id=record["client_id"]))
+                    confirmed = response.status_code == 200
+                    if not confirmed:
+                        log_error(response, tuple(record.get(k) for k in
+                                                  ("access_token", "refresh_token", "id_token")))
+            except Exception:
+                confirmed = False
+            finally:
+                self.store.clear(record)
+            return confirmed
+
+    def signin(self, opener=None, output=print, timeout=180):
+        if opener is None:
+            import webbrowser
+            opener = webbrowser.open
+        # Hold the same process/file lock as refresh through the entire flow.
+        with self.store.locked():
+            result = {}
+            auth = self
+
+            class Callback(BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass    # request URLs contain authorization codes
+
+                def do_GET(self):
+                    parts = urlsplit(self.path)
+                    if parts.path != "/auth/callback":
+                        self.send_error(404)
+                        return
+                    try:
+                        query = parse_qs(parts.query, keep_blank_values=True)
+                        if any(len(v) != 1 for v in query.values()):
+                            raise ChatGPTError("Invalid ChatGPT callback.")
+                        result["record"] = auth.exchange(attempt, {k: v[0] for k, v in query.items()})
+                        message, status = "Signed in, you can close this tab", 200
+                    except Exception as exc:
+                        error = exc if isinstance(exc, ChatGPTError) else ChatGPTError("ChatGPT sign-in failed.")
+                        result["error"] = error
+                        message, status = str(error), 400
+                    body = ("<!doctype html><title>NspireAI</title><p>" + html.escape(message) + "</p>").encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            try:
+                server = HTTPServer(("127.0.0.1", 1455), Callback)
+            except OSError:
+                server = HTTPServer(("127.0.0.1", 0), Callback)
+            with server:
+                attempt = AuthAttempt(self.store.load(), self.store.host_id(),
+                    f"http://127.0.0.1:{server.server_port}/auth/callback")
+                output(attempt.url(include_id_token=False))
+                opener(attempt.url())
+                deadline = time.monotonic() + timeout
+                server.timeout = 0.5
+                while not result and time.monotonic() < deadline:
+                    server.handle_request()
+            if "error" in result:
+                raise result["error"] from None
+            if "record" not in result:
+                raise ChatGPTError("ChatGPT sign-in timed out; start sign-in again.")
+            return result["record"]

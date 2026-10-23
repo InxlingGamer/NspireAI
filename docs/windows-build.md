@@ -136,3 +136,100 @@ py -3 -m unittest discover -s bridge -p "test_*.py"
 
 Host-only tests cannot verify a calculator round trip. Hardware startup,
 reconnect, long idle and page-close tests remain the reviewer's responsibility.
+
+## ChatGPT backend
+
+This host backend uses Sign in with ChatGPT and the account's granted ChatGPT
+plan usage. It never uses `OPENAI_API_KEY`, falls back to API billing, or reads
+ChatGPT conversations. It is **untested against real OpenAI accounts** until
+the user performs sign-in and standalone verification. Eligibility and model
+availability are determined by OpenAI.
+
+From the repository root, install the requirements, then sign in:
+
+```bat
+bridge\.venv\Scripts\python.exe -m pip install -r bridge\requirements.txt
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py signin
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py status
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py models
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py ask "Say hello in one short sentence."
+```
+
+`signin` starts a listener at `127.0.0.1:1455/auth/callback` (or a free port
+if 1455 is busy), prints the authorization URL, and opens the system browser.
+Complete sign-in there within three minutes. On returning sign-in the browser
+receives the saved ID-token hint; the printed URL omits that secret hint and
+may show the account selector instead. Do not save or share authorization URLs.
+`status` is local only. `models` makes an authenticated network request and
+prints display names and slugs. `ask` sends one standalone question and prints
+text deltas as they arrive; only a completed stream counts as success.
+
+After standalone verification, the user can start the normal USB bridge with:
+
+```bat
+scripts\win\run-bridge.cmd chatgpt
+```
+
+Select a model with `CHATGPT_MODEL=<listed-slug>` in the existing host env file
+or environment. The first visible model in server order is the default, also
+used if the configured slug is unavailable. Model lists are cached for the run
+and refreshed on account change. System text becomes Responses `instructions`;
+history is sent in full with `store:false` and `stream:true`. Web tools use the
+existing bounded tool loop. Low/high/max thinking map to low/high/high; off
+and default omit reasoning. If that model rejects reasoning, it is removed
+once and stays disabled for that model during the run.
+
+Credentials live in `%APPDATA%\NspireAI\chatgpt\` (or
+`<NSPIREAI_HOME>\chatgpt\`). Each client/account pair has its own encrypted
+record, with an active-record pointer. Windows DPAPI current-user encryption
+protects the entire record, including long JWTs. The opaque host UUID is kept
+in `host-id` and reused. Writes replace files atomically; sign-in, sign-out
+and rotating refreshes share a process/file lock. Non-Windows storage is
+plaintext with mode 0600 and a development-only warning. Do not copy Windows
+credential files to another user or machine; sign in on that host separately.
+
+To disconnect:
+
+```bat
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py signout
+```
+
+This attempts remote refresh-token revocation, then clears local tokens even
+when remote revocation cannot be confirmed (reported explicitly). Registration,
+account label and host identity remain. Re-sign-in must validate the same
+subject before replacing the selected registration's credentials.
+
+Recovery messages:
+
+| Error | Action |
+| --- | --- |
+| Not signed in / plan usage disabled | Run `signin` on the PC and allow plan usage. The next bridge question re-reads credentials without a restart. A valid identity alone does not grant inference. |
+| State mismatch, cancelled consent, incomplete registration, code exchange failure, identity mismatch | Start sign-in again; rejected callbacks do not replace the existing account. An expired/used code is never reused. |
+| HTTP 401 | One forced refresh is attempted. If admission is still rejected, sign in again on the PC. |
+| Terminal refresh error (`invalid_grant`, `invalid_refresh_token`, `token_expired`, `refresh_token_expired`, `refresh_token_invalidated`, `refresh_token_reused`) | Tokens are cleared; sign in again. |
+| `invalid_client` | Fix client configuration; repeated sign-in is not an automatic recovery. Credentials remain. |
+| `subscription_sharing_user_not_eligible` | This ChatGPT account cannot use its plan here; no retry or OAuth loop. |
+| `subscription_sharing_usage_limit_exceeded` | Manage usage in ChatGPT settings -> Usage; no retry or guessed reset time. |
+| HTTP 403 region/policy restriction | Check account/region/policy and the PC diagnostics; no retry. |
+| HTTP 503, `subscription_sharing_usage_unavailable`, `subscription_sharing_user_unavailable` | At most two retries after 2 and 5 seconds; credentials remain. |
+| `subscription_sharing_unsupported_capability` | Reasoning is removed once if named; other named parameters are reported without retry. |
+| `subscription_sharing_route_not_supported`, `subscription_sharing_invalid_user`, `chatpass_v2_scope_not_authorized`, `chatpass_v2_invalid_authorization_context` | Request/configuration rejection; no automatic retry or billing change. Inspect PC diagnostics. |
+| Failed/incomplete/truncated stream or network error | No successful answer is saved. Retry later. Previously printed standalone deltas are provisional and may repeat on a bounded retry. |
+
+Logs retain HTTP status, request id, and error bodies/codes/parameters.
+Credential fields, JWTs, bearer strings and known secrets echoed in server
+prose are redacted. Exceptions use short ASCII messages and suppress
+underlying transport/JWT exception text. Callback URLs are never logged. The
+CLI prints no tokens, authorization codes or PKCE verifiers.
+
+Fake-only validation (no sign-in, OpenAI requests, browser, helper or calculator):
+
+```bat
+set NSPIREAI_HELLO_SETTLE=0
+bridge\.venv\Scripts\python.exe -m unittest discover -s bridge -p "test_*.py"
+```
+
+Protocol references: [registration and sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in),
+[accounts and sessions](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions),
+[models and inference](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference),
+[errors and recovery](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery).

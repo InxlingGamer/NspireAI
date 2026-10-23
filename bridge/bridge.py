@@ -403,6 +403,9 @@ if os.name == "nt":
 
 
 def make_backend(name: str, model: str, api_key: Optional[str], base_url: Optional[str], timeout: float):
+    if name == "chatgpt":
+        from .chatgpt_backend import ChatGPTPlanBackend
+        return ChatGPTPlanBackend(timeout=timeout)
     if name == "echo":
         return EchoBackend()
     if name == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
@@ -437,7 +440,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--n-link-bin", default=os.environ.get("N_LINK_BIN", "n-link"))
     parser.add_argument("--remote-dir", default="/nspireai")
     parser.add_argument("--n-link-timeout", type=float, default=15.0)
-    parser.add_argument("--backend", choices=("echo", "openai", "deepseek"), default="echo")
+    parser.add_argument("--backend", choices=("echo", "openai", "deepseek", "chatgpt"), default="echo")
     parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5"))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
     parser.add_argument("--api-timeout", type=float, default=float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "45")))

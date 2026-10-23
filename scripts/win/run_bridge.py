@@ -17,8 +17,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     os.environ.update(read_env_file(env_file_path()))
     backend = argv[0] if argv else os.environ.get("NSPIRE_AI_BACKEND", "echo")
-    if len(argv) > 1 or backend not in ("echo", "openai", "deepseek"):
-        print("usage: run-bridge.cmd [echo|openai|deepseek]", file=sys.stderr)
+    if len(argv) > 1 or backend not in ("echo", "openai", "deepseek", "chatgpt"):
+        print("usage: run-bridge.cmd [echo|openai|deepseek|chatgpt]", file=sys.stderr)
         return 2
     home = default_home()
     try:

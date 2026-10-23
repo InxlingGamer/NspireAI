@@ -12,3 +12,6 @@ pypinyin>=0.50,<1
 # Web search for the model (bridge/webtools.py).  Optional: without it the
 # bridge reads the search pages itself.
 ddgs>=9.0,<10
+
+# ChatGPT OAuth ID-token signature validation
+PyJWT[crypto]>=2.10,<3
