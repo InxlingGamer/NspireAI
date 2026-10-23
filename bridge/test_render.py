@@ -224,6 +224,11 @@ class LineBreakingTests(RenderTestCase):
     def width(self, line: str) -> float:
         return self.chain.length(line)
 
+    def test_curly_quotes_are_straight_outside_cjk(self):
+        self.assertEqual(render._clean("it’s “fine” ‘ok’"), "it's \"fine\" 'ok'")
+        # Next to CJK text the full-width quotes stay.
+        self.assertEqual(render._clean("中“引”"), "中“引”")
+
     def test_closing_punctuation_never_starts_a_line(self):
         text = (
             "他说：“你好，世界！”然后（微笑着）离开了《红楼梦》的书架，走向【出口】。"
@@ -446,6 +451,15 @@ class MathTests(RenderTestCase):
         self.assertGreater(fraction.descent, 0)
         self.assertGreater(self.box("x^2").ascent, self.box("x").ascent)
         self.assertGreater(self.box("x_1").descent, 0)
+
+    def test_line_break_inside_display_math_is_a_space(self):
+        # ChatGPT splits long \[...\] formulas over lines; the source must
+        # not be shown instead of the formula.
+        split = render._math_segment("\\frac{d}{dx}\\left(x^3\\sin x\\right)\n= 3x^2\\sin x",
+                                     13, self.cfg, self.plan, True)
+        joined = render._math_segment("\\frac{d}{dx}\\left(x^3\\sin x\\right) = 3x^2\\sin x",
+                                      13, self.cfg, self.plan, True)
+        self.assertEqual(split.mask.size, joined.mask.size)
 
     def test_inline_math_sits_on_the_text_baseline(self):
         # "x" in text and "x" in math end on the same row.

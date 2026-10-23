@@ -186,6 +186,25 @@ def _has_cjk(text: str) -> bool:
     return any(_is_cjk(char) for char in text)
 
 
+# Curly quotes take a full-width glyph in CJK fonts (Microsoft YaHei draws
+# all text on Windows), which leaves a gap in "it’s"; outside CJK text they
+# become straight quotes.
+_CURLY_QUOTES = {"‘": "'", "’": "'", "“": '"', "”": '"'}
+
+
+def _plain_quotes(text: str) -> str:
+    if not any(char in _CURLY_QUOTES for char in text):
+        return text
+    out = list(text)
+    for index, char in enumerate(text):
+        if char in _CURLY_QUOTES:
+            before = text[index - 1] if index else ""
+            after = text[index + 1] if index + 1 < len(text) else ""
+            if not (before and _is_cjk(before)) and not (after and _is_cjk(after)):
+                out[index] = _CURLY_QUOTES[char]
+    return "".join(out)
+
+
 def _clean(text: str) -> str:
     """Normalize line ends and drop characters that can never be drawn."""
     if not isinstance(text, str):
@@ -210,7 +229,7 @@ def _clean(text: str) -> str:
             out.append("\n")
         else:
             out.append(char)
-    return "".join(out)
+    return _plain_quotes("".join(out))
 
 
 # ==========================================================================
@@ -1364,6 +1383,9 @@ def _mathtext_box(latex: str, size: int, fontset: str, plan: _FontPlan) -> _Box:
 
 
 def _math_segment(latex: str, size: int, cfg: RenderConfig, plan: _FontPlan, display: bool) -> _Box:
+    # A line break inside TeX math is a space; mathtext rejects it outright
+    # (ChatGPT splits long \[...\] formulas over lines).
+    latex = latex.replace("\n", " ")
     attempts = []
     for candidate in (
         _normalize(latex, display=display),

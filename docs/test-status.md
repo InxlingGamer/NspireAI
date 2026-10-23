@@ -4285,3 +4285,17 @@ itself (check on the laptop).
   "The derivative of \(x^3\) is \(3x^2\)." streamed in 5 s (default model
   `gpt-6.1-sol`). So **ChatGPT Plus is eligible** for the open-source plan
   usage flow. Not yet tried from the calculator.
+
+## 2026-10-23: first ChatGPT answers on the calculator
+
+`run-bridge.cmd chatgpt`, page `9cf58831…`, default model `gpt-6.1-sol`.
+"is this working" → answered on the page ("Yes, it's working—…"). 
+"differentiate x^3(sin(x))" → answer with product rule, a `\[...\]`
+formula and a `\boxed{}` result (page dump `var/chatgpt-math-answer.png`).
+Two rendering faults found and fixed (host only, not yet seen on the page):
+- The `\[...\]` formula was split over two lines; mathtext rejects a newline,
+  so the raw LaTeX was shown. Newlines inside math are now spaces (TeX
+  semantics); re-rendered off-device it draws correctly.
+- On Windows all text is drawn in Microsoft YaHei, whose curly quotes are
+  full width ("it’ s"). Curly quotes become straight quotes unless next to
+  CJK text.
