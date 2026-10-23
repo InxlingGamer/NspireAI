@@ -28,9 +28,15 @@ def main(argv=None):
             print("another bridge owns the USB session; takeover disabled", file=sys.stderr)
             return 75
         try:
-            reply = call({"cmd": "stop"}, timeout=5, home=home, tcp=True)
+            request = {"cmd": "stop"}
+            if os.environ.get("NSPIREAI_FORCE_TAKEOVER") == "1":
+                request["force"] = True
+            reply = call(request, timeout=5, home=home, tcp=True)
             if not reply.get("ok"):
-                raise RuntimeError("stop rejected")
+                raise RuntimeError(str(reply.get("error", "stop rejected")) +
+                                   "; close the page with Esc, or set NSPIREAI_FORCE_TAKEOVER=1")
+            if request.get("force"):
+                print("bridge takeover forced while the page may be open", flush=True)
         except Exception as exc:
             print(f"running bridge could not be stopped safely: {exc}", file=sys.stderr)
             return 75

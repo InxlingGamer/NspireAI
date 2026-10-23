@@ -2,7 +2,8 @@
 """Talk to a running bridge's control socket.
 
   pagectl.py status
-  pagectl.py stop                 cleanly stop the host bridge
+  pagectl.py stop                 stop the host bridge after closing the page
+  pagectl.py stop --force         stop even if the page is open or silent
   pagectl.py type 'hello\n'      C escapes: \n Enter, \b Del, \e Esc,
                                  \x0b scroll up, \x0c scroll down, \x0e think,
                                  \x0f keyboard, \x10 menu, \x11 chats
@@ -26,7 +27,9 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     command = argv[1]
-    if command in ("status", "stop"):
+    if command == "stop" and argv[2:] == ["--force"]:
+        reply = call({"cmd": "stop", "force": True})
+    elif command in ("status", "stop") and len(argv) == 2:
         reply = call({"cmd": command})
     elif command == "type" and len(argv) == 3:
         text = argv[2].replace("\\e", "\x1b").encode("latin-1").decode("unicode_escape")
@@ -39,6 +42,8 @@ def main(argv: list[str]) -> int:
         print(__doc__)
         return 2
     print(json.dumps(reply))
+    if not reply.get("ok") and reply.get("error"):
+        print(reply["error"], file=sys.stderr)
     return 0 if reply.get("ok") else 1
 
 

@@ -19,8 +19,8 @@
  * - The OS keeps repainting its own LCD buffer, so the page scans out of
  *   its own double-buffered SDRAM framebuffer in the panel's portrait order
  *   and hides the hardware cursor.
- * - Nothing stays resident, and the page never frees memory a callback
- *   could still be using.
+ * - If a callback cannot leave on exit, the image stays resident so its
+ *   buffers remain alive until the callback's blocked read returns.
  */
 #include <os.h>
 #include <libndls.h>
@@ -116,6 +116,11 @@ static int resolve_os_abi(void) {
  * when nothing has come back for a while. */
 #define IDLE_PING_SECONDS 5
 #define SESSION_DEAD_SECONDS 20
+/* Allow up to 90 s for a blocked read to return during exit measurement. */
+#define EXIT_WAIT_TICKS 9000
+/* 1 shows the exit diagnostics line (seconds, last read status, step) and
+ * holds it briefly before returning to the OS. */
+#define EXIT_REPORT 0
 /* Display only (fork): the title bar says "offline" once the host has been
  * silent this long.  The host keepalive is at most 2 s apart, but with the
  * cable pulled the callback sits in TI_NN_Read for half a minute before the
@@ -165,13 +170,19 @@ static int link_quiet; /* page loop only: link_up but nothing heard lately */
 static volatile int quitting;
 static volatile int session_active;
 static volatile uint32_t session_gen; /* newest callback wins */
-static volatile nn_ch_t active_ch;    /* lets the page end a session on exit */
 /* RTC second of the last frame received; read and written by the callback
  * task only. */
 static volatile uint32_t session_last_rx;
 /* Callbacks currently executing code in this image.  main() must not return
  * (freeing the image) while this is non-zero. */
 static volatile int callbacks_running;
+/* Read diagnostics: only the active session callback writes these. */
+static volatile int last_read_status, read_errors, empty_reads;
+/* Callback only: 1 read, 2 loop write (including HELLO), 3 BYE, 0 left. */
+static volatile int session_step;
+/* Exit diagnostics: only end_session(), in the page loop, writes these. */
+static uint32_t exit_secs, session_secs;
+static int exit_why; /* 0 clean, 1 session still active, 2 callbacks remained */
 /* Telemetry: the page loop bumps loop_beat every frame and records the step
  * it is about to run; the callback reports both in its PONG payload. */
 static volatile uint32_t loop_beat;
@@ -339,18 +350,19 @@ static void service_session(nn_ch_t ch) {
     for (int i = 0; i < 100 && session_active; ++i) TCC_TASK_SLEEP(5);
     if (session_active || gen != session_gen) return;
     session_active = 1;
-    active_ch = ch;
     session_last_rx = RTC_SECONDS;
     link_up = 1;
     uint32_t last_ping = session_last_rx;
     int frag_open = 0;
     uint32_t beat_seen = loop_beat, pong_beat = loop_beat - 1;
     int frames_since_beat = 0;
+    session_step = 2;
     if (send_hello(ch) < 0) goto done;
 
     while (session_current(gen)) {
         for (int i = 0; i < TX_SLOTS; ++i) {
             if (!tx[i].pending) continue;
+            session_step = 2;
             int w = send_message(ch, tx[i].opcode, tx[i].id, tx[i].data, tx[i].len);
             tx[i].pending = 0;
             if (w < 0) goto done;
@@ -358,12 +370,14 @@ static void service_session(nn_ch_t ch) {
         uint32_t now = RTC_SECONDS;
         if (now - session_last_rx >= SESSION_DEAD_SECONDS) break;
         if (now - session_last_rx >= IDLE_PING_SECONDS && now - last_ping >= IDLE_PING_SECONDS) {
+            session_step = 2;
             if (send_frame(ch, OP_PING, 1, "PING", 4) < 0) break;
             last_ping = now;
         }
         uint32_t received = 0;
         /* TI_NN_Read blocks until a frame arrives whatever timeout is
          * passed; the host's keepalive is what paces this loop. */
+        session_step = 1;
         int status = (int16_t)TI_NN_Read(ch, 1, frame, RX_FRAME_CAP,
                                          (uint32_t)&received);
         /* This task outranks the page loop: give the loop a turn whenever it
@@ -378,12 +392,15 @@ static void service_session(nn_ch_t ch) {
             frames_since_beat = 0;
         }
         if (status < 0) {
+            last_read_status = status;
+            if (read_errors < 99) read_errors++;
             if (status == -257) break;
             TCC_TASK_SLEEP(2); /* never spin in the OS NavNet context */
             continue;
         }
         if (received < HEADER_SIZE || memcmp(frame, "NSAI", 4) != 0 ||
             frame[4] != 1) {
+            if (empty_reads < 99) empty_reads++;
             TCC_TASK_SLEEP(1); /* an empty or foreign read: do not spin */
             continue;
         }
@@ -403,6 +420,7 @@ static void service_session(nn_ch_t ch) {
             int n = 7;
             n += fmt_uint(pong + n, loop_beat);
             n += fmt_kv(pong + n, " s=", (uint32_t)loop_step);
+            session_step = 2;
             if (send_frame(ch, OP_PONG, request, pong, (uint32_t)n) < 0) break;
         } else if (opcode == OP_PONG) {
             /* liveness only */
@@ -447,13 +465,17 @@ done:
      * image unregisters its service and is freed, or while the next copy
      * loads, can be dispatched to a callback that no longer exists; the
      * host's keepalive did exactly that and rebooted the handheld. */
-    if (quitting) send_frame(ch, OP_BYE, 0, "BYE", 3);
+    /* A write on a dead link can block: only a fresh host needs BYE. */
+    if (quitting && (int32_t)(RTC_SECONDS - session_last_rx) < LINK_QUIET_SECONDS) {
+        session_step = 3;
+        send_frame(ch, OP_BYE, 0, "BYE", 3);
+    }
     /* Returning closes this channel.  Unsent messages must not be replayed
      * by the next session. */
     for (int i = 0; i < TX_SLOTS; ++i) tx[i].pending = 0;
     /* Always: a session that takes over sets link_up again itself. */
     link_up = 0;
-    active_ch = NULL;
+    session_step = 0;
     session_active = 0;
 }
 
@@ -1858,30 +1880,34 @@ static int fail(const char *message) {
     return 1;
 }
 
-/* The image is freed when main() returns, so no NavNet callback may be
- * running by then.  Order matters: end the session, stop the service so the
- * host's reconnects no longer start callbacks, then wait until every
- * callback has left this image.  Returns 1 when that is guaranteed. */
+/* Let the callback end its own session before stopping the service, then
+ * wait until every callback has left this image.  A blocked session must
+ * keep its service and buffers alive: return 0 so main() stays resident.
+ * The LCD still scans the page's closing frame throughout this wait. */
 static int end_session(int started) {
+    uint32_t began = RTC_SECONDS;
     quitting = 1;
     session_gen++;
     rx_ready = 0; /* release a callback waiting for the page */
     /* The host's keepalive makes the callback's blocking read return; the
      * callback then says BYE and leaves. */
-    for (int i = 0; i < 100 && session_active; ++i) TCC_TASK_SLEEP(1);
-    nn_ch_t ch = active_ch;
-    if (session_active && ch) {
-        TI_NN_Disconnect(ch); /* unblocks the read with -257 */
-        for (int i = 0; i < 300 && session_active; ++i) TCC_TASK_SLEEP(1);
+    for (int i = 0; i < EXIT_WAIT_TICKS && session_active; ++i) TCC_TASK_SLEEP(1);
+    session_secs = RTC_SECONDS - began;
+    if (session_active) {
+        exit_why = 1;
+        exit_secs = RTC_SECONDS - began;
+        return 0;
     }
     if (started >= 0) TI_NN_StopService(SERVICE_ID);
     /* A callback dispatched just before StopService sees quitting and
      * returns at once; give it time to leave. */
     for (int i = 0; i < 100; ++i) {
         TCC_TASK_SLEEP(1);
-        if (i >= 30 && !callbacks_running && !session_active) return 1;
+        if (i >= 30 && !callbacks_running && !session_active) break;
     }
-    return !callbacks_running && !session_active;
+    exit_why = callbacks_running || session_active ? 2 : 0;
+    exit_secs = RTC_SECONDS - began;
+    return exit_why == 0;
 }
 
 static void lut_init(void) {
@@ -1958,6 +1984,8 @@ int main(void) {
             if (start_tried == 0 || started >= 0)
                 info(started < 0 ? "NavNet service busy; retrying..."
                                  : "Waiting for the bridge...");
+            else if (start_attempts == 5)
+                info("NavNet busy: reset the handheld if this persists.");
             start_tried = RTC_SECONDS;
         }
         STEP(2);
@@ -2035,17 +2063,47 @@ int main(void) {
     }
     STEP(9);
 
+    anchor = -1; /* show the closing message even after a long answer */
+    info("Closing... (up to 90 s if the PC is gone)");
+    render();
+    present();
+    int session_gone = end_session(started);
+#if EXIT_REPORT
+    {
+        char result[160];
+        int status = last_read_status;
+        int n = fmt_kv(result, session_gone ? "Closed after " : "USB busy after ", exit_secs);
+        n += fmt_kv(result + n, " s (session ", session_secs);
+        n += fmt_kv(result + n, status < 0 ? " s, read -" : " s, read ",
+                    status < 0 ? 0u - (uint32_t)status : 0u);
+        n += fmt_kv(result + n, " x", (uint32_t)read_errors);
+        n += fmt_kv(result + n, ", at ", (uint32_t)session_step);
+        n += fmt_kv(result + n, ", empty ", (uint32_t)empty_reads);
+        if (!session_gone) n += fmt_kv(result + n, ", why ", (uint32_t)exit_why);
+        strcpy(result + n, session_gone ? ")." : "): reset before reopening.");
+        info(result);
+        render();
+        present();
+        TCC_TASK_SLEEP(session_gone ? 150 : 400);
+    }
+#else
+    (void)exit_secs;
+    (void)session_secs;
+    (void)last_read_status;
+    (void)session_step;
+#endif
     if (scan[0]) LCD_BASE = (uint32_t)(uintptr_t)fb; /* give the LCD back */
     LCD_CURSOR_CLIP = saved_cursor_clip;
     LCD_CURSOR_XY = saved_cursor_xy;
-    int session_gone = end_session(started);
+    /* LCD_BASE is latched per frame; drain scanout before freeing scan_raw. */
+    TCC_TASK_SLEEP(2 * TICKS_PER_FRAME);
     wait_keys_released(); /* do not leave Esc for the OS browser */
     if (keypad_irq_was_enabled) IRQ_ENABLE = IRQ_KEYPAD;
     TCT_Local_Control_Interrupts(saved_irq);
     if (!session_gone) {
-        /* A callback is still inside this image: keep the image and its
-         * buffers alive rather than free memory that is in use.  Leaks
-         * once, never crashes. */
+        /* The LCD is restored, but a callback may still own a blocked read.
+         * Keep the image, service (if still active) and every buffer alive;
+         * quitting makes callbacks leave whenever their reads return. */
         nl_set_resident();
         return 0;
     }

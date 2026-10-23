@@ -226,6 +226,21 @@ class WindowsEntrypointTests(unittest.TestCase):
             self.assertEqual(self.launcher.main(['echo']), 75)
             call_control.assert_not_called()
 
+    def test_pagectl_stop_only_forces_when_requested(self):
+        pagectl = self.load_script('pagectl_test', 'scripts/pagectl.py')
+        for args, request in (([], {'cmd': 'stop'}),
+                              (['--force'], {'cmd': 'stop', 'force': True})):
+            with self.subTest(args=args), patch.object(pagectl, 'call', return_value={'ok': True}) as call_control, patch('sys.stdout', new_callable=io.StringIO):
+                self.assertEqual(pagectl.main(['pagectl.py', 'stop'] + args), 0)
+                call_control.assert_called_once_with(request)
+
+    def test_pagectl_prints_stop_refusal(self):
+        pagectl = self.load_script('pagectl_test', 'scripts/pagectl.py')
+        error = 'page is silent; close the page with Esc first'
+        with patch.object(pagectl, 'call', return_value={'ok': False, 'error': error}), patch('sys.stdout', new_callable=io.StringIO), patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(pagectl.main(['pagectl.py', 'stop']), 1)
+            self.assertIn(error, err.getvalue())
+
     def test_takeover_waits_for_lock_then_launches_client_mode(self):
         lock = Mock()
         with patch.object(self.launcher, 'InstanceLock', side_effect=[BlockingIOError, BlockingIOError, lock]), patch.object(self.launcher, 'call', return_value={'ok': True}) as call_control, patch.object(self.launcher.time, 'sleep') as sleep, patch.object(winhost, 'require_student_closed'), patch('bridge.navnet_bridge.main', return_value=0) as run:
@@ -238,10 +253,29 @@ class WindowsEntrypointTests(unittest.TestCase):
             self.assertEqual(os.environ['NSPIRE_CLIENT_SERVICE_ID'], '0x5001')
             self.assertEqual(os.environ['NSPIRE_NAVNET_INITIAL_READ_DELAY_MS'], '0')
 
+    def test_takeover_refusal_reports_error_and_hint(self):
+        error = 'page is silent; stop refused'
+        with patch.object(self.launcher, 'InstanceLock', side_effect=BlockingIOError) as lock, patch.object(self.launcher, 'call', return_value={'ok': False, 'error': error}) as call_control, patch('bridge.navnet_bridge.main') as run, patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(self.launcher.main(['echo']), 75)
+            call_control.assert_called_once_with({'cmd': 'stop'}, timeout=5, home=Path('unused'), tcp=True)
+            lock.assert_called_once()
+            run.assert_not_called()
+            self.assertIn(error, err.getvalue())
+            self.assertIn('close the page with Esc', err.getvalue())
+            self.assertIn('NSPIREAI_FORCE_TAKEOVER=1', err.getvalue())
+
     def test_failed_control_never_kills_or_starts_anything(self):
         with patch.object(self.launcher, 'InstanceLock', side_effect=BlockingIOError), patch.object(self.launcher, 'call', side_effect=OSError('unreachable')), patch('bridge.navnet_bridge.main') as run:
             self.assertEqual(self.launcher.main(['echo']), 75)
             run.assert_not_called()
+
+    def test_takeover_reports_forced_open_page(self):
+        os.environ['NSPIREAI_FORCE_TAKEOVER'] = '1'
+        for state in ('open', 'silent', 'closed'):
+            with self.subTest(state=state), patch.object(self.launcher, 'InstanceLock', side_effect=[BlockingIOError, Mock()]), patch.object(self.launcher, 'call', return_value={'ok': True, 'page_state': state}) as call_control, patch.object(self.launcher.time, 'sleep'), patch.object(winhost, 'require_student_closed'), patch('bridge.navnet_bridge.main', return_value=0), patch('sys.stdout', new_callable=io.StringIO) as out:
+                self.assertEqual(self.launcher.main(['echo']), 0)
+                self.assertEqual(call_control.call_args.args[0], {'cmd': 'stop', 'force': True})
+                self.assertIn('takeover forced', out.getvalue())
 
     def test_launcher_refuses_student_software_even_with_gate_skipped(self):
         with patch.object(self.launcher, 'InstanceLock'), patch.object(winhost, 'require_student_closed', side_effect=RuntimeError('exclusive USB')), patch('bridge.navnet_bridge.main') as run:

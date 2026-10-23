@@ -43,6 +43,7 @@ from .protocol import (
 
 OP_PING, OP_PONG = 1, 2
 PAGE_CLOSE_QUIET_MS = 3000
+PAGE_FRESH_SECONDS = 6.0
 OP_REQUEST, OP_RESPONSE, OP_ERROR = 3, 4, 5
 OP_CANCEL, OP_NEW = 6, 7
 OP_FRAGMENT = 8
@@ -92,6 +93,8 @@ class NavNetBridge:
         self.ui_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ui")
         self.page_host_error: Optional[str] = None
         self.page_conversation: Optional[int] = None
+        self.page_lifecycle = "none"
+        self.last_rx_at: Optional[float] = None
         self.telemetry = ""
         self.telemetry_at = 0.0
         self.dump_waiters: dict[int, tuple[threading.Event, list]] = {}
@@ -231,6 +234,7 @@ class NavNetBridge:
     def handle_frame(self, frame: bytes) -> None:
         """Decode one calculator frame and dispatch complete logical messages."""
         opcode, request_id, conversation_id, payload = decode(frame)
+        self.last_rx_at = time.monotonic()
         if opcode == OP_FRAGMENT:
             complete = self.fragments.add(conversation_id, request_id, payload)
             if complete is None:
@@ -258,10 +262,13 @@ class NavNetBridge:
             # stays silent, then knocks slowly until a page answers again.
             print("page closed (BYE); link quiet for 3 s", flush=True)
             self.page_conversation = None
+            if self.page_lifecycle != "none":
+                self.page_lifecycle = "closed"
             self.helper_command(f"IDLE {PAGE_CLOSE_QUIET_MS}")
             return
         if opcode == OP_HELLO:
             self.page_conversation = conversation_id
+            self.page_lifecycle = "open"
             self.ui_executor.submit(self._page_call, "on_hello", conversation_id, payload)
             return
         if opcode == OP_ACTION:
@@ -388,16 +395,30 @@ class NavNetBridge:
             raise TimeoutError("the page did not answer the dump request")
         return png_from_rgb565_runs(box[0])[2]
 
+    def page_state(self, now: Optional[float] = None) -> str:
+        if self.page_lifecycle != "open":
+            return self.page_lifecycle
+        now = time.monotonic() if now is None else now
+        if self.last_rx_at is None or now - self.last_rx_at > PAGE_FRESH_SECONDS:
+            return "silent"
+        return "open"
+
     def control_command(self, request: dict) -> dict:
         command = request.get("cmd")
         if command == "stop":
+            state = self.page_state()
+            if state in ("open", "silent") and request.get("force") is not True:
+                return {"ok": False, "error": f"page is {state}; close the page with Esc first "
+                        "(or use stop --force)", "page_state": state}
             threading.Thread(target=self.stop, name="nspire-stop", daemon=True).start()
-            return {"ok": True}
+            return {"ok": True, "page_state": state}
         if command == "status":
-            age = time.monotonic() - self.telemetry_at if self.telemetry_at else None
+            now = time.monotonic()
+            state = self.page_state(now)
+            age = now - self.telemetry_at if self.telemetry_at else None
             return {"ok": True, "telemetry": self.telemetry, "telemetry_age": age,
-                    # Open means heard from recently, not "said HELLO once".
-                    "page": self.page_conversation is not None and age is not None and age < 15.0,
+                    "page": state == "open", "page_state": state,
+                    "last_rx_age": now - self.last_rx_at if self.last_rx_at is not None else None,
                     "page_host": self.page_host is not None,
                     "page_host_error": self.page_host_error}
         if command == "inject":

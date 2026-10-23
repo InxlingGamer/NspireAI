@@ -4130,3 +4130,112 @@ says, the qwerty layouts are gone at the user's request), echo bridge.
   teardown keeps upstream's 20 s rule and the callback is not touched).
 
 Proof-of-concept tests A-E have all passed on the handheld.
+
+## 2026-10-23: freeze on Esc after tests D/E; cause found
+
+The handheld froze solid when the user closed the page with Esc after test E
+(page build `4bfcc765…`, echo bridge running and connected). Recovered with
+the reset button and a Ndless reinstall.
+
+- **Crash record:** `NspireRemoteControl info` after the reboot found the node
+  (`TI-Nspire CX II CAS`, runLevel 4) but printed no `Crash Detail:` line, and
+  no log on this PC contains one. A solid freeze (no reboot) probably leaves
+  no crash record.
+- **Timeline** (bridge log mtime, previous chat's transcript): last page PONG
+  logged, and last write to `var/bridge-echo.log`, at 01:44:03.6; no BYE.
+  `pagectl status` at 01:44:24 said `"page": false`, which was correct (no frame
+  for >15 s), but was read as "page closed". `pagectl stop` at 01:44:32: the
+  helper never printed `STOPPED` and was terminated (exit 1); the upload then
+  found no node. So the freeze came first, while the bridge was still running.
+  An earlier note said the page was alive when the bridge was stopped; that
+  was a misreading of PONG lines that were older than the stop.
+- **Cause:** `end_session()` waited 100 ticks (1 s) for the callback to wake
+  from `TI_NN_Read` and send BYE, then called `TI_NN_Disconnect` on the channel
+  the callback was blocked reading (the page's own comments record that closing
+  a channel another task is reading froze the handheld). The 1 s wait was
+  written on 2026-09-29 for a 1 s / 250 ms host keepalive; since 2026-10-01
+  (`7df3518`) the helper slows the keepalive to 2 s after 60 s of page idleness.
+  The user's last message was about 80 s before Esc, so the wait missed the
+  wake-up. Exit had not been tested since that helper change.
+- **Fix** (page build `f731d23d…`, alloc 49,952; built, not yet on the
+  handheld): the page never closes the callback's channel. On Esc it shows
+  "Closing..." and waits up to 45 s for the session to leave by itself (a live
+  host wakes it within the 2 s keepalive; with the cable pulled the read
+  returned after ~30 s in test E). If the session is still inside a read after
+  that, it skips `TI_NN_StopService` and goes resident (service 0x5001 stays
+  held until a reset; the page then says "NavNet busy: reset the handheld if
+  this persists."). After restoring the LCD it waits two frames before freeing
+  the scan-out buffers. Bridge: `status` reports `page_state`
+  (`none`/`open`/`silent`/`closed`, freshness from any frame, 6 s) and
+  `last_rx_age`; `stop` refuses while the page is `open` or `silent` unless
+  `pagectl stop --force`; a second `run-bridge.cmd` no longer forces a takeover
+  unless `NSPIREAI_FORCE_TAKEOVER=1`. Host tests: 397 pass. An adversarial
+  review: findings on the exit wait length, LCD drain and forced takeover were
+  fixed; the stranded service after a resident exit is the accepted cost of not
+  freezing; a stop racing a brand-new HELLO is a clean helper disconnect
+  (upstream's verified takeover path), so it was left.
+
+## 2026-10-23: exit tests with page `f731d23d…` on the handheld
+
+Echo bridge, page uploaded with sha readback. All closes returned to the
+document list; **no freeze in any test**.
+
+| Test | Result |
+| --- | --- |
+| A: message, ~100 s idle (2 s keepalive), Esc | "Closing..." ~2 s, `page closed (BYE)` in the log; reopened at once (service released) |
+| B: page open, `pagectl stop` | refused ("page is open; close the page with Esc first"); `stop --force` stopped cleanly; page showed offline; Esc instant |
+| C: page open, cable pulled, Esc at once | "Closing..." ~40 s (user's estimate), document list; after replugging the reopened page showed "NavNet busy: reset the handheld if this persists." Needed a reset |
+| Unplanned: PC's TI `RemoteNavnetServer` exited at 02:20:34 with the page idle | page went offline; Esc: "Closing..." ~30 s (estimate), document list; reopen showed "NavNet busy"; needed a reset |
+
+The unplanned server exit came 7-10 s after ProtonVPN's client and service
+started (02:20:24 / 02:20:27) and Windows logged NRPT (DNS policy) changes at
+02:20:31; the helper saw `NavNet.write=-259`, `read=-257`, then RMI
+"connection refused" on localhost:1099 in a loop. Likely the VPN connecting
+broke TI's local RMI link. Follow-up: the bridge should restart the helper
+when the TI server dies.
+
+Open question: after a pulled cable or a dead host, either the callback's
+read never returned within the 45 s cap (resident path, service kept by
+design) or it returned and the service stayed busy anyway. Page build
+`67408a22…` (alloc 50,692) raises the cap to 90 s for measurement and shows
+the outcome on screen at exit: seconds taken, the last `TI_NN_Read` error
+and count, and why the exit kept the service.
+
+## 2026-10-23: diagnostic exit build `67408a22…`: the BYE write hangs on a dead link
+
+Cable pulled with the page open, Esc at once. The page's exit result line:
+`USB busy after 92 s (session 92 s, read 0 x0, why 1): reset before reopening.`
+After replugging, the reopened page showed "NavNet busy" (reset needed). No freeze.
+
+So the session never ended within 92 s and `TI_NN_Read` never returned a
+negative status. In test E (cable pulled, no Esc) the session did end by
+itself after 30-40 s without writing anything. Conclusion (to confirm): the
+read returns without an error (short/empty frame) some 30-40 s after the
+unplug; with `quitting` set the session then writes BYE, and `TI_NN_Write` on
+the dead link blocks indefinitely. The dead-PC-server case behaved the same.
+
+Fix in page build `84cb617f…` (alloc 50,848; built, not yet uploaded): BYE is
+sent only when a frame arrived within `LINK_QUIET_SECONDS` (6 s; with a live
+host the read that wakes the exiting callback is the keepalive, so it is
+always fresh). The result line now also shows `at N` (callback step: 1 read,
+2 loop write, 3 BYE write, 0 left) and `empty N` (reads that returned >= 0
+with a short/foreign frame). Exit cap is still 90 s for measurement.
+
+## 2026-10-23: page `84cb617f…` (no BYE on a stale link): cable-pull exit fixed
+
+Cable pulled with the page open, Esc at once, twice in a row. Both times the
+page closed to the document list and, after replugging, the reopened page
+registered service 0x5001 on the first attempt (HELLO `st=1;sr=1001`,
+conversations 51955 and 52057) and answered an echo message. No "NavNet busy",
+no reset, no freeze. (The user did not catch the exit result line.) This
+confirms that the exiting callback's BYE write on the dead link was what held
+the session.
+
+Same build, idle exit re-checked: one message, ~120 s idle (2 s keepalive),
+Esc: `page closed (BYE)` in the log, page closed normally. The BYE gate does not
+affect the live-host exit.
+
+At the user's request the exit result line and its hold are disabled
+(`EXIT_REPORT 0`; set 1 to show the diagnostics again). Page build
+`9cf58831…` (alloc 50,112) is `84cb617f…` without that line; built, not yet
+on the handheld.

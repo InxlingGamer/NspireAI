@@ -101,6 +101,8 @@ scripts\win\run-bridge.cmd echo >> "%APPDATA%\NspireAI\bridge.log" 2>&1
 
 A second launch requests an authenticated clean stop, waits up to 30 seconds
 for ownership release, and allows 8 seconds for TI runtime settling.
+Takeover respects an open/silent page by default; close it with Esc first, or
+set `NSPIREAI_FORCE_TAKEOVER=1` to force the stop with a warning.
 `NSPIREAI_NO_TAKEOVER=1` refuses instead (exit 75). An unreachable/stale control
 endpoint never authorizes killing arbitrary PIDs. An OS-owned byte lock is
 released automatically on process exit; its persistent file is harmless.

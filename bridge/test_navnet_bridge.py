@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import unittest
 import threading
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bridge.navnet_bridge import (
     NavNetBridge,
@@ -20,8 +20,11 @@ from bridge.navnet_bridge import (
     OP_ERROR,
     OP_FRAGMENT,
     MAX_RESPONSE_BYTES,
+    PAGE_FRESH_SECONDS,
+    OP_BYE,
+    OP_HELLO,
 )
-from bridge.protocol import decode
+from bridge.protocol import decode, encode
 from bridge.protocol import FragmentReassembler, fragment
 
 
@@ -46,6 +49,13 @@ def make_bridge() -> tuple[NavNetBridge, RecordingBackend, list[bytes]]:
     bridge.processed = set()
     bridge.canceled = set()
     bridge.conversation_id = None
+    bridge.page_conversation = None
+    bridge.page_lifecycle = "none"
+    bridge.last_rx_at = None
+    bridge.telemetry = ""
+    bridge.telemetry_at = 0.0
+    bridge.page_host = None
+    bridge.page_host_error = None
     bridge.send = sent.append  # type: ignore[method-assign]
     return bridge, backend, sent
 
@@ -266,6 +276,79 @@ class PageCloseTests(unittest.TestCase):
         bridge.handle(OP_BYE, 0, 7, b"BYE")
         self.assertEqual(commands, [f"IDLE {PAGE_CLOSE_QUIET_MS}"])
         self.assertIsNone(bridge.page_conversation)
+
+
+class PageStateTests(unittest.TestCase):
+    def setUp(self):
+        self.bridge, _, _ = make_bridge()
+        self.bridge.fragments = FragmentReassembler()
+        self.bridge.ui_executor = Mock()
+        self.bridge.helper_command = Mock()
+        self.addCleanup(lambda: getattr(self.bridge, "executor", Mock()).shutdown(wait=True))
+
+    def receive(self, opcode, now, payload=b""):
+        with patch("bridge.navnet_bridge.time.monotonic", return_value=now):
+            self.bridge.handle_frame(encode(opcode, 1, 7, payload))
+
+    def test_lifecycle_and_any_frame_refresh(self):
+        self.assertEqual(self.bridge.page_state(0), "none")
+        self.receive(OP_PONG, 0)
+        self.assertEqual(self.bridge.page_state(0), "none")
+        self.receive(OP_HELLO, 0)
+        self.assertEqual(self.bridge.page_state(0), "open")
+        self.assertEqual(self.bridge.page_state(PAGE_FRESH_SECONDS), "open")
+        self.assertEqual(self.bridge.page_state(PAGE_FRESH_SECONDS + 0.1), "silent")
+        self.receive(OP_PING, 10, b"PING")
+        self.assertEqual(self.bridge.page_state(10), "open")
+        self.receive(OP_BYE, 11, b"BYE")
+        self.assertEqual(self.bridge.page_state(11), "closed")
+        self.receive(OP_PONG, 12)
+        self.assertEqual(self.bridge.page_state(12), "closed")
+        self.receive(OP_HELLO, 13)
+        self.assertEqual(self.bridge.page_state(13), "open")
+
+    def test_incomplete_fragment_refreshes_silent_page(self):
+        self.receive(OP_HELLO, 1)
+        self.assertEqual(self.bridge.page_state(10), "silent")
+        frame = next(iter(fragment(OP_REQUEST, 2, 7, b"x" * 5000)))
+        with patch("bridge.navnet_bridge.time.monotonic", return_value=10):
+            self.bridge.handle_frame(frame)
+        self.assertEqual(self.bridge.last_rx_at, 10)
+        self.assertEqual(self.bridge.page_state(10), "open")
+
+    def test_status_preserves_keys_and_reports_freshness(self):
+        with patch("bridge.navnet_bridge.time.monotonic", return_value=0):
+            status = self.bridge.control_command({"cmd": "status"})
+        self.assertIsNone(status["last_rx_age"])
+        self.assertEqual(status["page_state"], "none")
+        self.receive(OP_HELLO, 0)
+        for now, state in ((2, "open"), (7, "silent")):
+            with self.subTest(state=state), patch("bridge.navnet_bridge.time.monotonic", return_value=now):
+                self.assertEqual(self.bridge.control_command({"cmd": "status"}), {
+                    "ok": True, "telemetry": "", "telemetry_age": None,
+                    "page": state == "open", "page_state": state, "last_rx_age": now,
+                    "page_host": False, "page_host_error": None,
+                })
+
+    def test_stop_refused_open_or_silent(self):
+        self.receive(OP_HELLO, 1)
+        for now, state in ((2, "open"), (8, "silent")):
+            with self.subTest(state=state), patch("bridge.navnet_bridge.time.monotonic", return_value=now), patch("bridge.navnet_bridge.threading.Thread") as thread:
+                reply = self.bridge.control_command({"cmd": "stop"})
+                self.assertFalse(reply["ok"])
+                self.assertIn(state, reply["error"])
+                self.assertIn("Esc", reply["error"])
+                thread.assert_not_called()
+
+    def test_stop_allowed_none_closed_or_forced(self):
+        for lifecycle, now, force in (("none", 1, False), ("closed", 1, False),
+                                      ("open", 2, True), ("open", 8, True)):
+            self.bridge.page_lifecycle = lifecycle
+            self.bridge.last_rx_at = 1
+            with self.subTest(lifecycle=lifecycle, now=now), patch("bridge.navnet_bridge.time.monotonic", return_value=now), patch("bridge.navnet_bridge.threading.Thread") as thread:
+                reply = self.bridge.control_command({"cmd": "stop", "force": force})
+                self.assertTrue(reply["ok"])
+                thread.return_value.start.assert_called_once()
 
 
 if __name__ == "__main__":
