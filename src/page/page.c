@@ -776,8 +776,10 @@ static uint32_t next_id = 2;
  * tag that the bridge strips (off = no reasoning). */
 static const char *const think_levels[] = {"off", "low", "high", "max"};
 static int think_level;
-/* Keyboard: 0 = qwerty with legend, 1 = qwerty, 2 = abc (key caps). */
-static int layout_mode;
+/* Keyboard: 0 = qwerty with legend, 1 = qwerty, 2 = abc (key caps).
+ * Fork: always the key caps (user request 2026-10-23: type what the
+ * physical keys say); the qwerty modes stay in the tables but are unused. */
+static int layout_mode = 2;
 #define QWERTY (layout_mode != 2)
 #define LEGEND (layout_mode == 0)
 /* Pending quick command chosen from a menu, sent as "#cmd:<id> ". */
@@ -1112,7 +1114,6 @@ static void render(void) {
         for (const char *l = think_levels[think_level]; *l; ++l) tag[n++] = *l;
         tag[n] = '\0';
         draw_text(158, 3, tag, think_level ? C_OK : C_DIM);
-        draw_text(206, 3, QWERTY ? "qw" : "abc", C_BAR_TEXT);
         draw_text(230, 3, ime_on ? "zh" : "en", ime_on ? C_OK : C_DIM);
     }
     const char *state = link_up ? (waiting ? "thinking" : "linked") : "offline";
@@ -1224,7 +1225,7 @@ static void render(void) {
             fill_rect(cx, cy, CW, 1, C_USER);
         }
     }
-    draw_text(1, H - CH, "menu cmds  cat chats  var think  doc kbd  ctrl+spc zh", C_DIM);
+    draw_text(1, H - CH, "menu cmds  cat chats  var think  ctrl+spc zh", C_DIM);
 
     if (overlay) {
         const struct screen *s = screen_find(overlay);
@@ -1572,9 +1573,7 @@ static int handle_event(int ev) {
         think_level = (think_level + 1) % 4;
         dirty = 1;
         break;
-    case EV_LAYOUT:
-        layout_mode = (layout_mode + 1) % 3;
-        dirty = 1;
+    case EV_LAYOUT: /* fork: no layout switching, the key caps always apply */
         break;
     case EV_MENU:
         if (screen_find(1)) overlay = 1;
