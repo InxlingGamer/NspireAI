@@ -12,3 +12,11 @@ src/native_page/*.tns
 *.pyc
 .DS_Store
 var/
+# fork: build output and local logs
+bridge/nspire-helper/target/
+bridge/nspire-navnet-helper/build/
+hs_err_pid*.log
+*.o
+*.elf
+*.tns
+!third_party/**/*.tns
