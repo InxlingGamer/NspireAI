@@ -4299,3 +4299,9 @@ Two rendering faults found and fixed (host only, not yet seen on the page):
 - On Windows all text is drawn in Microsoft YaHei, whose curly quotes are
   full width ("it’ s"). Curly quotes become straight quotes unless next to
   CJK text.
+
+Render fixes confirmed on the page (bridge restarted with `031b4ae`): the
+earlier answer redrawn from the session and a new "differentiate x^3sin(x)"
+answer (three-line `\[...\]` with `\left(\right)`, `\boxed{}`) both show as
+typeset formulas; the long one wraps at "=" onto a second row (page dump
+`var/chatgpt-math-fixed.png`).
