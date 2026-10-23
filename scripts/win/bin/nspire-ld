@@ -14,7 +14,7 @@
 set -e
 here="$(cd "$(dirname "$0")/.." && pwd)"
 flags="-mcpu=arm926ej-s -marm"
-stubs="${NSPIREAI_WIN_CACHE:-${LOCALAPPDATA:-$HOME}/NspireAI}/stubs.o"
+stubs="$(cygpath -u "${NSPIREAI_WIN_CACHE:-$(cygpath -u -F 28)/NspireAI}")/stubs.o"
 if [ ! -f "$stubs" ] || [ "$here/stubs.S" -nt "$stubs" ]; then
   mkdir -p "$(dirname "$stubs")"
   arm-none-eabi-gcc $flags -c "$here/stubs.S" -o "$stubs"

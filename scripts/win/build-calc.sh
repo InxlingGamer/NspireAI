@@ -12,7 +12,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-CACHE="$(cygpath -u "${NSPIREAI_WIN_CACHE:-${LOCALAPPDATA:-$HOME/AppData/Local}/NspireAI}")"
+# The MSYS2 login shell does not always inherit LOCALAPPDATA; ask Windows (CSIDL 28).
+CACHE="$(cygpath -u "${NSPIREAI_WIN_CACHE:-$(cygpath -u -F 28)/NspireAI}")"
 NDLESS="$CACHE/ndless"
 SDK="$NDLESS/ndless-sdk"
 NDLESS_REV=9484d8da7c7a4dde9766138c2e42e1d1e3acfcd4
@@ -50,14 +51,31 @@ sed -i 's/KEEP(\*(SORT_BY_INIT_PRIORITY(REVERSE(\.fini_array\.\*))))/KEEP(*(.fin
 export PATH="$ROOT/scripts/win/bin:$SDK/bin:$PATH"
 log="$CACHE/sdk-build.log"
 : > "$log"
-for d in thirdparty libsyscalls libndls tools/genzehn tools/zehn_loader; do
+for d in thirdparty libsyscalls libndls tools/zehn_loader; do
   if ! make -C "$SDK/$d" all >> "$log" 2>&1; then
     tail -30 "$log"; echo "SDK build failed in $d (full log: $log)" >&2; exit 1
   fi
 done
 
+# genzehn writes the Zehn header from packed bitfield structs (zehn.h).  MinGW
+# gcc defaults to the Microsoft bitfield layout, which makes every relocation
+# and flag entry 8 bytes instead of 4: the loader then reads garbage (seen on
+# the handheld as "requires at least ndless 734003.2.0").  Build it with the
+# GCC layout and prove the entry sizes first.
+genzehn_flags="-mno-ms-bitfields -Wall -Wextra -std=c++11"
+printf '#include "zehn.h"\nstatic_assert(sizeof(Zehn_header) == 32 && sizeof(Zehn_reloc) == 4 && sizeof(Zehn_flag) == 4, "Zehn layout");\n' |
+  g++ $genzehn_flags -I "$SDK/include" -x c++ -fsyntax-only - || { echo "Zehn structs have the wrong layout" >&2; exit 1; }
+if [ ! -f "$SDK/bin/genzehn.exe" ] || [ "$SDK/tools/genzehn/genzehn.cpp" -nt "$SDK/bin/genzehn.exe" ] ||
+   [ "$0" -nt "$SDK/bin/genzehn.exe" ]; then
+  (cd "$SDK/tools/genzehn" && g++ $genzehn_flags -I elfio-3.2 genzehn.cpp -lboost_program_options-mt -lz -o ../../bin/genzehn.exe) >> "$log" 2>&1 ||
+    { tail -30 "$log"; echo "genzehn build failed" >&2; exit 1; }
+fi
+
 # 5. Calculator programs.
-report() { for f in "$@"; do printf '%s  %6d bytes  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(wc -c < "$f")" "${f#$ROOT/}"; done; }
+report() {
+  py -3 "$(cygpath -w "$ROOT/scripts/check-zehn.py")" "$@" || { echo "refusing malformed .tns" >&2; exit 1; }
+  for f in "$@"; do printf '%s  %6d bytes  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(wc -c < "$f")" "${f#$ROOT/}"; done
+}
 build_page() {
   make -C "$ROOT/src/page" clean all -s NAVNET_INCLUDE="$SDK/NavNet/include" \
     FONT_INCLUDE="$SDK/thirdparty/nspire-io/common" 2>&1 | grep -v 'RWX permissions' || true
