@@ -44,6 +44,10 @@ from .protocol import (
 OP_PING, OP_PONG = 1, 2
 PAGE_CLOSE_QUIET_MS = 3000
 PAGE_FRESH_SECONDS = 6.0
+KEEP_AWAKE_PERIOD = 30.0    # seconds between idle-timer resets; Windows' shortest sleep timeout is 60 s
+KEEP_AWAKE_GRACE = 600.0    # a page silent this long no longer keeps the laptop awake
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
 OP_REQUEST, OP_RESPONSE, OP_ERROR = 3, 4, 5
 OP_CANCEL, OP_NEW = 6, 7
 OP_FRAGMENT = 8
@@ -249,6 +253,8 @@ class NavNetBridge:
             raise RuntimeError("helper stdout is closed")
         service_id = os.environ.get("NSPIRE_SERVICE_ID", "0x5001")
         print(f"navnet bridge starting: service={service_id}; waiting for helper and calculator", flush=True)
+        if os.name == "nt":
+            threading.Thread(target=self._keep_awake, name="nspire-awake", daemon=True).start()
         try:
             while not self._closing.is_set():
                 process = self.process
@@ -504,6 +510,48 @@ class NavNetBridge:
             self.dump_waiters.pop(request_id, None)
             raise TimeoutError("the page did not answer the dump request")
         return png_from_rgb565_runs(box[0])[2]
+
+    def wants_awake(self, now: Optional[float] = None) -> bool:
+        """True while the calculator page is open and talking to us.
+
+        A page that went quiet for KEEP_AWAKE_GRACE seconds (frozen,
+        unplugged without a BYE) no longer holds the laptop awake."""
+        if self.page_lifecycle != "open" or self.last_rx_at is None:
+            return False
+        now = time.monotonic() if now is None else now
+        return now - self.last_rx_at <= KEEP_AWAKE_GRACE
+
+    def _keep_awake(self) -> None:
+        """Stop Windows from sleeping while the page is open.
+
+        Sleep cuts the USB link to the calculator.  Every 30 s, while the
+        page is open, reset the idle timers (SetThreadExecutionState without
+        ES_CONTINUOUS, so nothing stays set when the page closes or the
+        bridge exits).  NSPIREAI_KEEP_AWAKE: "display" (default: also keeps
+        the screen on, which laptops with Modern Standby need, since there
+        the screen turning off starts sleep), "system", or "off".  Closing
+        the lid still follows the lid setting in Windows.
+        """
+        mode = os.environ.get("NSPIREAI_KEEP_AWAKE", "display").strip().lower()
+        if mode in ("off", "0", "no", "false"):
+            return
+        flags = ES_SYSTEM_REQUIRED | (ES_DISPLAY_REQUIRED if mode != "system" else 0)
+        try:
+            import ctypes
+
+            set_state = ctypes.windll.kernel32.SetThreadExecutionState
+        except (ImportError, AttributeError, OSError) as exc:
+            print(f"keep-awake unavailable: {exc}", file=sys.stderr, flush=True)
+            return
+        holding = False
+        while not self._closing.wait(KEEP_AWAKE_PERIOD):
+            awake = self.wants_awake()
+            if awake:
+                set_state(flags)
+            if awake != holding:
+                holding = awake
+                print("keep-awake: " + ("holding the laptop awake while the page is open"
+                                        if awake else "released"), file=sys.stderr, flush=True)
 
     def page_state(self, now: Optional[float] = None) -> str:
         if self.page_lifecycle != "open":

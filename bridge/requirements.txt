@@ -9,6 +9,9 @@ numpy>=1.26,<3
 # Pinyin input method (bridge/ime.py): word frequencies and readings.
 jieba>=0.42.1,<1
 pypinyin>=0.50,<1
+# English word suggestions (bridge/wordcomplete.py): words from course PDFs
+# in <home>/context.  Optional: without it only .txt/.md files are read.
+pypdf>=4,<7
 # Web search for the model (bridge/webtools.py).  Optional: without it the
 # bridge reads the search pages itself.
 ddgs>=9.0,<10

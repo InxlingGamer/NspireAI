@@ -355,6 +355,19 @@ class PageStateTests(unittest.TestCase):
                 thread.return_value.start.assert_called_once()
 
 
+class KeepAwakeTests(unittest.TestCase):
+    def test_awake_only_while_the_page_is_open_and_talking(self):
+        bridge, _backend, _sent = make_bridge()
+        self.assertFalse(bridge.wants_awake(now=100.0))         # never opened
+        bridge.page_lifecycle = "open"
+        bridge.last_rx_at = 100.0
+        self.assertTrue(bridge.wants_awake(now=130.0))
+        self.assertTrue(bridge.wants_awake(now=100.0 + 590))   # quiet but within the grace
+        self.assertFalse(bridge.wants_awake(now=100.0 + 700))  # frozen or unplugged
+        bridge.page_lifecycle = "closed"
+        self.assertFalse(bridge.wants_awake(now=130.0))
+
+
 class PageTelemetryTests(unittest.TestCase):
     def test_stall_pongs_log_immediately_and_preserve_payload(self):
         bridge, _, _ = make_bridge()

@@ -1044,6 +1044,17 @@ static struct {
     uint8_t *data;
 } ime_bar;
 static uint8_t ime_req[COMP_CAP + 2];
+/* English word suggestions.  The letters just before the cursor (2 or more)
+ * go to the host like a pinyin composition, with the page byte's 0x80 bit
+ * set; they stay in the input.  1-9 picks a shown word (it replaces those
+ * letters, plus a space), esc hides the bar until the word ends, the doc key
+ * turns suggestions off and on. */
+static int wc_on = 1;
+static int wc_len;            /* letters the shown candidates complete */
+static int wc_hidden;
+static uint32_t wc_seen_rev;
+static int wc_seen_cursor = -1;
+static char wc_word[COMP_CAP];
 static uint8_t pick_buf[COMP_CAP + IME_TEXT_CAP + 3];
 static int waiting;
 static uint32_t waiting_since;
@@ -1174,6 +1185,59 @@ static void ime_pick(int k) {
     ime_page = 0;
     pending_pick = -1;
     ime_changed();
+}
+
+static int is_letter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+/* A suggestion bar is showing for the word being typed. */
+#define WC_SHOWN (wc_len > 0 && ime_bar.data)
+
+/* After an edit or a cursor move: the word to complete, if any. */
+static void wc_update(void) {
+    if (wc_seen_rev == input_rev && wc_seen_cursor == cursor) return;
+    wc_seen_rev = input_rev;
+    wc_seen_cursor = cursor;
+    int n = 0;
+    if (wc_on && !ime_on && !(cursor < input_len && is_letter(input[cursor])))
+        while (n < cursor && n < COMP_CAP && is_letter(input[cursor - 1 - n])) ++n;
+    if (n > 0 && cursor > n) { /* not \frac, 2ghz or after Chinese text */
+        char b = input[cursor - n - 1];
+        if (b == '\\' || (b >= '0' && b <= '9') || (b & 0x80)) n = 0;
+    }
+    if (n < 2 || n >= COMP_CAP) n = 0;
+    if (n == 0) wc_hidden = 0;
+    if (wc_hidden) n = 0;
+    if (n > 0 && n == wc_len && memcmp(wc_word, input + cursor - n, (size_t)n) == 0) return;
+    if (n == 0 && wc_len == 0) return;
+    wc_len = n;
+    memcpy(wc_word, input + cursor - n, (size_t)n);
+    ime_rev++;
+    ncand = 0;
+    if (n == 0) ime_bar_clear();
+    dirty = 1;
+}
+
+/* Replaces the letters with suggestion k; a digit past the shown words is
+ * typed as it is. */
+static void wc_pick(int k) {
+    if (k >= ncand) {
+        if (ncand == 0 && pending_pick < 0) pending_pick = k; /* on their way */
+        else input_append((char)('1' + k));
+        return;
+    }
+    int used = cand[k].consumed <= wc_len ? cand[k].consumed : wc_len;
+    if (used > cursor) used = cursor;
+    memmove(input + cursor - used, input + cursor, (size_t)(input_len - cursor));
+    cursor -= used;
+    input_len -= used;
+    input[input_len] = '\0';
+    int n = cand[k].len;
+    if (n > 0 && cand[k].text[n - 1] == ' ' && cursor < input_len && input[cursor] == ' ') --n;
+    if (n > 0) input_insert(cand[k].text, n);
+    else input_changed();
+    pending_pick = -1;
 }
 
 /* Full-width punctuation after Chinese text; ASCII elsewhere (3.5, f(x)). */
@@ -1313,7 +1377,7 @@ static int preview_top(void) {
 }
 
 static int bar_top(void) {
-    return preview_top() - (ime_bar.data && comp_len ? ime_bar.h + 2 : 0);
+    return preview_top() - (ime_bar.data && (comp_len || wc_len) ? ime_bar.h + 2 : 0);
 }
 
 static int legend_top(void) {
@@ -1394,7 +1458,7 @@ static void render(void) {
         for (const char *l = think_levels[think_level]; *l; ++l) tag[n++] = *l;
         tag[n] = '\0';
         draw_text(158, 3, tag, think_level ? C_OK : C_DIM);
-        draw_text(230, 3, ime_on ? "zh" : "en", ime_on ? C_OK : C_DIM);
+        draw_text(230, 3, ime_on ? "zh" : "en", ime_on || wc_on ? C_OK : C_DIM);
     }
     const int online = link_up && !link_quiet;
     const char *state = online ? (waiting ? "thinking" : "linked") : "offline";
@@ -1415,7 +1479,7 @@ static void render(void) {
         for (int r = 0; r < LEGEND_ROWS; ++r)
             draw_text(70, top + 1 + r * CH, legend[r], C_BAR);
     }
-    if (ime_bar.data && comp_len) {
+    if (ime_bar.data && (comp_len || wc_len)) {
         int top = bar_top();
         fill_rect(0, top, W, ime_bar.h + 2, C_BG);
         fill_rect(0, top, W, 1, C_OK);
@@ -1802,6 +1866,10 @@ static int handle_event(int ev) {
     }
     if (ev > 0 && ev < 0x100) {
         char c = (char)ev;
+        if (WC_SHOWN && c >= '1' && c <= '9') {
+            wc_pick(c - '1');
+            return 1;
+        }
         if (ime_on) {
             if (((c >= 'a' && c <= 'z') || (c == '\'' && comp_len > 0)) &&
                 comp_len < COMP_CAP) {
@@ -1865,6 +1933,13 @@ static int handle_event(int ev) {
             return 1;
         }
     }
+    if (WC_SHOWN && ev == EV_ESC) { /* hide the suggestions, keep the page */
+        wc_hidden = 1;
+        wc_len = 0;
+        ime_rev++;
+        ime_bar_clear();
+        return 1;
+    }
     switch (ev) {
     case EV_IME:
         ime_commit_raw();
@@ -1912,7 +1987,11 @@ static int handle_event(int ev) {
         think_level = (think_level + 1) % 4;
         dirty = 1;
         break;
-    case EV_LAYOUT: /* fork: no layout switching, the key caps always apply */
+    case EV_LAYOUT: /* fork: the key caps always apply; doc = word suggestions */
+        wc_on = !wc_on;
+        wc_seen_cursor = -1;
+        info(wc_on ? "(word suggestions on)" : "(word suggestions off)");
+        dirty = 1;
         break;
     case EV_MENU:
         if (screen_find(1)) overlay = 1;
@@ -2184,7 +2263,7 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         blocks_clear();
         break;
     case OP_IME: {
-        if (id != ime_rev || comp_len == 0 || len < 4) break; /* stale */
+        if (id != ime_rev || (comp_len == 0 && wc_len == 0) || len < 4) break; /* stale */
         int count = p[0] <= IME_MAX_CAND ? p[0] : IME_MAX_CAND;
         uint32_t pos = 4;
         int parsed = 0;
@@ -2219,8 +2298,14 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         if (pending_pick >= 0) {
             int k = pending_pick;
             pending_pick = -1;
-            if (k < ncand) ime_pick(k);
+            if (wc_len) {
+                if (k < ncand) wc_pick(k);
+                else input_append((char)('1' + k)); /* no such word: the digit */
+            } else if (k < ncand) {
+                ime_pick(k);
+            }
         }
+        if (wc_len && ncand == 0) ime_bar_clear(); /* no word to suggest */
         dirty = 1;
         break;
     }
@@ -2433,6 +2518,13 @@ int main(void) {
         }
         STEP(4);
         int stay = poll_keys();
+        wc_update();
+        if (link_up && wc_len > 0 && ime_rev != ime_sent_rev && !tx[TX_IME].pending) {
+            ime_sent_rev = ime_rev;
+            ime_req[0] = 0x80; /* English */
+            memcpy(ime_req + 1, wc_word, (size_t)wc_len);
+            tx_post(TX_IME, OP_IME_REQ, ime_rev, ime_req, (uint32_t)wc_len + 1);
+        }
         /* Candidates for the letters being composed, after every change. */
         if (link_up && comp_len > 0 && ime_rev != ime_sent_rev && !tx[TX_IME].pending) {
             ime_sent_rev = ime_rev;

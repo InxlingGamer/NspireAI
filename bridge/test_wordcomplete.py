@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+# unittest discover -s bridge adds bridge/ ahead of the repository.
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import json
+import tempfile
+import unittest
+
+from bridge import imagecodec
+from bridge.bridge import EchoBackend
+from bridge.pagehost import OP_IME, PageHost
+from bridge.wordcomplete import BASE_PATH, WordCompleter, match_case
+
+BASE = {"more": 6.0, "model": 4.9, "modern": 5.2, "modulation": 3.3, "modulator": 2.0,
+        "mode": 5.0, "rayleigh": 2.6, "raymond": 3.5, "signal": 4.8, "signals": 4.5}
+
+
+class CompleterTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.home = Path(self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def completer(self) -> WordCompleter:
+        found = WordCompleter(self.home, base_words=BASE)
+        found.load()
+        return found
+
+    def test_most_frequent_first(self):
+        self.assertEqual(self.completer().candidates("mo", 4), ["more", "modern", "mode", "model"])
+
+    def test_a_suggestion_saves_two_letters_or_more(self):
+        found = self.completer().candidates("mod", 9)
+        self.assertNotIn("mode", found)     # one letter more: typing it is as fast
+        self.assertIn("model", found)
+
+    def test_short_or_odd_input_gets_nothing(self):
+        found = self.completer()
+        self.assertEqual(found.candidates("m"), [])
+        self.assertEqual(found.candidates("m2"), [])
+        self.assertEqual(found.candidates("zzz"), [])
+
+    def test_case_follows_the_typed_letters(self):
+        found = self.completer()
+        self.assertEqual(found.candidates("Sig", 1), ["Signal"])
+        self.assertEqual(match_case("signal", "SI"), "SIGNAL")
+        self.assertEqual(match_case("signal", "si"), "signal")
+
+    def test_course_files_rank_their_terms_higher_and_add_new_ones(self):
+        course = self.home / "context" / "Physics"
+        course.mkdir(parents=True)
+        (course / "lecture.txt").write_text(
+            "Modulation and modulation again. Rayleigh fading, rayleigh. OFDM ofdm Multipath multipath "
+            + "modulation " * 30, encoding="utf-8")
+        found = self.completer()
+        self.assertEqual(found.candidates("mod", 1), ["modulation"])
+        self.assertEqual(found.candidates("ray", 1), ["rayleigh"])
+        self.assertEqual(found.candidates("of", 1), ["ofdm"])   # not in the base list
+        self.assertTrue((self.home / "cache" / "context-words.json").is_file())
+
+    def test_a_term_seen_once_in_the_files_is_not_added(self):
+        course = self.home / "context"
+        course.mkdir()
+        (course / "notes.md").write_text("qpsk once", encoding="utf-8")
+        self.assertEqual(self.completer().candidates("qp"), [])
+
+    def test_unchanged_files_come_from_the_cache(self):
+        course = self.home / "context"
+        course.mkdir()
+        (course / "a.txt").write_text("multipath multipath", encoding="utf-8")
+        self.completer()
+        cache = self.home / "cache" / "context-words.json"
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        data["files"]["a.txt"]["w"] = {"cached": 5}
+        cache.write_text(json.dumps(data), encoding="utf-8")
+        found = self.completer()
+        self.assertEqual(found.candidates("cac", 1), ["cached"])
+
+    def test_refresh_picks_up_new_files(self):
+        found = self.completer()
+        self.assertEqual(found.candidates("of"), [])
+        (self.home / "context").mkdir()
+        (self.home / "context" / "new.txt").write_text("ofdm ofdm", encoding="utf-8")
+        found.refresh()
+        self.assertEqual(found.candidates("of", 1), ["ofdm"])
+
+    def test_a_damaged_course_file_is_skipped(self):
+        (self.home / "context").mkdir()
+        (self.home / "context" / "broken.pdf").write_bytes(b"not a pdf")
+        (self.home / "context" / "ok.txt").write_text("ofdm ofdm", encoding="utf-8")
+        self.assertEqual(self.completer().candidates("of", 1), ["ofdm"])
+
+    def test_sent_words_are_learned_and_kept(self):
+        found = self.completer()
+        found.learn_text("fspl modulator gain 2.4ghz")
+        found.learn_text("modulator again")
+        self.assertEqual(found.candidates("mod", 1), ["modulator"])
+        self.assertEqual(found.candidates("fs"), [])   # a new word: once could be a typo
+        found.learn_text("fspl again")
+        self.assertEqual(found.candidates("fs", 1), ["fspl"])
+        again = self.completer()
+        self.assertEqual(again.candidates("mod", 1), ["modulator"])
+
+    def test_names_that_take_numbers_get_no_suggestions(self):
+        found = WordCompleter(self.home, base_words={"logic": 5.0, "logarithm": 3.0})
+        found.load()
+        self.assertEqual(found.candidates("log"), [])         # log2: the 2 is typed
+        self.assertEqual(found.candidates("loga", 1), ["logarithm"])
+
+    def test_a_damaged_learned_file_is_ignored(self):
+        (self.home / "words-user.json").write_text("{nope", encoding="utf-8")
+        self.assertEqual(self.completer().candidates("mo", 1), ["more"])
+
+    def test_the_shipped_word_list_loads(self):
+        found = WordCompleter(self.home, base_path=BASE_PATH)
+        found.load()
+        self.assertIn("frequency", found.candidates("freq"))
+        self.assertGreater(len(found._sorted), 50000)
+
+
+class FakeWords:
+    ready = True
+
+    def __init__(self, found):
+        self.found = found
+        self.asked: list[str] = []
+        self.learned: list[str] = []
+
+    def candidates(self, letters, limit=9):
+        self.asked.append(letters)
+        return list(self.found)[:limit]
+
+    def learn_text(self, text):
+        self.learned.append(text)
+
+
+class PageHostWordTests(unittest.TestCase):
+    def setUp(self):
+        self.sent: list[tuple] = []
+        self.dir = tempfile.TemporaryDirectory()
+        self.host = PageHost(lambda *frame: self.sent.append(frame), EchoBackend(),
+                             home=Path(self.dir.name))
+        self.host.web = None
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def ask(self, letters: str, request: int = 7):
+        self.sent.clear()
+        self.host.on_ime(request, bytes([0x80]) + letters.encode("ascii"))
+        self.assertEqual([frame[0] for frame in self.sent], [OP_IME])
+        self.assertEqual(self.sent[0][1], request)
+        return self.sent[0][3]
+
+    def test_words_replace_the_typed_letters_and_add_a_space(self):
+        self.host.words = FakeWords(["modulation", "modulator", "model"])
+        payload = self.ask("mod")
+        self.assertEqual(self.host.words.asked, ["mod"])
+        count, flags, page = payload[0], payload[1], payload[2]
+        self.assertEqual((count, flags, page), (3, 0, 0))
+        position, found = 4, []
+        for _ in range(count):
+            consumed, length = payload[position], payload[position + 1]
+            found.append((payload[position + 2:position + 2 + length].decode("ascii"), consumed))
+            position += 2 + length
+        self.assertEqual(found, [("modulation ", 3), ("modulator ", 3), ("model ", 3)])
+        _kind, bpp, width, height, _block, _picture = imagecodec.decode_block(payload[position:])
+        self.assertEqual((bpp, width), (2, 320))
+        self.assertLessEqual(height, 40)
+
+    def test_only_what_fits_one_bar_is_sent(self):
+        self.host.words = FakeWords(["interference", "intermediate", "intensity", "intended",
+                                     "internal", "integration", "interval", "interest", "into"])
+        payload = self.ask("int")
+        self.assertTrue(1 <= payload[0] < 9)
+
+    def test_no_words_means_an_empty_answer(self):
+        self.host.words = FakeWords([])
+        self.assertEqual(self.ask("qx"), bytes([0, 0, 0, 0]))
+
+    def test_not_loaded_yet_means_an_empty_answer(self):
+        self.host.words = None
+        self.assertEqual(self.ask("mo"), bytes([0, 0, 0, 0]))
+
+    def test_pinyin_requests_still_go_to_the_input_method(self):
+        self.host.words = FakeWords(["never"])
+        self.host.ime = None
+        self.sent.clear()
+        self.host.on_ime(3, bytes([0]) + b"ni")
+        self.assertEqual(self.host.words.asked, [])
+
+    def test_sent_questions_are_learned(self):
+        self.host.words = FakeWords([])
+        self.host.on_request(9, b"explain rayleigh fading")
+        self.assertEqual(self.host.words.learned, ["explain rayleigh fading"])
+
+
+if __name__ == "__main__":
+    unittest.main()

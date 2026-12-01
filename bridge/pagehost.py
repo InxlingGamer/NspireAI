@@ -54,6 +54,8 @@ HELLO_SETTLE_SECONDS = float(os.environ.get("NSPIREAI_HELLO_SETTLE", "1.0"))
 PREVIEW_MAX_H = 72          # PREVIEW_MAX_H in src/page/page.c
 IME_CANDIDATES = 60         # looked up per composition; shown nine to a page at most
 IME_TEXT_BYTES = 47         # IME_TEXT_CAP - 1 in src/page/page.c
+WORDS_FLAG = 0x80           # in OP_IME_REQ's page byte: English word suggestions
+WORD_CANDIDATES = 9         # as many as fit one bar are shown
 MAX_TOOL_NOTES = 8          # progress notes shown for one question
 
 # Fork (user, 2026-10-23): a short prompt for the tiny screen.  The page
@@ -65,7 +67,10 @@ DEFAULT_SYSTEM_PROMPT = (
     "For math problems, show the work as short steps, then the final answer. "
     "Write math in LaTeX ($...$ inline, \\[...\\] on its own line) and keep each "
     "formula short enough for a narrow screen; no tables or wide layouts. "
-    "If you are not sure of something, say so instead of guessing."
+    "If you are not sure of something, say so instead of guessing. "
+    "The user types on a calculator keypad, so questions arrive as terse "
+    "lowercase shorthand without punctuation (e.g. 'fspl 2.4ghz 100m db'); "
+    "read them generously and ask only when a question is truly ambiguous."
 )
 _configured_prompt = os.environ.get("NSPIREAI_SYSTEM_PROMPT")
 if _configured_prompt is None:
@@ -82,7 +87,8 @@ HELP_PAGES = [
 - **arrows** scroll the chat / move the cursor
 - **menu** quick commands · **cat** chats
 - **var** thinking effort: off, low, high, max
-- **doc** keyboard: qwerty + legend, qwerty, abc
+- **doc** word suggestions on/off: **1-9** picks
+  a word, **esc** hides them for this word
 - **ctrl+space** or **menu 6** Chinese: pinyin, **1-9** or
   **space** pick, arrows = more, enter = letters
 - **menu 7** web search on/off
@@ -305,6 +311,7 @@ class PageHost:
         self._ids = itertools.count(1)
         self._screens: Optional[list[bytes]] = None
         self.ime = None                     # bridge/ime.py, loaded by load_ime()
+        self.words = None                   # bridge/wordcomplete.py, loaded by load_ime()
         self._ime_chain = ("", "", "")      # letters, text, letters expected next
         self.web = self._load_web()         # bridge/webtools.py, None = unavailable
         self.settings = self._load_settings()
@@ -516,6 +523,16 @@ class PageHost:
         with self.lock:
             self.send_screens()
             self.send_history()
+        # Course files added since the last open feed the word suggestions.
+        words = self.words
+        if words is not None and getattr(words, "ready", False):
+            threading.Thread(target=self._refresh_words, name="nspire-words", daemon=True).start()
+
+    def _refresh_words(self) -> None:
+        try:
+            self.words.refresh()
+        except Exception as exc:
+            log.warning("course files not rescanned: %s: %s", type(exc).__name__, exc)
 
     def on_action(self, payload: bytes) -> None:
         action = payload.decode("ascii", "replace").strip()
@@ -577,6 +594,11 @@ class PageHost:
             session = self.store.active()
             label = self.commands.label(command) if command else None
             self.store.append(session.id, "user", text, think=effort, cmd=label)
+            if self.words is not None:
+                try:
+                    self.words.learn_text(text)
+                except Exception as exc:
+                    log.warning("words not learned: %s: %s", type(exc).__name__, exc)
             shown = auto_math(text)
             if label:
                 shown = f"[{label}] {shown}"
@@ -658,7 +680,15 @@ class PageHost:
     # ----- pinyin input ---------------------------------------------------
 
     def load_ime(self) -> None:
-        """Load the dictionary (seconds the first time); call from a thread."""
+        """Load the word list and the dictionary (seconds the first time); call from a thread."""
+        try:
+            from .wordcomplete import WordCompleter
+
+            completer = WordCompleter(self.home)
+            completer.load()
+            self.words = completer
+        except Exception as exc:
+            log.warning("word suggestions are unavailable: %s: %s", type(exc).__name__, exc)
         try:
             from .ime import PinyinIME
 
@@ -674,6 +704,9 @@ class PageHost:
             return
         wanted = payload[0]
         letters = payload[1:].decode("ascii", "ignore")
+        if wanted & WORDS_FLAG:
+            self._on_words(request_id, letters)
+            return
         engine = self.ime
         ready = engine is not None and getattr(engine, "ready", False)
         found = engine.candidates(letters, IME_CANDIDATES) if ready else []
@@ -696,6 +729,31 @@ class PageHost:
             for item in shown:
                 text = item.text.encode("utf-8")
                 body += bytes([item.consumed, len(text)]) + text
+        body += self.imagecodec.encode_block(KIND_AI, image, request_id & 0xFFFFFFFF, bpp=2)
+        self._send(OP_IME, body, request_id)
+
+    def _on_words(self, request_id: int, letters: str) -> None:
+        """English suggestions for the word being typed: one bar, no pages.
+
+        Each candidate replaces the typed letters (``consumed``) with the
+        word and a space.  No candidates: an empty answer, and the page
+        hides the bar.
+        """
+        engine = self.words
+        ready = engine is not None and getattr(engine, "ready", False)
+        found = engine.candidates(letters, WORD_CANDIDATES) if ready else []
+        found = [word for word in found if len(word) + 1 <= IME_TEXT_BYTES and word.isascii()]
+        pages = self.render.layout_candidates(found, self.cfg) if found else []
+        if not pages:
+            self._send(OP_IME, bytes([0, 0, 0, 0]), request_id)
+            return
+        first, count = pages[0]
+        shown = found[first:first + count]
+        image = self.render.render_candidates(shown, self.cfg)
+        body = bytes([len(shown), 0, 0, 0])
+        for word in shown:
+            text = (word + " ").encode("ascii")
+            body += bytes([len(letters), len(text)]) + text
         body += self.imagecodec.encode_block(KIND_AI, image, request_id & 0xFFFFFFFF, bpp=2)
         self._send(OP_IME, body, request_id)
 
