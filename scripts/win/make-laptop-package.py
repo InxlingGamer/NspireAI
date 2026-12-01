@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -69,7 +70,28 @@ def ti_version(ti):
     return 'unknown'
 
 
+def read_version():
+    """The package version: the single line of VERSION at the repo root (MAJOR.MINOR)."""
+    text = (ROOT / 'VERSION').read_text(encoding='ascii').strip()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+', text):
+        raise RuntimeError(f'VERSION must be MAJOR.MINOR (e.g. 1.2), not {text!r}')
+    return text
+
+
 def main():
+    number = read_version()
+    output = ROOT / f'dist/NspireAI-laptop-{number}.zip'
+    if output.exists():
+        raise RuntimeError(f'{output.name} already exists. Bump VERSION for a new package.')
+    status = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=normal'], cwd=ROOT, text=True)
+    if status:
+        raise RuntimeError('The working tree is not clean; commit first so the package matches a commit:\n' + status)
+    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+    tag = f'v{number}'
+    tagged = subprocess.run(['git', 'rev-parse', '-q', '--verify', f'refs/tags/{tag}^{{commit}}'],
+                            cwd=ROOT, text=True, capture_output=True).stdout.strip()
+    if tagged and tagged != sha:
+        raise RuntimeError(f'Tag {tag} is on {tagged[:8]}, not HEAD {sha[:8]}. Bump VERSION.')
     ti = locate_ti_home()
     helper = ROOT / 'bridge/nspire-navnet-helper'
     sources = sorted(helper.glob('*.java'))
@@ -96,12 +118,11 @@ def main():
     digest = hashlib.sha256(page.read_bytes()).hexdigest()
     print('Page SHA256:', digest)
     subprocess.run(['git', 'check-ignore', 'dist/probe'], cwd=ROOT, check=True, capture_output=True)
-    sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-    dirty = bool(subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=normal'], cwd=ROOT, text=True))
+    dirty = False  # a dirty tree is refused above
     now = datetime.now().astimezone()
     # Reading release is deliberately used instead of invoking TI java.exe.
     release = dict(line.split('=', 1) for line in (ti / 'jre/release').read_text().splitlines() if '=' in line)
-    version = dict(git_sha=sha, dirty=dirty, build_date=now.isoformat(), page_sha256=digest,
+    version = dict(version=number, git_sha=sha, dirty=dirty, build_date=now.isoformat(), page_sha256=digest,
                    ti_display_version=ti_version(ti), ti_java_version=release['JAVA_VERSION'].strip('"'),
                    ti_java_version_source='jre/release (java.exe not executed)')
     target = ROOT / 'dist/NspireAI-laptop'
@@ -144,7 +165,6 @@ def main():
     (target / 'VERSION.txt').write_text(json.dumps(version, indent=2) + '\n', encoding='ascii')
     manifest = [str(p.relative_to(ROOT)).replace('\\', '/') for p in included]
     (target / 'app/packaging/runtime-files.txt').write_text('\n'.join(manifest) + '\n', encoding='ascii')
-    output = ROOT / f'dist/NspireAI-laptop-{now:%Y%m%d}-{sha[:8]}.zip'
     # A single timestamp (ZIP's two-second precision) guarantees classes >= Java.
     timestamp = now.timetuple()[:6]
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
@@ -156,6 +176,9 @@ def main():
     print('Runtime Python closure (AST imports, including deferred imports):')
     print('\n'.join(manifest))
     print('VERSION:', json.dumps(version))
+    if not tagged:
+        subprocess.run(['git', 'tag', tag, sha], cwd=ROOT, check=True)
+        print(f'Tagged {sha[:8]} as {tag} (local only, not pushed).')
     print('ZIP:', output)
     print('Package tree:')
     for path in sorted(target.rglob('*')):
