@@ -9,9 +9,12 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for name in ('bridge.bridge', 'bridge.pagehost', 'bridge.render', 'bridge.imagecodec',
              'bridge.chatgpt_auth', 'bridge.chatgpt_backend', 'bridge.webtools',
-             'bridge.ime', 'bridge.winhost', 'matplotlib', 'PIL', 'numpy', 'jwt', 'truststore'):
+             'bridge.wordcomplete', 'bridge.winhost', 'matplotlib', 'PIL', 'numpy', 'jwt', 'truststore',
+             'pymupdf'):
     importlib.import_module(name)
 from bridge import render
+from bridge.wordcomplete import BASE_PATH
+assert BASE_PATH.is_file(), 'word list missing: ' + str(BASE_PATH)
 target = Path(os.environ['NSPIREAI_HOME']) / ('setup-render-' + uuid.uuid4().hex + '.png')
 try:
     # render_markdown falls back silently on math errors. Count successful real
