@@ -113,7 +113,7 @@ class DefaultFileTests(unittest.TestCase):
         )
         self.assertEqual(
             [item.id for item in categories["language"].items],
-            ["to_chinese", "to_english", "summarize", "polish", "grammar", "define"],
+            ["to_english", "summarize", "polish", "grammar", "define"],
         )
         self.assertEqual([item.id for item in categories["code"].items], ["code_explain", "code_write", "code_debug"])
         self.assertEqual([item.id for item in categories["study"].items], ["eli5", "example", "quiz", "compare"])

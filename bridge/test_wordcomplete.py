@@ -34,10 +34,10 @@ class CompleterTests(unittest.TestCase):
     def test_most_frequent_first(self):
         self.assertEqual(self.completer().candidates("mo", 4), ["more", "modern", "mode", "model"])
 
-    def test_a_suggestion_saves_two_letters_or_more(self):
+    def test_a_suggestion_is_longer_than_the_typed_letters(self):
         found = self.completer().candidates("mod", 9)
-        self.assertNotIn("mode", found)     # one letter more: typing it is as fast
-        self.assertIn("model", found)
+        self.assertIn("mode", found)        # one letter more: the pick also adds the space
+        self.assertEqual(self.completer().candidates("mode", 9), ["modern", "model"])
 
     def test_short_or_odd_input_gets_nothing(self):
         found = self.completer()
@@ -63,11 +63,28 @@ class CompleterTests(unittest.TestCase):
         self.assertEqual(found.candidates("of", 1), ["ofdm"])   # not in the base list
         self.assertTrue((self.home / "cache" / "context-words.json").is_file())
 
-    def test_a_term_seen_once_in_the_files_is_not_added(self):
+    def test_every_course_word_is_offered_even_once_and_short(self):
         course = self.home / "context"
         course.mkdir()
-        (course / "notes.md").write_text("qpsk once", encoding="utf-8")
-        self.assertEqual(self.completer().candidates("qp"), [])
+        (course / "notes.md").write_text("qpsk once, snr", encoding="utf-8")
+        found = self.completer()
+        self.assertEqual(found.candidates("qp"), ["qpsk"])
+        self.assertEqual(found.candidates("sn"), ["snr"])
+
+    def test_course_words_rank_above_common_words(self):
+        course = self.home / "context"
+        course.mkdir()
+        (course / "notes.md").write_text("modulator", encoding="utf-8")
+        self.assertEqual(self.completer().candidates("mo", 1), ["modulator"])  # not "more"
+
+    def test_ligatures_and_line_break_hyphens_are_whole_words(self):
+        course = self.home / "context"
+        course.mkdir()
+        (course / "notes.md").write_text("diﬀerent synch-\nronization", encoding="utf-8")
+        found = self.completer()
+        self.assertIn("different", found._context)
+        self.assertIn("synchronization", found._context)
+        self.assertNotIn("erent", found._context)
 
     def test_unchanged_files_come_from_the_cache(self):
         course = self.home / "context"
@@ -187,12 +204,13 @@ class PageHostWordTests(unittest.TestCase):
         self.host.words = None
         self.assertEqual(self.ask("mo"), bytes([0, 0, 0, 0]))
 
-    def test_pinyin_requests_still_go_to_the_input_method(self):
+    def test_an_old_pinyin_request_gets_an_empty_answer(self):
         self.host.words = FakeWords(["never"])
-        self.host.ime = None
         self.sent.clear()
         self.host.on_ime(3, bytes([0]) + b"ni")
         self.assertEqual(self.host.words.asked, [])
+        self.assertEqual([(frame[0], frame[1], frame[3]) for frame in self.sent],
+                         [(OP_IME, 3, bytes([0, 0, 0, 0]))])
 
     def test_sent_questions_are_learned(self):
         self.host.words = FakeWords([])

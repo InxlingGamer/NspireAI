@@ -27,6 +27,7 @@ import os
 import re
 import tempfile
 import threading
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Iterable, Optional
@@ -35,24 +36,26 @@ log = logging.getLogger(__name__)
 
 BASE_PATH = Path(__file__).resolve().parent / "data" / "en_words.txt.gz"
 MIN_PREFIX = 2          # the page asks from two letters on
-MIN_GAIN = 2            # a suggestion must save at least two key presses
+MIN_GAIN = 1            # one letter more still saves a key: the pick adds the space
 MAX_WORD = 24
 MAX_USER_WORDS = 20000
 CONTEXT_SUFFIXES = (".pdf", ".txt", ".md")
-CONTEXT_MIN_COUNT = 2   # a term new to the base list must appear twice in the files
-CACHE_VERSION = 1
+CONTEXT_MIN_COUNT = 1   # every word of the course files is offered (user request)
+CACHE_VERSION = 2       # 2: ligatures, line-break hyphens, 3-letter words
 USER_MIN_COUNT = 2      # a word in no list (maybe a typo) must be sent twice first
-# Names often followed by a number (log2, qam16, 3db): no suggestions for
-# exactly these letters, so the digit after them is typed, not a pick.
+# Names often followed by a number (log2, qam16): no suggestions for exactly
+# these letters, so the digit after them is typed, not a pick.  (After a
+# digit, as in 3db or 2ghz, the page asks for nothing.)
 NUMBERED = frozenset("""
-log ln lg qam psk bpsk qpsk fsk db dbm dbi hz khz mhz ghz kbps mbps gbps tx rx
+log ln lg qam
 """.split())
 
 # Scores are on wordfreq's Zipf scale (about 1 = rare, 7 = "the").
 NEW_WORD_FLOOR = 3.0
 DOMAIN_BOOST = 1.5
 CONTEXT_BOOST = 0.8    # per doubling of the count in the course files, up to 4
-USER_BOOST = 3.0
+COURSE_TIER = 10.0     # every course word ranks above every word only in the base list
+USER_BOOST = 13.0      # words the user sent rank above everything
 
 DOMAIN_WORDS = tuple("""
 equation equations solve solving simplify factor factorize expand derivative
@@ -81,10 +84,19 @@ _DOMAIN = frozenset(DOMAIN_WORDS)
 _WORD = re.compile(r"[A-Za-z]+")
 
 
-def _words_in(text: str) -> Iterable[str]:
-    for match in _WORD.finditer(text):
+# "syn-\nchronization" at a line break is one word.
+_HYPHEN_BREAK = re.compile(r"([A-Za-z])[-­‐][ \t]*\r?\n\s*([a-z])")
+
+
+def clean_text(text: str) -> str:
+    """Ligatures (the "ff" in "diﬀerent") as plain letters, line-break hyphens joined."""
+    return _HYPHEN_BREAK.sub(r"\1\2", unicodedata.normalize("NFKC", text))
+
+
+def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
+    for match in _WORD.finditer(clean_text(text)):
         word = match.group(0).lower()
-        if 4 <= len(word) <= MAX_WORD:
+        if shortest <= len(word) <= MAX_WORD:
             yield word
 
 
@@ -96,19 +108,19 @@ def extract_text(path: Path) -> str:
     if suffix != ".pdf":
         return ""
     try:
-        from pypdf import PdfReader
-    except ImportError:
-        PdfReader = None
-    if PdfReader is not None:
-        reader = PdfReader(str(path))
-        return "\n".join((page.extract_text() or "") for page in reader.pages)
-    try:
         import pymupdf
     except ImportError:
-        log.warning("cannot read %s: install pypdf", path.name)
+        pymupdf = None
+    if pymupdf is not None:  # keeps the spaces between words better than pypdf
+        with pymupdf.open(str(path)) as document:
+            return "\n".join(page.get_text() for page in document)
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        log.warning("cannot read %s: install pymupdf", path.name)
         return ""
-    with pymupdf.open(str(path)) as document:
-        return "\n".join(page.get_text() for page in document)
+    reader = PdfReader(str(path))
+    return "\n".join((page.extract_text() or "") for page in reader.pages)
 
 
 def match_case(word: str, typed: str) -> str:
@@ -253,7 +265,7 @@ class WordCompleter:
         if context:
             # The more a course uses a word, the higher it ranks: modulation
             # (dozens of times) passes modern (once).
-            score += CONTEXT_BOOST * min(4.0, math.log2(1 + context))
+            score += COURSE_TIER + CONTEXT_BOOST * min(4.0, math.log2(1 + context))
         if user:
             score += USER_BOOST + math.log2(1 + user)
         return score

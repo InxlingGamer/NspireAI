@@ -119,8 +119,8 @@ def main():
     for path in included:
         copy(path, Path('app') / path.relative_to(ROOT))
     # Data-read audit: commands loads this JSON; renderer fonts come from Windows
-    # or matplotlib; IME dict.txt comes from jieba; the English word list is
-    # bridge/data. Home data is created at runtime.
+    # or matplotlib; the English word list is bridge/data. Home data is
+    # created at runtime.
     for name in ('requirements.txt', 'commands.default.json', 'data/en_words.txt.gz'):
         copy(ROOT / 'bridge' / name, Path('app/bridge') / name)
     copy(ROOT / 'scripts/win/run-bridge.cmd', 'app/scripts/win/run-bridge.cmd')

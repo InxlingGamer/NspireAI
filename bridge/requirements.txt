@@ -6,12 +6,10 @@ openai>=3.14.0,<4
 Pillow>=10.1,<13
 matplotlib>=3.9,<4
 numpy>=1.26,<3
-# Pinyin input method (bridge/ime.py): word frequencies and readings.
-jieba>=0.42.1,<1
-pypinyin>=0.50,<1
 # English word suggestions (bridge/wordcomplete.py): words from course PDFs
-# in <home>/context.  Optional: without it only .txt/.md files are read.
-pypdf>=4,<7
+# in <home>/context (keeps word spacing better than pypdf, which is the
+# fallback).  Optional: without either only .txt/.md files are read.
+pymupdf>=1.24
 # Web search for the model (bridge/webtools.py).  Optional: without it the
 # bridge reads the search pages itself.
 ddgs>=9.0,<10

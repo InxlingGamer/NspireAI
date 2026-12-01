@@ -224,7 +224,7 @@ class NavNetBridgeTests(unittest.TestCase):
 
 
 class PageDispatchTests(unittest.TestCase):
-    """Input method traffic goes to the page host, the newest letters first."""
+    """Suggestion requests go to the page host, the newest letters first."""
 
     class Host:
         def __init__(self):
@@ -232,9 +232,6 @@ class PageDispatchTests(unittest.TestCase):
 
         def on_ime(self, request_id, payload):
             self.calls.append(("ime", request_id, payload))
-
-        def on_ime_pick(self, payload):
-            self.calls.append(("pick", payload))
 
     class Inline:
         """An executor that runs the work when the test says so."""
@@ -259,13 +256,12 @@ class PageDispatchTests(unittest.TestCase):
         bridge.page_host_error = None
         bridge.page_host_lock = threading.Lock()
         bridge.ui_executor = self.Inline()
-        bridge.handle(OP_IME_REQ, 1, 7, b"\x00n")
-        bridge.handle(OP_IME_PICK, 1, 7, "ni\t你\t".encode("utf-8"))
-        bridge.handle(OP_IME_REQ, 2, 7, b"\x00ni")
-        bridge.handle(OP_IME_REQ, 3, 7, b"\x00nih")
+        bridge.handle(OP_IME_REQ, 1, 7, b"\x80mo")
+        bridge.handle(OP_IME_PICK, 1, 7, b"old page")   # ignored
+        bridge.handle(OP_IME_REQ, 2, 7, b"\x80mod")
+        bridge.handle(OP_IME_REQ, 3, 7, b"\x80modu")
         bridge.ui_executor.run()
-        self.assertEqual(host.calls, [("pick", "ni\t你\t".encode("utf-8")),
-                                      ("ime", 3, b"\x00nih")])
+        self.assertEqual(host.calls, [("ime", 3, b"\x80modu")])
 
 
 class PageCloseTests(unittest.TestCase):

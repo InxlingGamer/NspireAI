@@ -89,13 +89,6 @@
       "label": "Language",
       "items": [
         {
-          "id": "to_chinese",
-          "label": "to Chinese",
-          "title": "Translate to Chinese",
-          "type": "prompt",
-          "template": "Translate the following into Simplified Chinese. Reply with the translation only.\n\n{input}"
-        },
-        {
           "id": "to_english",
           "label": "to English",
           "title": "Translate to English",
@@ -128,7 +121,7 @@
           "label": "define",
           "title": "Define a word",
           "type": "prompt",
-          "template": "Define the following word or phrase: part of speech, meaning, the Chinese translation, and one example sentence.\n\n{input}"
+          "template": "Define the following word or phrase: part of speech, meaning, and one example sentence.\n\n{input}"
         }
       ]
     },

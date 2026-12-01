@@ -52,7 +52,6 @@ SESSIONS_PER_PAGE = 7
 HISTORY_TURNS = 6           # messages replayed when the page (re)opens a session
 HELLO_SETTLE_SECONDS = float(os.environ.get("NSPIREAI_HELLO_SETTLE", "1.0"))
 PREVIEW_MAX_H = 72          # PREVIEW_MAX_H in src/page/page.c
-IME_CANDIDATES = 60         # looked up per composition; shown nine to a page at most
 IME_TEXT_BYTES = 47         # IME_TEXT_CAP - 1 in src/page/page.c
 WORDS_FLAG = 0x80           # in OP_IME_REQ's page byte: English word suggestions
 WORD_CANDIDATES = 9         # as many as fit one bar are shown
@@ -89,8 +88,6 @@ HELP_PAGES = [
 - **var** thinking effort: off, low, high, max
 - **doc** word suggestions on/off: **1-9** picks
   a word, **esc** hides them for this word
-- **ctrl+space** or **menu 6** Chinese: pinyin, **1-9** or
-  **space** pick, arrows = more, enter = letters
 - **menu 7** web search on/off
 
 **0** next page
@@ -310,9 +307,7 @@ class PageHost:
         self.lock = threading.RLock()
         self._ids = itertools.count(1)
         self._screens: Optional[list[bytes]] = None
-        self.ime = None                     # bridge/ime.py, loaded by load_ime()
-        self.words = None                   # bridge/wordcomplete.py, loaded by load_ime()
-        self._ime_chain = ("", "", "")      # letters, text, letters expected next
+        self.words = None                   # bridge/wordcomplete.py, loaded by load_words()
         self.web = self._load_web()         # bridge/webtools.py, None = unavailable
         self.settings = self._load_settings()
         self._backend_tools = bool(getattr(backend, "supports_tools", False))
@@ -432,8 +427,8 @@ class PageHost:
         for index, category in enumerate(categories):
             root.append((str(index + 1), category.display, ACT_GOTO,
                          bytes([SCREEN_CATEGORY_BASE + 10 * index])))
-        # The page toggles Chinese input itself when it sees this argument.
-        root.append(("6", "Chinese input on/off", ACT_INSERT, b"<ime>"))
+        # 6 is free: it was Chinese input (removed 2026-12-01); the other
+        # numbers stay where the user learned them.
         if self.web is not None and getattr(self.backend, "supports_tools", False):
             state = "on" if self.web_enabled else "off"
             root.append(("7", f"Web search: {state}", ACT_SEND, b"web.toggle"))
@@ -677,10 +672,10 @@ class PageHost:
             return complete(messages, effort=effort, tools=tools, progress=progress)
         return complete(messages, effort=effort)
 
-    # ----- pinyin input ---------------------------------------------------
+    # ----- word suggestions ----------------------------------------------
 
-    def load_ime(self) -> None:
-        """Load the word list and the dictionary (seconds the first time); call from a thread."""
+    def load_words(self) -> None:
+        """Load the word list (a second or two the first time); call from a thread."""
         try:
             from .wordcomplete import WordCompleter
 
@@ -689,48 +684,19 @@ class PageHost:
             self.words = completer
         except Exception as exc:
             log.warning("word suggestions are unavailable: %s: %s", type(exc).__name__, exc)
-        try:
-            from .ime import PinyinIME
-
-            engine = PinyinIME(user_dir=self.home)
-            engine.load()
-            self.ime = engine
-        except Exception as exc:
-            log.warning("pinyin input is unavailable: %s: %s", type(exc).__name__, exc)
 
     def on_ime(self, request_id: int, payload: bytes) -> None:
-        """Candidates for the letters being composed, one page of them."""
+        """Suggestions for the word being typed (page byte 0x80, then the letters).
+
+        Anything else is a page from before pinyin input was removed: it gets
+        an empty answer, which hides its bar."""
         if not payload:
             return
-        wanted = payload[0]
         letters = payload[1:].decode("ascii", "ignore")
-        if wanted & WORDS_FLAG:
+        if payload[0] & WORDS_FLAG:
             self._on_words(request_id, letters)
-            return
-        engine = self.ime
-        ready = engine is not None and getattr(engine, "ready", False)
-        found = engine.candidates(letters, IME_CANDIDATES) if ready else []
-        found = [item for item in found
-                 if 0 < len(item.text.encode("utf-8")) <= IME_TEXT_BYTES and 0 < item.consumed <= 255]
-        pages = self.render.layout_candidates([item.text for item in found], self.cfg)
-        if not pages:
-            note = "no match: enter keeps the letters" if ready else "loading the dictionary..."
-            image = self.render.render_candidates([], self.cfg, note=note)
-            body = bytes([0, 0, 0, 0])
         else:
-            number = min(wanted, len(pages) - 1)
-            first, count = pages[number]
-            shown = found[first:first + count]
-            flags = (1 if number > 0 else 0) | (2 if number + 1 < len(pages) else 0)
-            image = self.render.render_candidates(
-                [item.text for item in shown], self.cfg,
-                previous=bool(flags & 1), following=bool(flags & 2))
-            body = bytes([len(shown), flags, number, 0])
-            for item in shown:
-                text = item.text.encode("utf-8")
-                body += bytes([item.consumed, len(text)]) + text
-        body += self.imagecodec.encode_block(KIND_AI, image, request_id & 0xFFFFFFFF, bpp=2)
-        self._send(OP_IME, body, request_id)
+            self._send(OP_IME, bytes([0, 0, 0, 0]), request_id)
 
     def _on_words(self, request_id: int, letters: str) -> None:
         """English suggestions for the word being typed: one bar, no pages.
@@ -756,27 +722,3 @@ class PageHost:
             body += bytes([len(letters), len(text)]) + text
         body += self.imagecodec.encode_block(KIND_AI, image, request_id & 0xFFFFFFFF, bpp=2)
         self._send(OP_IME, body, request_id)
-
-    def on_ime_pick(self, payload: bytes) -> None:
-        """Learn from a choice: "letters<TAB>text<TAB>letters still composed"."""
-        engine = self.ime
-        if engine is None or not getattr(engine, "ready", False):
-            return
-        fields = payload.decode("utf-8", "replace").split("\t")
-        if len(fields) < 2 or not fields[0] or not fields[1]:
-            return
-        letters, text = fields[0], fields[1]
-        rest = fields[2] if len(fields) > 2 else ""
-        engine.learn(letters, text)
-        # A phrase entered piece by piece ("jie" 解, "fangcheng" 方程) is
-        # learned as a whole, so that it is one pick the next time.
-        so_far, phrase, expected = self._ime_chain
-        if not so_far or not (letters + rest).startswith(expected):
-            so_far, phrase = "", ""
-        so_far, phrase = so_far + letters, phrase + text
-        if rest:
-            self._ime_chain = (so_far, phrase, rest)
-            return
-        if so_far != letters:
-            engine.learn(so_far, phrase)
-        self._ime_chain = ("", "", "")

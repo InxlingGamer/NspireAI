@@ -357,7 +357,7 @@ static volatile int rx_ready;
 /* Page -> host: one slot per kind of message.  The page fills a free slot
  * and sets pending; the callback sends it (fragmented when long). */
 /* Sent in this order: a pick goes out before the request for what remains. */
-enum { TX_REQUEST, TX_ACTION, TX_DUMP, TX_PREVIEW, TX_PICK, TX_IME, TX_SLOTS };
+enum { TX_REQUEST, TX_ACTION, TX_DUMP, TX_PREVIEW, TX_IME, TX_SLOTS };
 /* The callback task outranks the page loop and reads a slot as soon as
  * `pending` is set: the other fields must be written first. */
 #define PUBLISH_BARRIER() __asm volatile("" ::: "memory")
@@ -1019,24 +1019,19 @@ static struct {
 } preview;
 static uint8_t preview_req[INPUT_CAP];
 
-/* Pinyin input.  The input buffer holds UTF-8; the letters being composed
- * live in comp[] until the user picks a candidate.  The host owns the
- * dictionary: it answers OP_IME_REQ with the candidates (text and how many
- * letters each consumes) and an image of the candidate bar. */
+/* Suggestion bar.  The host owns the word list: it answers OP_IME_REQ with
+ * the candidates (text and how many typed letters each replaces) and an
+ * image of the bar.  (Fork: pinyin input removed 2026-12-01; the opcodes
+ * keep their old names.) */
 #define COMP_CAP 40
 #define IME_MAX_CAND 9
 #define IME_TEXT_CAP 48
-static int ime_on;
-static char comp[COMP_CAP + 1];
-static int comp_len;
 static uint32_t ime_rev, ime_sent_rev;
-static int ime_page;
 static struct {
     uint8_t consumed, len;
     char text[IME_TEXT_CAP];
 } cand[IME_MAX_CAND];
 static int ncand;
-static int ime_flags;      /* bit0: previous page exists, bit1: next page */
 static int pending_pick = -1; /* choice made before the candidates arrived */
 static struct {
     uint8_t bpp;
@@ -1045,8 +1040,8 @@ static struct {
 } ime_bar;
 static uint8_t ime_req[COMP_CAP + 2];
 /* English word suggestions.  The letters just before the cursor (2 or more)
- * go to the host like a pinyin composition, with the page byte's 0x80 bit
- * set; they stay in the input.  1-9 picks a shown word (it replaces those
+ * go to the host in OP_IME_REQ, with the page byte's 0x80 bit set; they stay
+ * in the input.  1-9 picks a shown word (it replaces those
  * letters, plus a space), esc hides the bar until the word ends, the doc key
  * turns suggestions off and on. */
 static int wc_on = 1;
@@ -1055,7 +1050,6 @@ static int wc_hidden;
 static uint32_t wc_seen_rev;
 static int wc_seen_cursor = -1;
 static char wc_word[COMP_CAP];
-static uint8_t pick_buf[COMP_CAP + IME_TEXT_CAP + 3];
 static int waiting;
 static uint32_t waiting_since;
 static uint32_t awaited_id;
@@ -1133,58 +1127,8 @@ static void ime_bar_clear(void) {
     ime_bar.data = NULL;
     ime_bar.h = 0;
     ncand = 0;
-    ime_flags = 0;
     pending_pick = -1;
     dirty = 1;
-}
-
-/* The composition changed: the candidates on screen no longer apply. */
-static void ime_changed(void) {
-    ime_rev++;
-    ncand = 0;
-    if (comp_len == 0) ime_bar_clear();
-    dirty = 1;
-}
-
-/* Types the composed letters as they are (Enter, or leaving Chinese mode). */
-static void ime_commit_raw(void) {
-    if (comp_len == 0) return;
-    input_insert(comp, comp_len);
-    comp_len = 0;
-    ime_page = 0;
-    ime_changed();
-}
-
-static void ime_pick(int k) {
-    if (comp_len == 0) return;
-    if (k >= ncand) {
-        if (ncand == 0 && ime_rev != 0) pending_pick = k; /* still on their way */
-        return;
-    }
-    int used = cand[k].consumed <= comp_len ? cand[k].consumed : comp_len;
-    if (!tx[TX_PICK].pending && link_up) {
-        int n = 0;
-        memcpy(pick_buf, comp, (size_t)used);
-        n += used;
-        pick_buf[n++] = '\t';
-        memcpy(pick_buf + n, cand[k].text, cand[k].len);
-        n += cand[k].len;
-        pick_buf[n++] = '\t';
-        memcpy(pick_buf + n, comp + used, (size_t)(comp_len - used));
-        n += comp_len - used;
-        tx[TX_PICK].opcode = OP_IME_PICK;
-        tx[TX_PICK].id = ime_rev;
-        tx[TX_PICK].data = pick_buf;
-        tx[TX_PICK].len = (uint32_t)n;
-        PUBLISH_BARRIER();
-        tx[TX_PICK].pending = 1;
-    }
-    input_insert(cand[k].text, cand[k].len);
-    memmove(comp, comp + used, (size_t)(comp_len - used));
-    comp_len -= used;
-    ime_page = 0;
-    pending_pick = -1;
-    ime_changed();
 }
 
 static int is_letter(char c) {
@@ -1200,7 +1144,7 @@ static void wc_update(void) {
     wc_seen_rev = input_rev;
     wc_seen_cursor = cursor;
     int n = 0;
-    if (wc_on && !ime_on && !(cursor < input_len && is_letter(input[cursor])))
+    if (wc_on && !(cursor < input_len && is_letter(input[cursor])))
         while (n < cursor && n < COMP_CAP && is_letter(input[cursor - 1 - n])) ++n;
     if (n > 0 && cursor > n) { /* not \frac, 2ghz or after Chinese text */
         char b = input[cursor - n - 1];
@@ -1238,20 +1182,6 @@ static void wc_pick(int k) {
     if (n > 0) input_insert(cand[k].text, n);
     else input_changed();
     pending_pick = -1;
-}
-
-/* Full-width punctuation after Chinese text; ASCII elsewhere (3.5, f(x)). */
-static const char *ime_punctuation(char c) {
-    if (cursor == 0 || !is_continuation(input[cursor - 1])) return NULL;
-    switch (c) {
-    case ',': return "\xEF\xBC\x8C";
-    case '.': return "\xE3\x80\x82";
-    case '?': return "\xEF\xBC\x9F";
-    case '!': return "\xEF\xBC\x81";
-    case ':': return "\xEF\xBC\x9A";
-    case ';': return "\xEF\xBC\x9B";
-    }
-    return NULL;
 }
 
 static void tx_post(int slot, int opcode, uint32_t id, const uint8_t *data, uint32_t len) {
@@ -1377,7 +1307,7 @@ static int preview_top(void) {
 }
 
 static int bar_top(void) {
-    return preview_top() - (ime_bar.data && (comp_len || wc_len) ? ime_bar.h + 2 : 0);
+    return preview_top() - (ime_bar.data && wc_len ? ime_bar.h + 2 : 0);
 }
 
 static int legend_top(void) {
@@ -1458,7 +1388,7 @@ static void render(void) {
         for (const char *l = think_levels[think_level]; *l; ++l) tag[n++] = *l;
         tag[n] = '\0';
         draw_text(158, 3, tag, think_level ? C_OK : C_DIM);
-        draw_text(230, 3, ime_on ? "zh" : "en", ime_on || wc_on ? C_OK : C_DIM);
+        draw_text(230, 3, "sugg", wc_on ? C_OK : C_DIM);
     }
     const int online = link_up && !link_quiet;
     const char *state = online ? (waiting ? "thinking" : "linked") : "offline";
@@ -1479,7 +1409,7 @@ static void render(void) {
         for (int r = 0; r < LEGEND_ROWS; ++r)
             draw_text(70, top + 1 + r * CH, legend[r], C_BAR);
     }
-    if (ime_bar.data && (comp_len || wc_len)) {
+    if (ime_bar.data && wc_len) {
         int top = bar_top();
         fill_rect(0, top, W, ime_bar.h + 2, C_BG);
         fill_rect(0, top, W, 1, C_OK);
@@ -1516,7 +1446,7 @@ static void render(void) {
         int prefix = n;
         for (int k = 0; k < prefix; ++k) kind[k] = CELL_TEXT;
         int cap = 2 * COLS - prefix - 1;
-        int before = comp_len, total = comp_len;
+        int before = 0, total = 0;
         for (int b = 0; b < input_len; b = utf8_next(b)) {
             int cells = (unsigned char)input[b] < 0x80 ? 1 : 2;
             if (b < cursor) before += cells;
@@ -1526,14 +1456,7 @@ static void render(void) {
         if (total - start < cap) start = total > cap ? total - cap : 0;
         int cursor_at = -1, pos = 0;
         for (int b = 0; b <= input_len && n < 2 * COLS; b = b < input_len ? utf8_next(b) : b + 1) {
-            if (b == cursor) {
-                for (int k = 0; k < comp_len && n < 2 * COLS; ++k, ++pos)
-                    if (pos >= start) {
-                        shown[n] = comp[k];
-                        kind[n++] = CELL_COMP;
-                    }
-                if (pos >= start && n <= 2 * COLS) cursor_at = n;
-            }
+            if (b == cursor && pos >= start && n <= 2 * COLS) cursor_at = n;
             if (b >= input_len) break;
             if ((unsigned char)input[b] < 0x80) {
                 if (pos >= start) {
@@ -1573,7 +1496,7 @@ static void render(void) {
     if (ineq_open)
         draw_text(1, H - CH, "1 =/=  2 <=  3 >=  4 <  5 >  6 ~=   esc", C_OK);
     else
-        draw_text(1, H - CH, "menu cmds  cat chats  var think  ctrl+spc zh", C_DIM);
+        draw_text(1, H - CH, "menu cmds  cat chats  var think  doc sugg", C_DIM);
 
     if (overlay) {
         const struct screen *s = screen_find(overlay);
@@ -1655,7 +1578,7 @@ static uint32_t dump_encode(uint8_t *out) {
 
 enum {
     EV_ENTER = 0x100, EV_DEL, EV_ESC, EV_UP, EV_DOWN, EV_THINK, EV_LAYOUT,
-    EV_MENU, EV_CHATS, EV_ARROWS, EV_LEFT, EV_RIGHT, EV_IME,
+    EV_MENU, EV_CHATS, EV_ARROWS, EV_LEFT, EV_RIGHT,
 };
 
 /* Two layouts.  "abc" is what the key caps say.  "qwerty" (enhanced typing)
@@ -1691,7 +1614,7 @@ static const struct keymap chars[] = {
     {&KEY_NSPIRE_4, '4', '4', '4', '4', '<'}, {&KEY_NSPIRE_5, '5', '5', '5', '5', '>'},
     {&KEY_NSPIRE_6, '6', '6', '6', '6', '\''}, {&KEY_NSPIRE_7, '7', '7', '7', '7', '{'},
     {&KEY_NSPIRE_8, '8', '8', '8', '8', '}'}, {&KEY_NSPIRE_9, '9', '9', '9', '9', '"'},
-    {&KEY_NSPIRE_SPACE, ' ', ' ', ' ', ' ', 0}, {&KEY_NSPIRE_PERIOD, '.', '.', '.', '.', ';'},
+    {&KEY_NSPIRE_SPACE, ' ', ' ', ' ', ' ', ' '}, {&KEY_NSPIRE_PERIOD, '.', '.', '.', '.', ';'},
     {&KEY_NSPIRE_PLUS, '+', '+', '+', '+', '|'}, {&KEY_NSPIRE_MINUS, '-', '-', '-', '-', '_'},
     {&KEY_NSPIRE_NEGATIVE, '-', '-', '-', '-', '~'},
     {&KEY_NSPIRE_MULTIPLY, '*', '*', '*', '*', '"'},
@@ -1726,7 +1649,7 @@ static const struct strkey strings[] = {
 };
 #define NSTRINGS (int)(sizeof(strings) / sizeof(strings[0]))
 
-enum { K_ENTER, K_DEL, K_ESC, K_TAB, K_THINK, K_LAYOUT, K_MENU, K_CHATS, K_IME, K_COUNT };
+enum { K_ENTER, K_DEL, K_ESC, K_TAB, K_THINK, K_LAYOUT, K_MENU, K_CHATS, K_COUNT };
 static uint8_t prev_char[NCHARS];
 static uint8_t prev_string[NSTRINGS];
 static uint8_t prev_ctl[K_COUNT];
@@ -1755,10 +1678,6 @@ static int ctl_down(int k) {
     case K_LAYOUT: return isKeyPressed(KEY_NSPIRE_DOC);
     case K_MENU: return isKeyPressed(KEY_NSPIRE_MENU);
     case K_CHATS: return isKeyPressed(KEY_NSPIRE_CAT);
-    case K_IME: /* Chinese / English: ctrl+space, or the scratchpad key */
-        return isKeyPressed(KEY_NSPIRE_SCRATCHPAD) ||
-               ((isKeyPressed(KEY_NSPIRE_CTRL) || ctrl_latched) &&
-                isKeyPressed(KEY_NSPIRE_SPACE));
     }
     return 0;
 }
@@ -1790,7 +1709,6 @@ static void ineq_key(const t_key *key) {
     };
     for (int i = 0; i < 6; ++i) {
         if (key == digits[i] && !overlay) {
-            ime_commit_raw();
             input_append_str(text[i]);
             break;
         }
@@ -1824,10 +1742,6 @@ static void overlay_key(int ch) {
             break;
         case ACT_INSERT:
             overlay = 0;
-            if (strcmp(arg, "<ime>") == 0) { /* the menu's Chinese switch */
-                handle_event(EV_IME);
-                break;
-            }
             input_append_str(arg);
             break;
         case ACT_COMMAND: {
@@ -1870,68 +1784,8 @@ static int handle_event(int ev) {
             wc_pick(c - '1');
             return 1;
         }
-        if (ime_on) {
-            if (((c >= 'a' && c <= 'z') || (c == '\'' && comp_len > 0)) &&
-                comp_len < COMP_CAP) {
-                comp[comp_len++] = c;
-                ime_page = 0;
-                ime_changed();
-                return 1;
-            }
-            if (comp_len > 0) {
-                if (c >= '1' && c <= '9') {
-                    ime_pick(c - '1');
-                    return 1;
-                }
-                if (c == ' ') {
-                    ime_pick(0);
-                    return 1;
-                }
-                /* Anything else ends the composition first. */
-                if (ncand > 0) ime_pick(0);
-                ime_commit_raw();
-            }
-            const char *wide = ime_punctuation(c);
-            if (wide) {
-                input_append_str(wide);
-                return 1;
-            }
-        }
         input_append(c);
         return 1;
-    }
-    if (comp_len > 0) { /* keys act on the composition while it exists */
-        switch (ev) {
-        case EV_ENTER:
-            ime_commit_raw();
-            return 1;
-        case EV_DEL:
-            --comp_len;
-            ime_page = 0;
-            ime_changed();
-            return 1;
-        case EV_ESC:
-            comp_len = 0;
-            ime_page = 0;
-            ime_changed();
-            return 1;
-        case EV_LEFT:
-        case EV_UP:
-            if (ime_flags & 1) {
-                --ime_page;
-                ime_rev++;
-                ncand = 0;
-            }
-            return 1;
-        case EV_RIGHT:
-        case EV_DOWN:
-            if (ime_flags & 2) {
-                ++ime_page;
-                ime_rev++;
-                ncand = 0;
-            }
-            return 1;
-        }
     }
     if (WC_SHOWN && ev == EV_ESC) { /* hide the suggestions, keep the page */
         wc_hidden = 1;
@@ -1941,11 +1795,6 @@ static int handle_event(int ev) {
         return 1;
     }
     switch (ev) {
-    case EV_IME:
-        ime_commit_raw();
-        ime_on = !ime_on;
-        dirty = 1;
-        break;
     case EV_ENTER:
         submit();
         break;
@@ -2023,7 +1872,6 @@ static int inject_event(uint8_t c) {
     case 0x12: return EV_ARROWS;
     case 0x13: return EV_LEFT;
     case 0x14: return EV_RIGHT;
-    case 0x15: return EV_IME;
     }
     return c >= 32 && c < 127 ? c : 0;
 }
@@ -2059,16 +1907,12 @@ static int poll_keys(void) {
         dirty = 1;
     }
     prev_ctrl = held_ctrl;
-    /* Capture the chord before the space key consumes the latch. */
-    int ime_down = ctl_down(K_IME);
-    int ctrl_space = (held_ctrl || ctrl_latched) && isKeyPressed(KEY_NSPIRE_SPACE);
     for (int i = 0; i < NSTRINGS; ++i) {
         int down = isKeyPressed(*strings[i].key) ? 1 : 0;
         int ctrl = held_ctrl || ctrl_latched;
         if (down && held_ctrl) ctrl_used = 1;
         if (down && held_shift) shift_used = 1;
         if (down && !prev_string[i] && !menu_block && !overlay && !(strings[i].abc_only && QWERTY)) {
-            ime_commit_raw();
             input_append_str(ctrl ? strings[i].ctrl : strings[i].text);
         }
         /* In QWERTY the shared pi/EE keys are handled by chars[] below. */
@@ -2084,7 +1928,6 @@ static int poll_keys(void) {
         if (down && held_ctrl) ctrl_used = 1;
         if (down && held_shift) shift_used = 1;
         int shift = held_shift || shift_latched;
-        /* ctrl+space switches Chinese / English (K_IME); it types nothing. */
         char c = ctrl ? chars[i].ctrl
                : QWERTY ? (shift ? chars[i].qupper : chars[i].qlower)
                         : (shift ? chars[i].upper : chars[i].lower);
@@ -2099,7 +1942,6 @@ static int poll_keys(void) {
                 if (!overlay) { ineq_open = 1; dirty = 1; }
             } else if (text) {
                 if (!overlay) {
-                    ime_commit_raw();
                     int old_len = input_len;
                     input_append_str(text);
                     if (ctrl && chars[i].key == &KEY_NSPIRE_EXP && input_len > old_len) {
@@ -2107,14 +1949,13 @@ static int poll_keys(void) {
                         dirty = 1;
                     }
                 }
-            } else if (c && !(ctrl_space && chars[i].key == &KEY_NSPIRE_SPACE) &&
-                       !handle_event((unsigned char)c)) stay = 0;
+            } else if (c && !handle_event((unsigned char)c)) stay = 0;
             consume_modifiers();
         }
         prev_char[i] = (uint8_t)down;
     }
     for (int k = 0; k < K_COUNT; ++k) {
-        int down = k == K_IME ? ime_down : ctl_down(k);
+        int down = ctl_down(k);
         if (down && held_ctrl) ctrl_used = 1;
         if (down && held_shift) shift_used = 1;
         int pressed = down && !prev_ctl[k];
@@ -2127,7 +1968,6 @@ static int poll_keys(void) {
         case K_LAYOUT: ev = EV_LAYOUT; break;
         case K_MENU: ev = EV_MENU; break;
         case K_CHATS: ev = EV_CHATS; break;
-        case K_IME: ev = EV_IME; break;
         case K_DEL:
             ev = EV_DEL;
             del_hold = down ? del_hold + 1 : 0;
@@ -2263,7 +2103,7 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         blocks_clear();
         break;
     case OP_IME: {
-        if (id != ime_rev || (comp_len == 0 && wc_len == 0) || len < 4) break; /* stale */
+        if (id != ime_rev || wc_len == 0 || len < 4) break; /* stale */
         int count = p[0] <= IME_MAX_CAND ? p[0] : IME_MAX_CAND;
         uint32_t pos = 4;
         int parsed = 0;
@@ -2278,8 +2118,6 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
             pos += 2u + p[pos + 1];
         }
         ncand = parsed;
-        ime_flags = p[1];
-        ime_page = p[2];
         if (len >= pos + 12) {
             const uint8_t *img = p + pos;
             int bpp = img[1], encoding = img[6];
@@ -2298,14 +2136,10 @@ static void handle_message(int opcode, uint32_t id, const uint8_t *p, uint32_t l
         if (pending_pick >= 0) {
             int k = pending_pick;
             pending_pick = -1;
-            if (wc_len) {
-                if (k < ncand) wc_pick(k);
-                else input_append((char)('1' + k)); /* no such word: the digit */
-            } else if (k < ncand) {
-                ime_pick(k);
-            }
+            if (k < ncand) wc_pick(k);
+            else input_append((char)('1' + k)); /* no such word: the digit */
         }
-        if (wc_len && ncand == 0) ime_bar_clear(); /* no word to suggest */
+        if (ncand == 0) ime_bar_clear(); /* no word to suggest */
         dirty = 1;
         break;
     }
@@ -2524,13 +2358,6 @@ int main(void) {
             ime_req[0] = 0x80; /* English */
             memcpy(ime_req + 1, wc_word, (size_t)wc_len);
             tx_post(TX_IME, OP_IME_REQ, ime_rev, ime_req, (uint32_t)wc_len + 1);
-        }
-        /* Candidates for the letters being composed, after every change. */
-        if (link_up && comp_len > 0 && ime_rev != ime_sent_rev && !tx[TX_IME].pending) {
-            ime_sent_rev = ime_rev;
-            ime_req[0] = (uint8_t)ime_page;
-            memcpy(ime_req + 1, comp, (size_t)comp_len);
-            tx_post(TX_IME, OP_IME_REQ, ime_rev, ime_req, (uint32_t)comp_len + 1);
         }
         /* Ask for a typeset preview once typing has paused (~250 ms). */
         if (link_up && input_rev != preview_sent_rev && loop_beat - edit_beat >= 8 &&

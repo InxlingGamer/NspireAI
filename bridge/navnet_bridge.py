@@ -401,8 +401,7 @@ class NavNetBridge:
             self.ui_executor.submit(self._page_ime, request_id, payload)
             return
         if opcode == OP_IME_PICK:
-            self.ui_executor.submit(self._page_call, "on_ime_pick", payload)
-            return
+            return  # pinyin learning; pinyin input was removed
         if opcode == OP_DUMP:
             waiter = getattr(self, "dump_waiters", {}).pop(request_id, None)
             if waiter is not None:
@@ -450,7 +449,7 @@ class NavNetBridge:
                 host.render.warm_up(host.cfg)
                 host.build_screens()
                 self.page_host = host
-                threading.Thread(target=host.load_ime, name="nspire-ime", daemon=True).start()
+                threading.Thread(target=host.load_words, name="nspire-words", daemon=True).start()
             except Exception as exc:
                 self.page_host_error = f"{type(exc).__name__}: {exc}"
                 print(f"page host unavailable, using plain text: {self.page_host_error}",
