@@ -100,27 +100,32 @@ def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
             yield word
 
 
-def extract_text(path: Path) -> str:
-    """The text of a course file; empty when it cannot be read."""
+def extract_pages(path: Path) -> list[str]:
+    """The text of a course file, one string per page."""
     suffix = path.suffix.lower()
     if suffix in (".txt", ".md"):
-        return path.read_text(encoding="utf-8", errors="replace")
+        return [path.read_text(encoding="utf-8", errors="replace")]
     if suffix != ".pdf":
-        return ""
+        return []
     try:
         import pymupdf
     except ImportError:
         pymupdf = None
     if pymupdf is not None:  # keeps the spaces between words better than pypdf
         with pymupdf.open(str(path)) as document:
-            return "\n".join(page.get_text() for page in document)
+            return [page.get_text() for page in document]
     try:
         from pypdf import PdfReader
     except ImportError:
         log.warning("cannot read %s: install pymupdf", path.name)
-        return ""
+        return []
     reader = PdfReader(str(path))
-    return "\n".join((page.extract_text() or "") for page in reader.pages)
+    return [(page.extract_text() or "") for page in reader.pages]
+
+
+def extract_text(path: Path) -> str:
+    """The text of a course file; empty when it cannot be read."""
+    return "\n".join(extract_pages(path))
 
 
 def match_case(word: str, typed: str) -> str:

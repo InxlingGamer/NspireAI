@@ -76,6 +76,22 @@ running, and whether the calculator page is open. Press L there to open
 the log.
 
 
+Course packs
+------------
+
+Make a folder per course in %APPDATA%\NspireAI\context\, for example
+%APPDATA%\NspireAI\context\Physics\, and copy the course's PDFs into it.
+On the calculator: cat, then c, then the course number. This makes a new
+chat; the title bar shows the course.
+
+Each question sends the course text too (~15k tokens for 5 lectures):
+answers take a few seconds longer and use more of your ChatGPT plan.
+Figures are not sent, only text.
+
+Optional check, from the extracted NspireAI-laptop folder:
+  app\bridge\.venv\Scripts\python.exe app\scripts\coursepacks.py list
+
+
 PART 3 - IF THE CALCULATOR IS RESET (Ndless)
 --------------------------------------------
 

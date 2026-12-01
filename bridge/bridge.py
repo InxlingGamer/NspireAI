@@ -63,6 +63,10 @@ class EchoBackend:
                 progress(tools.describe(call[0], arguments))
             return "```\n" + tools.call(call[0], arguments) + "\n```"
         turns = sum(1 for m in messages if m["role"] == "user")
+        course = next((m["content"] for m in messages
+                       if m["role"] == "system" and "<course_material>" in m["content"]), None)
+        if course is not None:
+            return f"Echo (turn {turns}, think {effort or 'default'}, course {len(course)} chars): {last}"
         return f"Echo (turn {turns}, think {effort or 'default'}): {last}"
 
     def reset(self) -> None:

@@ -51,6 +51,27 @@ class HomeTests(unittest.TestCase):
 
 
 class SessionStoreTests(StoreTestCase):
+    def test_pack_round_trip_and_summary(self):
+        session = self.store.create(pack="Physics")
+        self.assertEqual(session.pack, "Physics")
+        self.assertEqual(json.loads(self.session_file(session.id).read_text())["pack"], "Physics")
+        self.assertEqual(SessionStore(self.home).active().pack, "Physics")
+        self.assertEqual(self.store.list()[0].pack, "Physics")
+        self.store.append(session.id, "user", "question")
+        self.store.rename(session.id, "Lecture 7")
+        self.assertEqual(self.store.clear(session.id).pack, "Physics")
+        self.assertEqual(self.store.get(session.id).title, "Lecture 7")
+        self.assertEqual(self.store.get(session.id).pack, "Physics")
+
+    def test_old_sessions_and_invalid_pack(self):
+        data = Session(id=1).to_json()
+        self.assertEqual(data["version"], 1)
+        del data["pack"]
+        self.assertIsNone(Session.from_json(data).pack)
+        for value in (None, "", 12, [], False):
+            data["pack"] = value
+            self.assertIsNone(Session.from_json(data).pack)
+
     def test_active_creates_the_first_session(self):
         self.assertEqual(self.store.list(), [])
         session = self.store.active()

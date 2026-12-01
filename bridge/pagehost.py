@@ -22,6 +22,7 @@ from typing import Callable, Optional
 import re
 
 from .bridge import SetupNeeded
+from .coursepacks import CoursePacks, course_instructions
 from .protocol import (
     OP_BLOCK,
     OP_CLEAR,
@@ -42,6 +43,7 @@ SCREEN_ROOT = 1
 SCREEN_HELP = 3             # first help page; the second is SCREEN_HELP + 1
 SCREEN_CATEGORY_BASE = 10   # + 10 * category index + page
 SCREEN_SESSIONS = 200
+SCREEN_PACKS = 201
 
 # Image strips keep each message small, so an answer appears progressively
 # and the page's receive buffer stays modest.
@@ -49,6 +51,7 @@ STRIP_ROWS = 120
 MENU_WIDTH = 312
 MENU_HEIGHT = 220
 SESSIONS_PER_PAGE = 7
+PACKS_PER_PAGE = 8
 HISTORY_TURNS = 6           # messages replayed when the page (re)opens a session
 HELLO_SETTLE_SECONDS = float(os.environ.get("NSPIREAI_HELLO_SETTLE", "1.0"))
 PREVIEW_MAX_H = 72          # PREVIEW_MAX_H in src/page/page.c
@@ -84,7 +87,7 @@ HELP_PAGES = [
 ## Keys
 - **enter** send · **del** erase · **esc** close
 - **arrows** scroll the chat / move the cursor
-- **menu** quick commands · **cat** chats
+- **menu** quick commands · **cat** chats, **c** there: chat with a course
 - **var** thinking effort: off, low, high, max
 - **doc** word suggestions on/off: **1-9** picks
   a word, **esc** hides them for this word
@@ -300,6 +303,8 @@ class PageHost:
         self.home = Path(home) if home else Path(os.environ.get(
             "NSPIREAI_HOME", str(default_home())))
         self.store = SessionStore(self.home)
+        self.packs = CoursePacks(self.home)
+        self._pack_names: list[str] = []
         self.commands = CommandSet.load(
             Path(__file__).with_name("commands.default.json"),
             self.home / "commands.json")
@@ -377,6 +382,8 @@ class PageHost:
     def send_state(self) -> None:
         session = self.store.active()
         title = ascii_label(session.title, 16)
+        if session.pack:
+            title = f"{ascii_label(session.pack, 8, 'course')}: {title}"[:16]
         self._send(OP_STATE, f"s={session.id};t={title};mv={self.menu_version}".encode("ascii"))
 
     def send_image(self, kind: int, image, block_id: int) -> None:
@@ -484,16 +491,43 @@ class PageHost:
         items: list[tuple[str, str, int, bytes]] = []
         for slot, session in enumerate(shown):
             mark = "● " if session.id == active.id else ""
-            items.append((str(slot + 1), f"{mark}{session.title}", ACT_SEND,
+            title = session.title
+            if session.pack:
+                title = f"[{ascii_label(session.pack, 8, 'course')}] {title}"
+            items.append((str(slot + 1), f"{mark}{title}", ACT_SEND,
                           f"session.select {session.id}".encode("ascii")))
         if pages > 1:
             items.append(("8", "more…", ACT_SEND_STAY,
                           f"session.list {page_number + 1}".encode("ascii")))
         items.append(("9", "New chat", ACT_SEND, b"session.new"))
+        items.append(("c", "New chat with course", ACT_SEND_STAY, b"pack.list"))
         items.append(("0", "Delete current", ACT_SEND_STAY,
                       f"session.delete {active.id}".encode("ascii")))
         footer = f"page {page_number + 1}/{pages} · esc = close"
         self._send(OP_SCREEN, self._screen(SCREEN_SESSIONS, "Chats", items, footer, show=True))
+
+    def send_packs_screen(self, page_number: int = 0) -> None:
+        packs = self.packs.list()
+        self._pack_names = [pack.name for pack in packs]
+        pages = max(1, (len(packs) + PACKS_PER_PAGE - 1) // PACKS_PER_PAGE)
+        page_number %= pages
+        start = page_number * PACKS_PER_PAGE
+        items: list[tuple[str, str, int, bytes]] = []
+        for slot, pack in enumerate(packs[start:start + PACKS_PER_PAGE]):
+            k = max(1, round(pack.tokens / 1000))
+            label = f"{pack.name} · {k}k tokens" + (" · cut" if pack.truncated else "")
+            items.append((str(slot + 1), label, ACT_SEND,
+                          f"pack.new {start + slot}".encode("ascii")))
+        if len(packs) > PACKS_PER_PAGE:
+            items.append(("9", "more…", ACT_SEND_STAY,
+                          f"pack.list {page_number + 1}".encode("ascii")))
+        items.append(("0", "back", ACT_SEND_STAY, b"session.list"))
+        title = "New chat with course" if packs else "No courses on the PC"
+        footer = ("course text goes with each question · esc = close" if packs
+                  else "put PDFs in NspireAI\\context\\<course>")
+        self._send(OP_SCREEN, self._screen(SCREEN_PACKS, title, items, footer, show=True))
+        if not packs:
+            self.send_info(str(self.home / "context" / "<course name>"))
 
     # ----- page events ---------------------------------------------------
 
@@ -519,15 +553,19 @@ class PageHost:
             self.send_screens()
             self.send_history()
         # Course files added since the last open feed the word suggestions.
-        words = self.words
-        if words is not None and getattr(words, "ready", False):
-            threading.Thread(target=self._refresh_words, name="nspire-words", daemon=True).start()
+        threading.Thread(target=self._refresh_words, name="nspire-words", daemon=True).start()
 
     def _refresh_words(self) -> None:
+        words = self.words
+        if words is not None and getattr(words, "ready", False):
+            try:
+                words.refresh()
+            except Exception as exc:
+                log.warning("course files not rescanned: %s: %s", type(exc).__name__, exc)
         try:
-            self.words.refresh()
+            self.packs.refresh()
         except Exception as exc:
-            log.warning("course files not rescanned: %s: %s", type(exc).__name__, exc)
+            log.warning("course packs not rescanned: %s: %s", type(exc).__name__, exc)
 
     def on_action(self, payload: bytes) -> None:
         action = payload.decode("ascii", "replace").strip()
@@ -536,6 +574,23 @@ class PageHost:
             try:
                 if name == "session.list":
                     self.send_sessions_screen(int(arg) if arg.isdigit() else 0)
+                elif name == "pack.list":
+                    self.send_packs_screen(int(arg) if arg.isdigit() else 0)
+                elif name == "pack.new":
+                    index = int(arg) if arg.isdigit() else -1
+                    pack_name = self._pack_names[index] if 0 <= index < len(self._pack_names) else None
+                    pack = next((p for p in self.packs.list() if p.name == pack_name), None)
+                    if pack is None:
+                        self.send_info("That course is no longer on the PC.")
+                        self.send_packs_screen()
+                    else:
+                        self.store.create(pack=pack.name)
+                        self.send_state()
+                        self.send_history()
+                        k = max(1, round(pack.tokens / 1000))
+                        self.send_info(f"Course: {pack.name}. Each question also sends the course text "
+                                       f"(about {k}k tokens), so answers take a little longer and use "
+                                       "more of your ChatGPT plan.")
                 elif name == "session.new":
                     self.store.create()
                     self.send_state()
@@ -659,9 +714,17 @@ class PageHost:
             # The stored message keeps what the user typed; the model gets
             # the expanded command prompt.
             messages[-1] = {"role": "user", "content": self.commands.expand(command, text)}
-        if SYSTEM_PROMPT:
-            return [{"role": "system", "content": SYSTEM_PROMPT}] + messages
-        return messages
+        instructions = [{"role": "system", "content": SYSTEM_PROMPT}] if SYSTEM_PROMPT else []
+        if session.pack:
+            material = self.packs.text(session.pack)
+            if material is not None:
+                instructions.append({"role": "system", "content": course_instructions(session.pack, material)})
+            elif any(pack.name == session.pack for pack in self.packs.list()):
+                # Scanned PDFs have no text layer.
+                self.send_info(f"Course {session.pack} has no readable text; answering without it.")
+            else:
+                self.send_info(f"Course {session.pack} is not on this PC; answering without it.")
+        return instructions + messages
 
     def _complete(self, messages: list[dict], effort: Optional[str], tools=None,
                   progress: Optional[Callable[[str], None]] = None) -> str:

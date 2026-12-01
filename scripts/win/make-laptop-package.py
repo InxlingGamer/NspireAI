@@ -24,7 +24,8 @@ from bridge.winhost import locate_ti_home
 
 def runtime_files():
     seeds = ['scripts/win/run_bridge.py', 'scripts/pagectl.py',
-             'scripts/chatgpt.py', 'scripts/probe-nspire-usb.py', 'bridge/bridge.py']
+             'scripts/chatgpt.py', 'scripts/coursepacks.py',
+             'scripts/probe-nspire-usb.py', 'bridge/bridge.py']
     pending = [ROOT / item for item in seeds]
     found = set()
     while pending:

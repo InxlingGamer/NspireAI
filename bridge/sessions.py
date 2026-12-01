@@ -53,6 +53,7 @@ class Session:
     messages: list[dict] = field(default_factory=list)
     # False once the title was chosen by the user (create(title=...) or rename()).
     auto_title: bool = True
+    pack: Optional[str] = None
 
     def to_json(self) -> dict:
         return {
@@ -63,6 +64,7 @@ class Session:
             "created": self.created,
             "updated": self.updated,
             "messages": self.messages,
+            "pack": self.pack,
         }
 
     @classmethod
@@ -95,6 +97,7 @@ class Session:
         created = data.get("created")
         updated = data.get("updated")
         created = created if isinstance(created, str) else ""
+        pack = data.get("pack")
         return cls(
             id=session_id,
             title=title if isinstance(title, str) and title else DEFAULT_TITLE,
@@ -102,6 +105,7 @@ class Session:
             updated=updated if isinstance(updated, str) and updated else created,
             messages=messages,
             auto_title=bool(data.get("auto_title", True)),
+            pack=pack if isinstance(pack, str) and pack else None,
         )
 
 
@@ -113,6 +117,7 @@ class SessionSummary:
     updated: str
     message_count: int
     active: bool = False
+    pack: Optional[str] = None
 
 
 def context_messages(
@@ -177,6 +182,7 @@ class SessionStore:
                     updated=session.updated,
                     message_count=len(session.messages),
                     active=session.id == index["active"],
+                    pack=session.pack,
                 )
                 for session in self._load_all()
             ]
@@ -204,10 +210,10 @@ class SessionStore:
                 return sessions[0]
             return self._create(index, None)
 
-    def create(self, title: Optional[str] = None) -> Session:
+    def create(self, title: Optional[str] = None, pack: Optional[str] = None) -> Session:
         """Create a session and make it the active one."""
         with self._lock:
-            return self._create(self._load_index(), title)
+            return self._create(self._load_index(), title, pack)
 
     def select(self, session_id: int) -> Session:
         """Make an existing session the active one."""
@@ -379,7 +385,7 @@ class SessionStore:
             "order": index["order"],
         })
 
-    def _create(self, index: dict, title: Optional[str]) -> Session:
+    def _create(self, index: dict, title: Optional[str], pack: Optional[str] = None) -> Session:
         session_id = self._free_id()
         index["next_id"] = max(index["next_id"], session_id + 1)  # kept for older readers
         stamp = self._now()
@@ -391,6 +397,7 @@ class SessionStore:
             updated=stamp,
             messages=[],
             auto_title=not cleaned,
+            pack=pack,
         )
         self._write_json(self._session_path(session_id), session.to_json())
         self._save_index(index, self._load_all(), active=session_id)

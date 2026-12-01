@@ -4434,3 +4434,34 @@ characters the screen went black and the handheld hung (reset + Ndless).
   chars of preview typing + send, and the 263-char run + send: all alive.
   488 previews, 7 answers, no `stall=`, no SEVERE/ERR/DISCONNECTED.
   The hang did not reproduce.
+
+## 2026-12-01: course context packs ("Nspire course context packs" chat)
+
+- **PDF input over Sign in with ChatGPT** (host only, `gpt-6.2-sol`, reasoning
+  low): `input_file` with base64 `file_data` is accepted and the model sees the
+  figures (described the cheat sheet's ALOHA plot: purple and orange curves,
+  dots at the peaks). Cost: cheat sheet (2 pages) 12,098 input tokens; Lect 9
+  (37 pages) 93,034 tokens, 10.6 s; all 5 Physics PDFs (91 pages) ~230k
+  estimated. Extracted text of all 5: 15,330 tokens, 3-4 s. Repeats were cached
+  once in five tries (15,232 cached); `prompt_cache_key` is accepted but did not
+  make caching reliable. SIWC doc URLs under developers.openai.com/siwc/ now 404.
+  **User chose text only.**
+- Implementation (Codex `task-mx595bnu-wz95o1`, model gpt-6.1-sol because
+  Codex on a ChatGPT login rejects gpt-6.2-sol; reviewed by Claude, who added
+  the "no readable text" message): `bridge/coursepacks.py`, pack field in
+  sessions, Chats screen `c` -> SCREEN_PACKS 201 -> `pack.new <i>`, title bar
+  `<pack>: <title>`, course text as a second system message, text cache
+  `<home>/cache/context-text.json`, cap 240,000 chars, `scripts/coursepacks.py`.
+  510 host tests pass.
+- Host end-to-end (PageHost + real backend, temp home): 2 questions, 15,956 and
+  16,105 input tokens, 8.1 s and 10.1 s (reasoning high), answers cite
+  "Exam Cheat Sheet p. 2" and flag what is not from the course files.
+- **Handheld** (page `574a0a9f…` unchanged, dev bridge `run-bridge.cmd chatgpt`,
+  `var/packtest/`): cat -> Chats shows `c New chat with course`; `c` -> list
+  "Physics · 16k tokens"; `1` -> `S2 Physics: New chat` + course notice. Typed
+  with page-typetest (0.6 s/char): "fspl at 2.4 ghz over 100 m in db" -> 80.04
+  dB, cheat-sheet formula, 8 s; "tdma vs fdma vs cdma key differences" (Lect 7
+  pp. 6, 10, 15), "why cant wireless use csma cd" (Cheat Sheet p. 2; Lect 9
+  p. 1), "aodv vs dsr route discovery" (Lect 9 pp. 30-34, 17-25): 4-6 s each.
+  Chats list shows `[Physics] fspl at 2.4 ghz over 100`; session JSON has
+  `"pack": "Physics"`. Page alive throughout, no Traceback in the log.
