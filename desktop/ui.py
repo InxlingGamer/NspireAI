@@ -53,6 +53,7 @@ class Controller(QObject):
     modelsChanged = Signal()
     notice = Signal(str, str, str)        # severity (info|success|warning|error), title, message
     showWindow = Signal()
+    windowHidden = Signal()               # the window was closed (QML onClosing)
     quitRequested = Signal()
     _result = Signal(object)
 
@@ -159,7 +160,7 @@ class Controller(QObject):
         def done(status):
             self._set(bridge=status.bridge, bridgeText=BRIDGE_TEXT[status.bridge], pageState=status.page_state,
                       helperState=status.helper_state, helperRestarts=status.helper_restarts,
-                      pageMayBeOpen=status.page_may_be_open)
+                      pageMayBeOpen=status.page_may_be_open, web=self.core.web_enabled())
             if status.bridge == "running" and self._applied_env is None:
                 self._applied_env = self._env_snapshot()
             if status.bridge == "stopped":
@@ -229,6 +230,11 @@ class Controller(QObject):
         self._run(self.core.stop, done, busy="stop")
 
     @Slot()
+    def windowClosed(self):
+        # QML calls this: PySide cannot convert QQuickCloseEvent for a Python slot.
+        self.windowHidden.emit()
+
+    @Slot()
     def requestQuit(self):
         """Quit = Stop's rules first (refused while the calculator page may be open).
         Always the real Stop flow, never the last polled state: it answers "not
@@ -283,6 +289,8 @@ class Controller(QObject):
 
     @Slot(str, str)
     def setEnv(self, key, value):
+        if (self.core.env_values().get(key) or "") == (value or ""):
+            return
         self.core.set_env_value(key, value or None)
         self._read_settings()
         self._update_restart_pending()
@@ -517,7 +525,7 @@ def run(argv: list[str]) -> int:
                              "The bridge keeps running in the background. Use the tray icon to open NspireAI or quit.",
                              QIcon(str(ICON)), 6000)
             core.set_app_setting("tray_hint_shown", True)
-    window.closing.connect(lambda _event: window_closed())
+    controller.windowHidden.connect(window_closed)
 
     if shots is None:
         tray.show()

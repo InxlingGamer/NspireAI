@@ -41,6 +41,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+3"; onActivated: window.goTo(2) }
     Shortcut { sequence: "Ctrl+4"; onActivated: window.goTo(3) }
 
+    onClosing: app.windowClosed()
     onActiveChanged: if (active) { app.poll(); if (currentPage === 1) app.refreshCourses() }
 
     RowLayout {

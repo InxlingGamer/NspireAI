@@ -4465,3 +4465,27 @@ characters the screen went black and the handheld hung (reset + Ndless).
   p. 1), "aodv vs dsr route discovery" (Lect 9 pp. 30-34, 17-25): 4-6 s each.
   Chats list shows `[Physics] fspl at 2.4 ghz over 100`; session JSON has
   `"pack": "Physics"`. Page alive throughout, no Traceback in the log.
+
+### Desktop app NspireAI.exe: hardware regression (2026-12-01 ~20:45, this PC, page `574a0a9f`)
+
+Frozen dev build (`dist/app-dev/NspireAI`, commit 86a8a52 + fixes below), driven
+through UI Automation (`scripts/win/uia.ps1`) and `pagectl`; evidence `var/hw/`.
+- Start from the app: log marker `=== bridge start ... (app) ===`, USB wait line,
+  `helper: NODE 1`, `CONNECTED` (same lines as the shortcut launch); bridge up in
+  ~2 s; `nspireai-bridge.exe` + TI java, no console windows visible.
+- Page opened by the user: Home "NspireAI is open", Stop button disabled with the
+  InfoBar; the Stop/Quit code path (`AppCore.stop`) refused ("page may still be open").
+- Word suggestions: `fri` -> `1 friis` first (course words); picked with 1.
+- Course chat (S2 Physics): "friis eq in db, 1 line" answered with the formula and
+  "(Cheat Sheet p.1)". New chat (cat, 9): "solve 3x+5=20" -> x = 5.
+- Menu 7: web off ("Web search is off.", settings.json web=false), then on again.
+- Window closed with the page open: hidden to the tray, bridge and page unaffected.
+- Cable pulled and replugged: `DISCONNECTED reason=node-removed`, `NODE 0`, `NODE 1`,
+  reconnect, new HELLO; page relinked without a restart.
+- Esc on the calculator: `page closed (BYE)`; second launch showed the window;
+  Stop -> bridge exited in 3 s (helper unregistered), no process killed.
+Bugs found and fixed after the run: window close never reached Python (PySide
+cannot convert QQuickCloseEvent; now QML `onClosing` -> `app.windowClosed()`),
+so the stopped-bridge close did not quit and the tray hint was not saved; the
+web switch is now re-read on every poll; `setEnv` no longer writes an unchanged
+value (an empty `env` file had appeared at 20:46:09, cause not pinned down).
