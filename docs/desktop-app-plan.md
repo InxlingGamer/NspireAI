@@ -1,7 +1,7 @@
 # Plan: NspireAI desktop app (`NspireAI.exe`)
 
 Written 2026-12-01 at the end of the "Nspire course context packs" chat.
-Status: **built, hardware regression pending** (see HANDOFF.md §0). Read HANDOFF.md §0 and §6 first.
+Status: **2.0 released and installed on this PC; laptop pending** (see HANDOFF.md §0). Read HANDOFF.md §0 and §6 first.
 
 ## 1. Goal (user's words, 2026-12-01)
 
