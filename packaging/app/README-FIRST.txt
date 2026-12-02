@@ -6,7 +6,7 @@ through its USB cable. The PC does the talking to ChatGPT; the calculator
 shows the chat. Everything is in one program: NspireAI.exe.
 
 You need:
-  - this folder (NspireAI), on the PC
+  - this folder (NspireAI-<version>), on the PC
   - TI-Nspire CX CAS Student Software installed (for its USB driver)
   - an internet connection, the calculator and its USB cable
   - your ChatGPT Plus login
@@ -19,9 +19,10 @@ INSTALL (once per version)
 1. If an older NspireAI is running: close nspire_ai on the calculator
    (Esc), then stop it (NspireAI Stop shortcut, or Stop in the old app).
 2. Copy the NspireAI-<version>.zip to the PC. Right-click it -> Extract
-   All... -> extract it to a NEW folder that will stay put, for example
-   C:\NspireAI\NspireAI-2.0. Do not run it from inside the zip.
-3. Open the extracted NspireAI folder and double-click NspireAI.exe.
+   All... -> change the folder to C:\NspireAI and click Extract. You get
+   C:\NspireAI\NspireAI-<version> (each version in its own folder).
+   Do not run it from inside the zip.
+3. Open that folder and double-click NspireAI.exe.
    Windows may say "Windows protected your PC" the first time (the app
    is not signed): click "More info", then "Run anyway".
 4. NspireAI adds itself to the Start menu and the desktop, and removes

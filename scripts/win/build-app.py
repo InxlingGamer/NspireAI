@@ -178,17 +178,18 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
 
     # The release zip: the app folder + calculator files + README.
     readme = ROOT / "packaging" / "app" / "README-FIRST.txt"
+    top = f"NspireAI-{version}/"  # extract to C:\\NspireAI -> C:\\NspireAI\\NspireAI-<version>
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(folder.rglob("*")):
             if path.is_file():
-                archive.write(path, "NspireAI/" + path.relative_to(folder).as_posix())
-        archive.write(readme, "NspireAI/README-FIRST.txt")
-        archive.write(page, "NspireAI/calculator/nspire_ai.tns")
-        archive.writestr("NspireAI/calculator/nspire_ai.tns.sha256", page_sha + "  nspire_ai.tns\n")
+                archive.write(path, top + path.relative_to(folder).as_posix())
+        archive.write(readme, top + "README-FIRST.txt")
+        archive.write(page, top + "calculator/nspire_ai.tns")
+        archive.writestr(top + "calculator/nspire_ai.tns.sha256", page_sha + "  nspire_ai.tns\n")
         for path in sorted((ROOT / "third_party" / "ndless-r2022").iterdir()):
             if path.suffix == ".tns" or path.name == "README.md":
-                archive.write(path, "NspireAI/calculator/ndless/" + path.name)
-        archive.writestr("NspireAI/VERSION.txt", json.dumps(info, indent=2) + "\n")
+                archive.write(path, top + "calculator/ndless/" + path.name)
+        archive.writestr(top + "VERSION.txt", json.dumps(info, indent=2) + "\n")
     if not subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}"], cwd=ROOT,
                           capture_output=True).stdout.strip():
         subprocess.run(["git", "tag", f"v{version}", sha], cwd=ROOT, check=True)
