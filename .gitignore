@@ -20,3 +20,6 @@ hs_err_pid*.log
 *.elf
 *.tns
 !third_party/**/*.tns
+
+# Desktop app build venv and PyInstaller work files
+app-build/

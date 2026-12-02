@@ -1,7 +1,7 @@
 # Plan: NspireAI desktop app (`NspireAI.exe`)
 
 Written 2026-12-01 at the end of the "Nspire course context packs" chat.
-Status: **not started**. Read HANDOFF.md §0 and §6 first.
+Status: **built, hardware regression pending** (see HANDOFF.md §0). Read HANDOFF.md §0 and §6 first.
 
 ## 1. Goal (user's words, 2026-12-01)
 
@@ -308,3 +308,15 @@ etc. in the zip file, not all of these random characters."
 - Hardware regression list (§8 step 8) passed on this PC with screenshots;
   calculator behaviour unchanged (page `574a0a9f…` still on the handheld).
 - Laptop package rebuilt; the user has installed it on the laptop.
+
+## 11. Decisions (user, 2026-12-01, "NspireAI desktop app" chat)
+
+- **D1 + D3:** PySide6/QML frozen with PyInstaller; **no Setup.cmd**: the
+  first run of the app checks TI Student Software and signs in to ChatGPT.
+- **D2:** closing the window keeps the bridge running in the tray.
+- **D4:** "Start the bridge when NspireAI opens" toggle in Settings (off by
+  default). **No** start-with-Windows option.
+- **D5:** past packages 1.0 (October), 1.1 (word suggestions), 1.2 (course
+  packs, `NspireAI-laptop-1.2.zip`, tag `v1.2` on ece80d3). First app
+  release = **2.0** (`NspireAI-2.0.zip`).
+- Laptop: still has the October package (1.0) as of this answer.

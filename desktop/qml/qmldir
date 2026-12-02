@@ -1,0 +1,12 @@
+singleton Theme 1.0 Theme.qml
+NavItem 1.0 NavItem.qml
+SettingsCard 1.0 SettingsCard.qml
+InfoBar 1.0 InfoBar.qml
+Glyph 1.0 Glyph.qml
+StateText 1.0 StateText.qml
+SectionLabel 1.0 SectionLabel.qml
+PageHeader 1.0 PageHeader.qml
+HomePage 1.0 HomePage.qml
+CoursesPage 1.0 CoursesPage.qml
+SettingsPage 1.0 SettingsPage.qml
+LogPage 1.0 LogPage.qml
