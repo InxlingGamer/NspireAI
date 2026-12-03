@@ -216,10 +216,23 @@ def generate_third_party_licenses(destination: Path, analysis_toc: Path) -> list
     return packages
 
 
+def warn_lock_versions(lock_path: Path = ROOT / "scripts/win/requirements-lock.txt") -> None:
+    """Warn when a build interpreter differs from the tested release dependencies."""
+    for name, expected in re.findall(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)",
+                                     lock_path.read_text(encoding="utf-8"), re.M):
+        try:
+            installed = metadata.version(name)
+        except metadata.PackageNotFoundError:
+            installed = "not installed"
+        if installed != expected:
+            print(f"WARNING: {name} is {installed}; release lock requires {expected}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dev", action="store_true", help="build from the working tree, no zip or tag")
     args = parser.parse_args()
+    warn_lock_versions()
 
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+", version):

@@ -877,13 +877,37 @@ class BodyTests(QuietTestCase):
         self.assertLessEqual(len(text), webtools.MAX_BODY_BYTES)
 
     def test_a_slow_download_is_given_up(self):
+        now = [0.0]
+        sock = mock.Mock()
         class Dripping:
-            def read(self, size):
-                time.sleep(0.02)
+            def read1(self, size):
+                now[0] += 0.25
                 return b"x"
+            def read(self, size):
+                raise AssertionError("buffer-filling read was used")
 
-        with self.assertRaises(WebError):
-            webtools.read_capped(Dripping(), 1000, deadline=time.monotonic() + 0.1)
+        with self.assertRaisesRegex(WebError, "the page took too long to download"):
+            webtools.read_capped(Dripping(), 1000, deadline=1.0, sock=sock, clock=lambda: now[0])
+        self.assertEqual(now[0], 1.0)
+        self.assertEqual(sock.settimeout.call_args_list, [mock.call(1.0), mock.call(.75), mock.call(.5), mock.call(.25)])
+
+    def test_socket_timeout_is_a_download_error(self):
+        stream = mock.Mock()
+        stream.read1.side_effect = TimeoutError()
+        with self.assertRaisesRegex(WebError, "the page took too long to download"):
+            webtools.read_capped(stream, deadline=1, clock=lambda: 0)
+
+    def test_search_http_get_uses_pinned_download_and_fixed_hosts(self):
+        with mock.patch.object(webtools, "default_resolver", return_value=["1.1.1.1"]), \
+                mock.patch.object(webtools, "_with_timeout", side_effect=lambda fn, *args: fn()), \
+                mock.patch.object(webtools, "default_opener", return_value=(200, {}, b"hello")) as opener:
+            self.assertEqual(webtools.http_get("https://www.bing.com/search?q=private", 5), "hello")
+            self.assertEqual(opener.call_args.args[:2], ("https://www.bing.com/search?q=private", "1.1.1.1"))
+            self.assertLessEqual(opener.call_args.args[2], 5)
+            for url in ("https://private.test/", "http://www.bing.com/", "https://www.bing.com:444/"):
+                with self.assertRaises(WebError):
+                    webtools.http_get(url, 5)
+            self.assertEqual(opener.call_count, 1)
 
     def test_truncation(self):
         body = "<p>" + "word " * 5000 + "</p>"
@@ -1444,6 +1468,38 @@ class PinnedConnectionTests(QuietTestCase):
             free_port = placeholder.getsockname()[1]
         with self.assertRaises(webtools._ConnectError):
             webtools.default_opener(f"http://pinned.example.test:{free_port}/", "127.0.0.1", 2.0)
+
+
+class DownloadAndLogTests(unittest.TestCase):
+    def test_opener_keeps_detached_socket_and_closes_response(self):
+        connection = mock.Mock()
+        sock = connection.sock
+        response = mock.Mock(status=200)
+        response.getheaders.return_value = [("Content-Type", "text/plain")]
+        def getresponse():
+            connection.sock = None
+            return response
+        connection.getresponse.side_effect = getresponse
+        with mock.patch.object(webtools, "_PinnedHTTPConnection", return_value=connection), \
+                mock.patch.object(webtools, "read_capped", return_value=b"body") as read:
+            self.assertEqual(webtools.default_opener("http://example.test/", "1.1.1.1", 5),
+                             (200, {"content-type": "text/plain"}, b"body"))
+        self.assertIs(read.call_args.kwargs["sock"], sock)
+        response.close.assert_called_once()
+        connection.close.assert_called_once()
+
+    def test_provider_and_tool_exception_logs_omit_queries(self):
+        private = "https://www.bing.com/search?q=private-question"
+        with mock.patch.dict(webtools.PROVIDERS, {"bing": mock.Mock(side_effect=RuntimeError(private))}), \
+                self.assertLogs(webtools.log, level="WARNING") as logs:
+            with self.assertRaises(WebError):
+                WebTools(provider="bing").search("private-question")
+        self.assertNotIn("private-question", str(logs.output))
+        session = WebTools().session()
+        with mock.patch.object(session, "_call", side_effect=ValueError(private)), \
+                self.assertLogs(webtools.log, level="WARNING") as logs:
+            session.call("web_search", '{"query":"private-question"}')
+        self.assertNotIn("private-question", str(logs.output))
 
 
 class CommandLineTests(QuietTestCase):

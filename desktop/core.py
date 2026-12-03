@@ -366,15 +366,18 @@ class AppCore:
         if key not in ENV_KEYS:
             raise ValueError(key)
         if key == "NSPIREAI_EXTRA_PROMPT" and value is not None:
-            if any(ord(char) < 32 and char not in "\n\r\t" for char in value):
+            if any(ord(char) < 32 and char not in "\n\r\t\v\f\x1c\x1d\x1e" for char in value):
                 raise ValueError("extra instructions contain a control character")
             # One physical env line prevents instructions from becoming env keys.
-            value = json.dumps(value.replace("\r\n", "\n").replace("\r", "\n"), ensure_ascii=False)
+            value = json.dumps(value.replace("\r\n", "\n").replace("\r", "\n"), ensure_ascii=True)
         elif value is not None and not re.fullmatch(r"[A-Za-z0-9._:-]+", value):
             raise ValueError(f"unexpected value for {key}: {value!r}")
         path = self.env_path
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            with path.open(encoding="utf-8", newline="") as stream:
+                lines = [line.removesuffix("\r") for line in stream.read().split("\n")]
+            if lines and not lines[-1]:
+                lines.pop()
         except FileNotFoundError:
             lines = []
         pattern = re.compile(r"^\s*(?:export\s+)?" + re.escape(key) + r"=")
@@ -508,7 +511,6 @@ class AppCore:
         exe = Path(exe).resolve()
         if self.app_settings().get("shortcuts_for") == str(exe):
             return False
-        quoted = str(exe).replace("'", "''")
         script = (
             "$ErrorActionPreference='Stop'; $shell=New-Object -ComObject WScript.Shell;"
             "$desktop=[Environment]::GetFolderPath('Desktop'); $programs=[Environment]::GetFolderPath('Programs');"
@@ -518,11 +520,12 @@ class AppCore:
             "  if ($t -like '*NspireAI*.cmd') { Remove-Item -LiteralPath $p } } };"
             "foreach ($dir in @($programs,$desktop)) {"
             " $link=$shell.CreateShortcut((Join-Path $dir 'NspireAI.lnk'));"
-            f" $link.TargetPath='{quoted}'; $link.WorkingDirectory='{str(exe.parent).replace(chr(39), chr(39) * 2)}';"
-            f" $link.IconLocation='{quoted},0'; $link.Description='NspireAI: calculator chat bridge'; $link.Save() }}"
+            " $link.TargetPath=$env:NSPIREAI_LNK_TARGET; $link.WorkingDirectory=$env:NSPIREAI_LNK_DIR;"
+            " $link.IconLocation=$env:NSPIREAI_LNK_TARGET+',0'; $link.Description='NspireAI: calculator chat bridge'; $link.Save() }"
         )
         run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], check=True,
-            capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW)
+            capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW,
+            env=dict(os.environ, NSPIREAI_LNK_TARGET=str(exe), NSPIREAI_LNK_DIR=str(exe.parent)))
         self.set_app_setting("shortcuts_for", str(exe))
         return True
 
@@ -551,6 +554,7 @@ class AppCore:
             text = re.sub(re.escape(path), lambda _: "%USERPROFILE%", text, flags=re.I)
             # JSON diagnostics can contain escaped Windows paths too.
             text = re.sub(re.escape(path.replace("\\", "\\\\")), lambda _: "%USERPROFILE%", text, flags=re.I)
+        text = re.sub(r"(?i)(https?://[^\s\"'<>?#]+)\?[^\s\"'<>#]*", r"\1?[query]", text)
         return redact_text(text)
 
 

@@ -21,6 +21,14 @@ BASE = {"more": 6.0, "model": 4.9, "modern": 5.2, "modulation": 3.3, "modulator"
 
 
 class CompleterTests(unittest.TestCase):
+    def test_extraction_error_does_not_log_context_contents(self):
+        (self.home / "context").mkdir()
+        (self.home / "context/notes.txt").write_text("small")
+        with patch("bridge.wordcomplete.extract_text", side_effect=ValueError("private context contents")), \
+                self.assertLogs("bridge.wordcomplete", level="WARNING") as logs:
+            self.completer()
+        self.assertNotIn("private context contents", str(logs.output))
+        self.assertIn("notes.txt", str(logs.output))
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.home = Path(self.dir.name)

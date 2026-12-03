@@ -66,6 +66,10 @@ TITLE_BACKGROUND = 51
 TRUNCATED_NOTE = "... (truncated)"
 MIN_MATH_SCALE = 0.6    # display math is never typeset below this share of the body size
 SOFT_MATH_SCALE = 0.8   # below this, breaking a formula is preferred to shrinking it
+MAX_MATH_SOURCE = 2_000
+MAX_MATH_DEPTH = 12
+MAX_MATH_PIXELS = 4_000_000
+MAX_CANVAS_PIXELS = 16_000_000
 
 
 # ==========================================================================
@@ -138,7 +142,7 @@ def _sane(cfg: Optional[RenderConfig]) -> RenderConfig:
         mono_font_path=cfg.mono_font_path or None,
         line_spacing=number(cfg.line_spacing, 2, 0, 64),
         paragraph_spacing=number(cfg.paragraph_spacing, 5, 0, 64),
-        max_height=number(cfg.max_height, 6000, 1, 65535),
+        max_height=number(cfg.max_height, 6000, 1, min(65535, MAX_CANVAS_PIXELS // width)),
         latin_font_path=cfg.latin_font_path,
         math_fontset=fontset,
         info_ink=number(cfg.info_ink, 51, 0, 221),
@@ -807,8 +811,15 @@ class _Box:
         return self.mask.height - self.ascent
 
 
+def _mask_size(width: int, height: int) -> tuple[int, int]:
+    width, height = max(1, width), max(1, height)
+    if width > 16384 or height > 65535 or width * height > MAX_MATH_PIXELS:
+        raise _MathError("formula image is too large")
+    return width, height
+
+
 def _empty_box(width: int = 1, ascent: int = 1, descent: int = 0) -> _Box:
-    return _Box(Image.new("L", (max(1, width), max(1, ascent + descent)), 0), ascent)
+    return _Box(Image.new("L", _mask_size(width, ascent + descent), 0), ascent)
 
 
 def _hcat(boxes: Sequence[_Box], gaps: Sequence[int] = ()) -> _Box:
@@ -822,7 +833,7 @@ def _hcat(boxes: Sequence[_Box], gaps: Sequence[int] = ()) -> _Box:
     ascent = max(box.ascent for box in boxes)
     descent = max(box.descent for box in boxes)
     width = sum(box.width for box in boxes) + sum(spaces)
-    mask = Image.new("L", (width, max(1, ascent + descent)), 0)
+    mask = Image.new("L", _mask_size(width, ascent + descent), 0)
     x = 0
     for index, box in enumerate(boxes):
         mask.paste(box.mask, (x, ascent - box.ascent))
@@ -835,7 +846,7 @@ def _attach_scripts(base: _Box, upper: Optional[_Box], lower: Optional[_Box]) ->
     extra = max(upper.width if upper else 0, lower.width if lower else 0) + 1
     above = max(0, upper.height // 2) if upper else 0
     below = max(0, lower.height // 2) if lower else 0
-    mask = Image.new("L", (base.width + extra, base.height + above + below), 0)
+    mask = Image.new("L", _mask_size(base.width + extra, base.height + above + below), 0)
     mask.paste(base.mask, (0, above))
     if upper is not None:
         mask.paste(upper.mask, (base.width + 1, 0))
@@ -845,7 +856,7 @@ def _attach_scripts(base: _Box, upper: Optional[_Box], lower: Optional[_Box]) ->
 
 
 def _pad(box: _Box, left: int = 0, top: int = 0, right: int = 0, bottom: int = 0) -> _Box:
-    mask = Image.new("L", (box.width + left + right, box.height + top + bottom), 0)
+    mask = Image.new("L", _mask_size(box.width + left + right, box.height + top + bottom), 0)
     mask.paste(box.mask, (left, top))
     return _Box(mask, box.ascent + top)
 
@@ -856,14 +867,14 @@ def _squeeze(box: _Box, width: int) -> _Box:
         return box
     factor = width / box.width
     height = max(1, round(box.height * factor))
-    mask = box.mask.resize((width, height), Image.LANCZOS)
+    mask = box.mask.resize(_mask_size(width, height), Image.LANCZOS)
     return _Box(mask, min(height, max(0, round(box.ascent * factor))))
 
 
 def _text_box(text: str, chain: _Chain) -> _Box:
     runs = chain.runs(text)
     width = int(math.ceil(sum(face.length(run) for face, run in runs))) + 1
-    mask = Image.new("L", (max(1, width), chain.ascent + chain.descent), 0)
+    mask = Image.new("L", _mask_size(width, chain.ascent + chain.descent), 0)
     draw = ImageDraw.Draw(mask)
     x = 0.0
     for face, run in runs:
@@ -884,7 +895,7 @@ def _draw_run(draw: ImageDraw.ImageDraw, x: float, baseline: int, text: str, fac
             top = baseline - face.extent("Hg")[0]
             draw.text((position[0], top), text, font=face.font, fill=fill)
         except Exception:
-            log.debug("cannot draw %r", text, exc_info=True)
+            log.debug("cannot draw text")
 
 
 # ==========================================================================
@@ -1301,6 +1312,7 @@ def _mathtext_parser():
         _mathtext_state["matplotlib"] = matplotlib
         _mathtext_state["properties"] = FontProperties
         parser = MathTextParser("agg")
+        _mathtext_state["layout"] = MathTextParser("path")
         _mathtext_state["parser"] = parser
     return parser or None
 
@@ -1335,10 +1347,22 @@ def _cjk_math_family(plan: _FontPlan) -> Optional[str]:
 _MARKER = "\\quad\\mathrm{x}"
 
 
-def _mathtext_raster(parser, source: str, size: int, fontset: str) -> Image.Image:
+def _mathtext_layout(source: str, size: int, fontset: str, cfg: RenderConfig):
     properties = _mathtext_state["properties"]
-    result = parser.parse("$" + source + "$", dpi=72,
-                          prop=properties(size=size, math_fontfamily=fontset))     # type: ignore[operator]
+    prop = properties(size=size, math_fontfamily=fontset)     # type: ignore[operator]
+    layout = _mathtext_state["layout"].parse("$" + source + "$", dpi=72, prop=prop)
+    width, height = float(layout.width), float(layout.height + layout.depth)
+    # Include agg's padding and round upward before checking the bitmap area.
+    if (not math.isfinite(width + height) or width < 0 or height < 0
+            or width > 4 * cfg.width or height > cfg.max_height
+            or (math.ceil(width) + 4) * (math.ceil(height) + 4) > MAX_MATH_PIXELS):
+        raise _MathError("formula layout is too large")
+    return prop
+
+
+def _mathtext_raster(parser, source: str, size: int, fontset: str, cfg: RenderConfig) -> Image.Image:
+    prop = _mathtext_layout(source, size, fontset, cfg)
+    result = parser.parse("$" + source + "$", dpi=72, prop=prop)
     import numpy
 
     array = numpy.asarray(result.image, dtype=numpy.uint8)
@@ -1346,8 +1370,11 @@ def _mathtext_raster(parser, source: str, size: int, fontset: str) -> Image.Imag
     return Image.frombytes("L", (width, height), array.tobytes())
 
 
-def _mathtext_box(latex: str, size: int, fontset: str, plan: _FontPlan) -> _Box:
+def _mathtext_box(latex: str, size: int, fontset: str, plan: _FontPlan,
+                  cfg: Optional[RenderConfig] = None) -> _Box:
     """Typeset one expression with mathtext; raises _MathError when it is rejected."""
+    _check_math_source(latex)
+    cfg = cfg or RenderConfig()
     parser = _mathtext_parser()
     if parser is None:
         raise _MathError("matplotlib is not available")
@@ -1378,13 +1405,14 @@ def _mathtext_box(latex: str, size: int, fontset: str, plan: _FontPlan) -> _Box:
         with matplotlib.rc_context(settings):       # type: ignore[attr-defined]
             marker_key = ("marker", size, fontset, family)
             marker_width = _mathtext_state.get(marker_key)      # type: ignore[call-overload]
-            if marker_width is None:
-                bounds = _mathtext_raster(parser, "\\mathrm{x}", size, fontset).getbbox()
-                marker_width = (bounds[2] - bounds[0]) if bounds else max(1, size // 2)
-                _mathtext_state[marker_key] = marker_width      # type: ignore[index]
             for _attempt in range(8):
                 try:
-                    mask = _mathtext_raster(parser, current + _MARKER, size, fontset)
+                    _mathtext_layout(current + _MARKER, size, fontset, cfg)
+                    if marker_width is None:
+                        bounds = _mathtext_raster(parser, "\\mathrm{x}", size, fontset, cfg).getbbox()
+                        marker_width = (bounds[2] - bounds[0]) if bounds else max(1, size // 2)
+                        _mathtext_state[marker_key] = marker_width
+                    mask = _mathtext_raster(parser, current + _MARKER, size, fontset, cfg)
                     break
                 except Exception as exc:
                     unknown = re.search(r"Unknown symbol: (\\[A-Za-z]+)", str(exc))
@@ -1445,7 +1473,7 @@ def _math_segment(latex: str, size: int, cfg: RenderConfig, plan: _FontPlan, dis
     error: Optional[Exception] = None
     for candidate in attempts:
         try:
-            return _mathtext_box(candidate, size, cfg.math_fontset, plan)
+            return _mathtext_box(candidate, size, cfg.math_fontset, plan, cfg)
         except _MathError as exc:
             error = exc
     raise _MathError(str(error))
@@ -1558,9 +1586,43 @@ def _segments(tokens: Sequence[str]) -> list[tuple]:
     return segments
 
 
+def _check_math_source(latex: str) -> None:
+    if len(latex) > MAX_MATH_SOURCE:
+        raise _MathError("formula source is too long")
+    tokens = _tokens(latex)
+
+    def unit(index, depth):
+        if depth > MAX_MATH_DEPTH:
+            raise _MathError("formula is nested too deeply")
+        while index < len(tokens) and tokens[index].isspace():
+            index += 1
+        if index >= len(tokens):
+            return index
+        token = tokens[index]
+        index += 1
+        if token in ("{", "\\left"):
+            closing = "}" if token == "{" else "\\right"
+            while index < len(tokens) and tokens[index] != closing:
+                index = unit(index, depth + 1)
+            return min(len(tokens), index + 1)
+        if token in ("\\frac", "\\dfrac", "\\tfrac", "\\sqrt", "^", "_"):
+            if token == "\\sqrt" and index < len(tokens) and tokens[index] == "[":
+                while index < len(tokens) and tokens[index] != "]":
+                    index = unit(index + 1, depth + 1)
+                index += 1
+            for _ in range(2 if token.endswith("frac") else 1):
+                index = unit(index, depth + 1)
+        return index
+
+    index = 0
+    while index < len(tokens):
+        index = unit(index, 0)
+
+
 def _formula(latex: str, size: int, cfg: RenderConfig, plan: _FontPlan, display: bool = False) -> _Box:
     """Typeset a formula, environments included; raises _MathError."""
-    key = (latex, size, cfg.math_fontset, plan, display)
+    _check_math_source(latex)
+    key = (latex, size, cfg.math_fontset, plan, display, cfg.width, cfg.max_height)
     with _math_lock:
         cached = _math_cache.get(key)
         if cached is None:
@@ -1571,7 +1633,7 @@ def _formula(latex: str, size: int, cfg: RenderConfig, plan: _FontPlan, display:
             except RecursionError:
                 cached = _MathError("formula is nested too deeply")
             except Exception as exc:        # a bug here must not take the answer down
-                log.debug("formula %r failed", latex, exc_info=True)
+                log.debug("formula rendering failed")
                 cached = _MathError(f"{type(exc).__name__}: {exc}")
             if len(_math_cache) > 2048:
                 _math_cache.clear()
@@ -1734,7 +1796,7 @@ def _grid(rows_of_cells: list[list[list[str]]], size: int, cfg: RenderConfig, pl
     right_mask = _delimiter(right, height, size) if right else None
     left_width = left_mask.width + 2 if left_mask is not None else 0
     right_width = right_mask.width + 2 if right_mask is not None else 0
-    mask = Image.new("L", (left_width + inner_width + right_width, height), 0)
+    mask = Image.new("L", _mask_size(left_width + inner_width + right_width, height), 0)
     if left_mask is not None:
         mask.paste(left_mask, (0, 0))
     if right_mask is not None:
@@ -1772,7 +1834,7 @@ def _delimiter(kind: str, height: int, size: int) -> Image.Image:
     width = max(3, round(size * width))
     if kind in ("|", "‖"):
         width = max(1, round(stroke)) if kind == "|" else max(3, round(stroke) * 2 + 2)
-    big = Image.new("L", (width * scale, height * scale), 0)
+    big = Image.new("L", _mask_size(width * scale, height * scale), 0)
     draw = ImageDraw.Draw(big)
     w, h = width * scale, height * scale
     line = max(scale, round(stroke * scale))
@@ -1817,12 +1879,12 @@ def _delimiter(kind: str, height: int, size: int) -> Image.Image:
         draw.rectangle((w - bar, 0, w - 1, h - 1), fill=255)
     if mirrored:
         big = big.transpose(Image.FLIP_LEFT_RIGHT)
-    return big.resize((width, height), Image.LANCZOS)
+    return big.resize(_mask_size(width, height), Image.LANCZOS)
 
 
 def _boxed(inner: _Box) -> _Box:
     pad = 3
-    mask = Image.new("L", (inner.width + 2 * pad + 2, inner.height + 2 * pad + 2), 0)
+    mask = Image.new("L", _mask_size(inner.width + 2 * pad + 2, inner.height + 2 * pad + 2), 0)
     draw = ImageDraw.Draw(mask)
     draw.rectangle((0, 0, mask.width - 1, mask.height - 1), outline=255, width=1)
     mask.paste(inner.mask, (pad + 1, pad + 1))
@@ -2541,7 +2603,9 @@ class _Canvas:
 
     def paint(self, height: int, cut: Optional[int] = None) -> Image.Image:
         """Draw everything; with `cut`, only what lies completely above that row."""
-        image = Image.new("L", (self.width, max(1, height)), PAPER)
+        width = max(1, min(4096, self.width))
+        height = max(1, min(65535, MAX_CANVAS_PIXELS // width, height))
+        image = Image.new("L", (width, height), PAPER)
         draw = ImageDraw.Draw(image)
         for operation in self.operations:
             kind, top, bottom = operation[0], operation[1], operation[2]
@@ -2896,7 +2960,7 @@ class _Layout:
             else:
                 box = _inline_math(latex, room, size, self.cfg, self.plan)
         except _MathError as exc:
-            log.debug("inline math %r is shown as source: %s", latex, exc)
+            log.debug("inline math is shown as source")
             return self.source_atoms(latex, size, ink)
         box = _pad(box, 1, 0, 1, 0)
         return [_Atom("box", width=box.width, ascent=box.ascent, descent=box.descent, box=box, ink=ink)]
@@ -2988,7 +3052,7 @@ class _Layout:
         try:
             placed = _display_math(latex, width, size, self.cfg, self.plan)
         except _MathError as exc:
-            log.debug("display math %r is shown as source: %s", latex, exc)
+            log.debug("display math is shown as source")
             chain = self.chain("mono", max(6, size - 1))
             atoms: list[_Atom] = []
             for number, line in enumerate(latex.strip().split("\n")):
@@ -3346,12 +3410,12 @@ def _guarded(render: Callable[[RenderConfig], Image.Image], text: str, cfg: Opti
         if image.mode != "L":
             image = image.convert("L")
         return image
-    except Exception:
-        log.exception("rendering failed; falling back to plain text")
+    except Exception as exc:
+        log.error("rendering failed; falling back to plain text (%s)", type(exc).__name__)
     try:
         return _render_plain(text, safe)
-    except Exception:
-        log.exception("plain text rendering failed")
+    except Exception as exc:
+        log.error("plain text rendering failed (%s)", type(exc).__name__)
         return _fallback_image(text if isinstance(text, str) else "", safe)
 
 

@@ -12,13 +12,68 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from bridge import wordcomplete
-from bridge.contextpacks import CUT_NOTE, ContextPacks, context_instructions
+from bridge.contextpacks import CACHE_VERSION, CUT_NOTE, MAX_CONTEXT_FILE_BYTES, ContextPacks, context_instructions
 from scripts.contextpacks import main
 
 
 class ContextPackTests(unittest.TestCase):
+    def test_oversize_file_is_skipped_once_with_relative_name(self):
+        path = self.file("Pack/sub/large.txt")
+        stat = Path.stat
+        def sized(candidate, *args, **kwargs):
+            result = stat(candidate, *args, **kwargs)
+            if candidate == path:
+                return SimpleNamespace(st_size=MAX_CONTEXT_FILE_BYTES + 1,
+                                       st_mtime_ns=result.st_mtime_ns, st_mode=result.st_mode)
+            return result
+        with patch.object(Path, "stat", sized), patch.object(wordcomplete, "extract_pages") as extract, \
+                self.assertLogs("bridge.contextpacks", level="WARNING") as logs:
+            self.assertEqual(self.packs.list(), [])
+            self.assertEqual(self.packs.list(), [])
+        extract.assert_not_called()
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("sub/large.txt", logs.output[0])
+        self.assertNotIn(str(self.home), logs.output[0])
+
+    def test_outside_resolved_file_is_skipped(self):
+        path = self.file("Pack/link.md")
+        resolve = Path.resolve
+        def resolved(candidate, *args, **kwargs):
+            return self.home / "outside.md" if candidate == path else resolve(candidate, *args, **kwargs)
+        with patch.object(Path, "resolve", resolved), patch.object(wordcomplete, "extract_pages") as extract, \
+                self.assertLogs("bridge.contextpacks", level="WARNING") as logs:
+            self.assertEqual(self.packs.list(), [])
+        extract.assert_not_called()
+        self.assertIn("link.md: outside the pack folder", logs.output[0])
+        self.assertNotIn(str(self.home), logs.output[0])
+
+    def test_pdf_page_limit_for_both_extractors_and_pack_note(self):
+        from unittest.mock import MagicMock, Mock
+        count = wordcomplete.MAX_CONTEXT_PDF_PAGES
+        for backend in ("pymupdf", "pypdf"):
+            with self.subTest(backend=backend):
+                pages = MagicMock()
+                pages.__len__.return_value = count + 1
+                page = Mock()
+                page.get_text.return_value = page.extract_text.return_value = "page"
+                pages.__getitem__.return_value = page
+                document = MagicMock()
+                document.__enter__.return_value = pages
+                modules = {"pymupdf": SimpleNamespace(open=lambda _: document)} if backend == "pymupdf" else {
+                    "pymupdf": None, "pypdf": SimpleNamespace(PdfReader=lambda _: SimpleNamespace(pages=pages))}
+                self.file("Pack/slides.pdf")
+                self.packs = ContextPacks(self.home)
+                self.packs._files = {}  # exercise extraction for each backend
+                with patch.dict(sys.modules, modules):
+                    text = self.packs.text("Pack")
+                self.assertEqual(pages.__getitem__.call_count, count)
+                self.assertEqual(pages.__getitem__.call_args.args, (count - 1,))
+                self.assertIn(wordcomplete.PDF_CUT_NOTE, text)
+                self.assertNotIn("[p. 2001]", text)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -138,8 +193,18 @@ class ContextPackTests(unittest.TestCase):
                 self.packs.cache_path.write_text(raw, encoding="utf-8")
                 packs = ContextPacks(self.home)
                 self.assertIn("fresh", packs.text("Pack"))
-                self.assertEqual(self.cache()["version"], 1)
+                self.assertEqual(self.cache()["version"], CACHE_VERSION)
                 self.assertEqual(self.cache()["files"]["Pack/a.txt"]["pages"], ["fresh"])
+
+    def test_previous_cache_reextracts_pdf_with_new_page_limit(self):
+        path = self.file("Pack/slides.pdf")
+        stat = path.stat()
+        self.packs.cache_path.parent.mkdir()
+        self.packs.cache_path.write_text(json.dumps({"version": 1, "files": {"Pack/slides.pdf": {
+            "m": stat.st_mtime_ns, "s": stat.st_size, "pages": ["old unbounded cache"]}}}), encoding="utf-8")
+        with patch.object(wordcomplete, "extract_pages", return_value=["new limited pages"]) as extract:
+            self.assertIn("new limited pages", self.packs.text("Pack"))
+        extract.assert_called_once_with(path)
 
     def test_extraction_failure_does_not_stop_other_files(self):
         self.file("Pack/bad.pdf")
@@ -148,24 +213,25 @@ class ContextPackTests(unittest.TestCase):
 
         def extract(path):
             if path.suffix == ".pdf":
-                raise ValueError("damaged")
+                raise ValueError("private context contents")
             return real(path)
 
         with patch.object(wordcomplete, "extract_pages", side_effect=extract), \
                 self.assertLogs("bridge.contextpacks", level="WARNING") as logs:
             self.assertEqual(self.packs.text("Pack"), "=== good ===\ngood")
         self.assertIn("bad.pdf", logs.output[0])
+        self.assertNotIn("private context contents", str(logs.output))
         self.assertEqual(self.cache()["files"]["Pack/bad.pdf"]["pages"], [])
 
     def test_empty_cache_only_written_when_changed(self):
         self.packs.cache_path.parent.mkdir()
-        self.packs.cache_path.write_text('{"version": 1, "files": {}}', encoding="utf-8")
+        self.packs.cache_path.write_text(json.dumps({"version": CACHE_VERSION, "files": {}}), encoding="utf-8")
         with patch.object(wordcomplete, "_write_json") as write:
             self.packs.refresh()
         write.assert_not_called()
         self.packs.cache_path.write_text("broken", encoding="utf-8")
         ContextPacks(self.home).refresh()
-        self.assertEqual(self.cache(), {"version": 1, "files": {}})
+        self.assertEqual(self.cache(), {"version": CACHE_VERSION, "files": {}})
 
     def test_cap_and_warning_once_per_pack_size(self):
         path = self.file("Pack/a.txt", "first line\n" + "x" * 200)

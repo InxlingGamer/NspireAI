@@ -1,4 +1,4 @@
-# Building the calculator programs on Windows
+# Building NspireAI on Windows
 
 Native MSYS2 build, no Docker or WSL. Verified 2026-10-23 on Windows 10 with
 MSYS2 UCRT64, arm-none-eabi-gcc 16.2.0 and newlib 4.6.
@@ -12,7 +12,30 @@ pacman -S --needed mingw-w64-ucrt-x86_64-arm-none-eabi-toolchain \
   mingw-w64-ucrt-x86_64-boost mingw-w64-ucrt-x86_64-gcc make git patch
 ```
 
-## Build
+## Desktop release build
+
+Use Windows x64 and CPython 3.12. Release builds install the tested packages with:
+
+```bat
+python -m pip install --require-hashes -r scripts\win\requirements-lock.txt
+```
+
+To regenerate the lock, freeze the tested `app-build` environment and run pip-tools
+in a separate throwaway environment. Keep pip-tools out of the build environment
+because its installed packages feed the license inventory. From the repo root:
+
+```bat
+mkdir var\lock
+app-build\.venv\Scripts\python.exe -m pip freeze > var\lock\build-freeze.txt
+app-build\.venv\Scripts\python.exe -m venv var\lock\lock-tools
+var\lock\lock-tools\Scripts\python.exe -m pip install pip-tools==7.7.0
+var\lock\lock-tools\Scripts\pip-compile.exe --generate-hashes --allow-unsafe --strip-extras --cache-dir var/lock/piptools-cache --index-url https://pypi.org/simple --constraint var/lock/build-freeze.txt --output-file scripts/win/requirements-lock.txt scripts/win/requirements-build.txt --pip-args "--no-cache-dir --retries 0 --timeout 20"
+```
+
+Verify the new lock in a second fresh venv with the same `--require-hashes` install
+command before building. The lock targets Windows x64 / CPython 3.12.
+
+## Calculator build
 
 ```bat
 scripts\win\build-calc.cmd          :: page and osdump probe

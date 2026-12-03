@@ -196,11 +196,33 @@ class DiagnosticsTests(Base):
             self.assertNotIn(secret, text)
         self.assertNotIn(home.lower(), text.lower())
         self.assertNotIn(home.replace("\\", "/").lower(), text.lower())
-        for expected in ("[email]", "[token]", "Bearer [token]", "[redacted]", "%USERPROFILE%"):
+        for expected in ("[email]", "[token]", "Bearer [token]", "?[query]", "%USERPROFILE%"):
             self.assertIn(expected, text)
+
+    def test_redacts_all_url_queries_and_api_keys(self):
+        key = "sk-proj-" + "aB_9-" * 5
+        self.core.log_path.write_text(
+            'https://www.bing.com/search?q=my-question&x=1 http://example.test/path?private#part '
+            + key + ' https://example.test/plain', encoding="utf-8")
+        with mock.patch.object(self.core, "chat_status", return_value=core.ChatStatus(False)):
+            text = self.core.diagnostics({})
+        for secret in ("my-question", "private", key):
+            self.assertNotIn(secret, text)
+        for url in ("https://www.bing.com/search?[query]", "http://example.test/path?[query]",
+                    "https://example.test/plain", "[api-key]"):
+            self.assertIn(url, text)
 
 
 class AccountControllerTests(Base):
+    def test_copy_diagnostics_notice_requests_review_before_posting(self):
+        notices = []
+        self.controller.notice.connect(lambda *args: notices.append(args))
+        with mock.patch("desktop.ui.QGuiApplication") as application, \
+                mock.patch.object(self.core, "diagnostics", return_value="diagnostics"):
+            self.controller.copyDiagnostics()
+        application.clipboard.return_value.setText.assert_called_once_with("diagnostics")
+        self.assertEqual(notices[-1], ("success", "Diagnostics copied.", "Read it before posting it publicly."))
+
     def setUp(self):
         super().setUp()
         from PySide6.QtCore import QCoreApplication
@@ -378,6 +400,27 @@ class StopTests(Base):
 
 
 class SettingsTests(Base):
+    def test_only_lf_delimits_env_lines(self):
+        self.core.env_path.write_bytes(b'CHATGPT_MODEL="one\rOTHER=two"\r\n')
+        expected = {"CHATGPT_MODEL": "one\rOTHER=two"}
+        self.assertEqual(self.core.env_values(), expected)
+        self.core.set_env_value("CHATGPT_REASONING", "low")
+        expected["CHATGPT_REASONING"] = "low"
+        self.assertEqual(self.core.env_values(), expected)
+
+    def test_extra_instructions_line_separators_round_trip(self):
+        separators = "\u2028\u2029\u0085\v\f\x1c\x1d\x1e"
+        value = "start" + "OTHER=value".join(separators) + "end"
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", value)
+        self.assertEqual(self.core.env_values(), {"NSPIREAI_EXTRA_PROMPT": value})
+        self.assertEqual(len(self.core.env_path.read_text(encoding="utf-8").splitlines()), 1)
+        # Legacy JSON with literal Unicode separators remains one setting on read and rewrite.
+        self.core.env_path.write_text('NSPIREAI_EXTRA_PROMPT=' + json.dumps(value, ensure_ascii=False) + '\n',
+                                      encoding="utf-8", newline="\n")
+        self.assertEqual(self.core.env_values(), {"NSPIREAI_EXTRA_PROMPT": value})
+        self.core.set_env_value("CHATGPT_MODEL", "test")
+        self.assertEqual(self.core.env_values(), {"NSPIREAI_EXTRA_PROMPT": value, "CHATGPT_MODEL": "test"})
+
     def test_extra_instructions_round_trip_without_changing_other_settings(self):
         path = self.home / "env"
         path.write_text("# settings\nCHATGPT_MODEL=old\nNSPIREAI_EXTRA_PROMPT='old text'\n")
@@ -461,16 +504,21 @@ class SettingsTests(Base):
 class ShortcutTests(Base):
     def test_once_per_exe_location(self):
         calls = []
-        run = lambda command, **kwargs: calls.append(command)
-        exe = Path(self.tmp.name) / "NspireAI-2.0" / "NspireAI.exe"
+        run = lambda command, **kwargs: calls.append((command, kwargs))
+        exe = Path(self.tmp.name) / "NspireAI-'\u2018\u2019\u201a\u201b" / "NspireAI.exe"
         self.assertTrue(self.core.update_shortcuts(exe, run=run))
         self.assertFalse(self.core.update_shortcuts(exe, run=run))
         self.assertEqual(len(calls), 1)
-        script = calls[0][-1]
+        script = calls[0][0][-1]
         self.assertIn("'NspireAI Start','NspireAI Stop','NspireAI Status'", script)
         self.assertIn("-like '*NspireAI*.cmd'", script)
-        self.assertIn(str(exe.resolve()), script)
+        self.assertNotIn(str(exe.resolve()), script)
+        self.assertIn("$env:NSPIREAI_LNK_TARGET", script)
+        self.assertIn("$env:NSPIREAI_LNK_DIR", script)
+        self.assertEqual(calls[0][1]["env"]["NSPIREAI_LNK_TARGET"], str(exe.resolve()))
+        self.assertEqual(calls[0][1]["env"]["NSPIREAI_LNK_DIR"], str(exe.resolve().parent))
         self.assertTrue(self.core.update_shortcuts(Path(self.tmp.name) / "NspireAI-2.1" / "NspireAI.exe", run=run))
+        self.assertEqual(calls[1][0][-1], script)
 
 
 class ContextPackTests(Base):

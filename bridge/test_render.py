@@ -433,6 +433,72 @@ class MarkdownParserTests(RenderTestCase):
 
 
 class MathTests(RenderTestCase):
+    def test_huge_formula_uses_source_without_any_bitmap_parse(self):
+        sources = (r"\genfrac{}{}{1000000000}{}{x}{y}",
+                   r"\genfrac{}{}{1000000}{}{" + "x" * 1000 + "}{y}")
+        for source in sources:
+            with self.subTest(source=source):
+                layout = render._mathtext_state["layout"].parse("$" + source + "$", dpi=72,
+                            prop=render._mathtext_state["properties"](size=13, math_fontfamily=self.cfg.math_fontset))
+                self.assertGreater(layout.width * layout.height, 10_000_000_000)
+                parser = render._mathtext_parser()
+                with mock.patch.object(parser, "parse", side_effect=AssertionError("agg must not run")) as raster:
+                    with self.assertRaises(render._MathError):
+                        self.box(source)
+                    image = render.render_markdown("$" + source + "$")
+                raster.assert_not_called()
+                self.assertGreater(count_of(image, render.CODE_BACKGROUND), 0)
+                self.assert_has_ink(image)
+
+    def test_math_source_and_nesting_caps_before_parser(self):
+        sources = ["x" * 2001, "{" * 14 + "x" + "}" * 14,
+                   r"\sqrt" * 14 + "x", r"\frac{1}{" * 14 + "x" + "}" * 14,
+                   "x^{" * 14 + "x" + "}" * 14, "x_{" * 14 + "x" + "}" * 14,
+                   r"\left(" * 14 + "x" + r"\right)" * 14]
+        with mock.patch.object(render, "_formula_tokens", side_effect=AssertionError("parsed unsafe source")):
+            for source in sources:
+                with self.subTest(source=source), self.assertRaises(render._MathError):
+                    self.box(source)
+
+    def test_math_layout_width_height_and_area_caps(self):
+        from types import SimpleNamespace
+        parser = render._mathtext_parser()
+        for width, height, depth in ((1281, 1, 0), (10, 6000, 1), (1280, 4000, 0)):
+            layout = SimpleNamespace(width=width, height=height, depth=depth)
+            with mock.patch.object(render._mathtext_state["layout"], "parse", return_value=layout), \
+                    mock.patch.object(parser, "parse", side_effect=AssertionError("agg must not run")) as raster:
+                with self.assertRaises(render._MathError):
+                    render._mathtext_raster(parser, "x", 13, self.cfg.math_fontset, self.cfg)
+            raster.assert_not_called()
+
+    def test_content_image_sizes_are_checked_before_allocation(self):
+        from types import SimpleNamespace
+        box = render._empty_box()
+        huge = SimpleNamespace(width=10**9, height=1, ascent=1, descent=0)
+        chain = mock.Mock(ascent=1, descent=0)
+        chain.runs.return_value = [(mock.Mock(length=lambda _: 10**9), "x")]
+        with mock.patch.object(render.Image, "new", side_effect=AssertionError("unsafe image allocation")):
+            for create in (lambda: render._empty_box(10**9),
+                           lambda: render._hcat([box, box], [10**9]),
+                           lambda: render._pad(box, left=10**9),
+                           lambda: render._attach_scripts(huge, box, None),
+                           lambda: render._boxed(huge),
+                           lambda: render._text_box("x", chain),
+                           lambda: render._delimiter("(", 10**9, 13)):
+                with self.assertRaises(render._MathError):
+                    create()
+            with mock.patch.object(render, "_formula_tokens", return_value=huge), \
+                    self.assertRaises(render._MathError):
+                render._grid([[["x"]]], 13, self.cfg, self.plan, 0, "l", 0, "", "")
+        tall = SimpleNamespace(width=2, height=10**9, mask=mock.Mock())
+        with self.assertRaises(render._MathError):
+            render._squeeze(tall, 1)
+        tall.mask.resize.assert_not_called()
+        with mock.patch.object(render.Image, "new") as new:
+            render._Canvas(320).paint(10**9)
+        width, height = new.call_args.args[1]
+        self.assertLessEqual(width * height, render.MAX_CANVAS_PIXELS)
+
     def setUp(self):
         self.cfg = render._sane(None)
         self.plan = render._plan_for(self.cfg)
@@ -691,6 +757,37 @@ class MathTests(RenderTestCase):
 
 
 class RenderMarkdownTests(RenderTestCase):
+    def test_failure_logs_omit_answer_contents(self):
+        private = "private answer contents"
+        with mock.patch.object(render, "_render_plain", side_effect=ValueError(private)), \
+                self.assertLogs(render.log, level="ERROR") as logs:
+            image = render._guarded(mock.Mock(side_effect=ValueError(private)), private, None)
+        self.assertNotIn(private, str(logs.output))
+        self.assertIn("ValueError", str(logs.output))
+        self.assert_has_ink(image)
+
+    def test_math_fallback_logs_omit_formula(self):
+        private = r"\genfrac{}{}{1000000000}{}{private}{answer}"
+        with self.assertLogs(render.log, level="DEBUG") as logs:
+            image = render.render_markdown("$" + private + "$\n\n$$" + private + "$$")
+        self.assertNotIn(private, str(logs.output))
+        self.assertNotIn("1000000000", str(logs.output))
+        self.assert_has_ink(image)
+
+    def test_draw_and_formula_exceptions_do_not_log_content(self):
+        from types import SimpleNamespace
+        private = "private answer fragment"
+        cfg = render._sane(None)
+        plan = render._plan_for(cfg)
+        face = SimpleNamespace(font=None, faux_bold=False, extent=lambda _: (0, 0))
+        with mock.patch.object(render, "_formula_tokens", side_effect=ValueError(private)), \
+                self.assertLogs(render.log, level="DEBUG") as logs:
+            with self.assertRaises(render._MathError):
+                render._formula(private, 13, cfg, plan)
+            render._draw_run(mock.Mock(text=mock.Mock(side_effect=ValueError(private))),
+                             0, 10, private, face, 0)
+        self.assertNotIn(private, str(logs.output))
+
     def test_samples(self):
         cfg = RenderConfig()
         rendered = render_samples.samples(cfg)

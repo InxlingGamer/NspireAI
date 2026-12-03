@@ -98,6 +98,10 @@ def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
             yield word
 
 
+MAX_CONTEXT_PDF_PAGES = 2_000
+PDF_CUT_NOTE = "[The context file was cut here: the PDF exceeds the 2,000-page limit.]"
+
+
 def extract_pages(path: Path) -> list[str]:
     """The text of a context file, one string per page."""
     suffix = path.suffix.lower()
@@ -111,14 +115,21 @@ def extract_pages(path: Path) -> list[str]:
         pymupdf = None
     if pymupdf is not None:  # keeps the spaces between words better than pypdf
         with pymupdf.open(str(path)) as document:
-            return [page.get_text() for page in document]
+            pages = [document[index].get_text() for index in range(min(len(document), MAX_CONTEXT_PDF_PAGES))]
+            if len(document) > MAX_CONTEXT_PDF_PAGES:
+                pages[-1] += "\n" + PDF_CUT_NOTE
+            return pages
     try:
         from pypdf import PdfReader
     except ImportError:
         log.warning("cannot read %s: install pymupdf", path.name)
         return []
     reader = PdfReader(str(path))
-    return [(page.extract_text() or "") for page in reader.pages]
+    pages = [(reader.pages[index].extract_text() or "")
+             for index in range(min(len(reader.pages), MAX_CONTEXT_PDF_PAGES))]
+    if len(reader.pages) > MAX_CONTEXT_PDF_PAGES:
+        pages[-1] += "\n" + PDF_CUT_NOTE
+    return pages
 
 
 def extract_text(path: Path) -> str:
@@ -233,8 +244,7 @@ class WordCompleter:
                 try:
                     counts = Counter(_words_in(extract_text(path)))
                 except Exception as exc:  # a damaged file must not stop the rest
-                    log.warning("cannot read context file %s: %s: %s",
-                                path.name, type(exc).__name__, exc)
+                    log.warning("cannot read context file %s (%s)", path.name, type(exc).__name__)
                     counts = Counter()
                 entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "w": dict(counts)}
                 changed = True

@@ -52,6 +52,7 @@ class ChatGPTUsageLimit(ChatGPTError):
 
 
 def redact_text(value):
+    value = re.sub(r"sk-[A-Za-z0-9_-]{16,}", "[api-key]", value)
     value = re.sub(r"(?i)([?&](?:id_token_hint|code|state|nonce|code_verifier|login_hint)=)[^&#\s\"'<>]*",
                    r"\1[redacted]", value)
     value = re.sub(r"(?i)Bearer\s+[^\s\"'<>]+", "Bearer [token]", value)
@@ -150,7 +151,7 @@ def error_fields(response):
 
 def log_error(response, hidden=()):
     body, error = error_fields(response)
-    # Keep the diagnostic body, replacing credentials even when echoed in prose.
+    # Sanitize errors returned to the caller; server prose must not enter the log.
     def safe(value, key=""):
         if key.lower() in {"access_token", "refresh_token", "id_token", "id_token_hint",
                            "token", "authorization", "code_verifier", "nonce", "state",
@@ -164,8 +165,11 @@ def log_error(response, hidden=()):
             value = redact(value, hidden)
             return redact_text(value)
         return value
-    log.warning("ChatGPT HTTP %s request_id=%s body=%s", response.status_code,
-                safe(response.headers.get("x-request-id", "")), safe(body))
+    code = str(error.get("code", ""))
+    if not re.fullmatch(r"[a-z_]{1,64}", code):
+        code = "[omitted]"
+    log.warning("ChatGPT HTTP %s request_id=%s code=%s", response.status_code,
+                safe(response.headers.get("x-request-id", "")), code)
     return {key: safe(error.get(key)) for key in ("code", "param", "message")}
 
 

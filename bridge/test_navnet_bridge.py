@@ -63,6 +63,38 @@ def make_bridge() -> tuple[NavNetBridge, RecordingBackend, list[bytes]]:
     return bridge, backend, sent
 
 
+class DumpPathTests(unittest.TestCase):
+    def test_page_failure_logs_omit_request_and_response_contents(self):
+        bridge, _, _ = make_bridge()
+        bridge.backend_lock = threading.Lock()
+        bridge.in_flight = {(1, 2)}
+        bridge.send_message = Mock()
+        host = Mock()
+        host.on_request.side_effect = ValueError("private question and answer")
+        bridge.page_host = host
+        host.on_preview.side_effect = ValueError("private preview")
+        with patch.object(bridge, "_page_host", return_value=host), \
+                patch("sys.stderr", new_callable=io.StringIO) as output:
+            bridge._page_request((1, 2), b"question")
+            bridge._page_call("on_preview", 1, b"question")
+        self.assertNotIn("private", output.getvalue())
+        self.assertIn("ValueError", output.getvalue())
+
+    def test_dump_requires_absolute_png_before_capture(self):
+        bridge, _, _ = make_bridge()
+        bridge.dump_screen = Mock(return_value=b"png")
+        for path in (None, 4, "relative.png", str(Path.cwd() / "file.txt"), ""):
+            reply = bridge.control_command({"cmd": "dump", "path": path})
+            self.assertFalse(reply["ok"])
+            self.assertIn("absolute .png", reply["error"])
+        bridge.dump_screen.assert_not_called()
+        target = Path.cwd() / "var/phase5/screen.PNG"
+        with patch.object(Path, "write_bytes") as write:
+            self.assertEqual(bridge.control_command({"cmd": "dump", "path": str(target)}),
+                             {"ok": True, "bytes": 3})
+        write.assert_called_once_with(b"png")
+
+
 class NavNetBridgeTests(unittest.TestCase):
     def test_backend_startup_failure_does_not_open_usb_helper(self):
         with patch("bridge.navnet_bridge.make_backend", side_effect=RuntimeError("missing API key")):

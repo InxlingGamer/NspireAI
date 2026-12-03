@@ -375,8 +375,7 @@ class Controller(QObject):
     def copyDiagnostics(self):
         def done(text):
             QGuiApplication.clipboard().setText(text)
-            self.notice.emit("success", "Diagnostics copied", "Status, versions and the last 200 log lines. "
-                                                               "No sign-in tokens are included.")
+            self.notice.emit("success", "Diagnostics copied.", "Read it before posting it publicly.")
         self._run(lambda: self.core.diagnostics(self._version), done)
 
     # ----- shell ------------------------------------------------------------------------

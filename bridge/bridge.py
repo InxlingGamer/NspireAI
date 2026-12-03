@@ -239,7 +239,8 @@ def read_env_file(path: Path) -> dict[str, str]:
     """
     values: dict[str, str] = {}
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with path.open(encoding="utf-8", errors="replace", newline="") as stream:
+            lines = [line.removesuffix("\r") for line in stream.read().split("\n")]
     except OSError:
         return values
     for line in lines:

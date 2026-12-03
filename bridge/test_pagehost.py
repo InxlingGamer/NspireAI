@@ -130,6 +130,21 @@ class HelperTests(unittest.TestCase):
 
 
 class PageHostTests(unittest.TestCase):
+    def test_context_refresh_exception_logs_omit_file_contents(self):
+        self.host.words = Mock(ready=True)
+        self.host.words.refresh.side_effect = ValueError("private file contents")
+        with patch.object(self.host.packs, "refresh", side_effect=ValueError("private pack contents")), \
+                self.assertLogs("nspireai.pagehost", level="WARNING") as logs:
+            self.host._refresh_words()
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn("private", str(logs.output))
+
+    def test_backend_exception_does_not_log_request_or_response_contents(self):
+        with patch.object(self.host, "_complete", side_effect=ValueError("private question and answer")), \
+                self.assertLogs("nspireai.pagehost", level="ERROR") as logs:
+            self.host.on_request(1, b"hello")
+        self.assertNotIn("private question and answer", str(logs.output))
+        self.assertIn("ValueError", str(logs.output))
     def setUp(self):
         self.sent: list[tuple[int, int, int, bytes]] = []
         self.home = tempfile.TemporaryDirectory()

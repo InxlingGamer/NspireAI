@@ -97,6 +97,19 @@ def failure(code, status=400, param=None):
 
 
 class AuthTests(unittest.TestCase):
+    def test_redacts_openai_api_keys(self):
+        from bridge.chatgpt_auth import redact_text
+        for key in ("sk-" + "aB_9-" * 4, "sk-proj-" + "aB_9-" * 4):
+            self.assertEqual(redact_text("before " + key + " after"), "before [api-key] after")
+
+    def test_error_log_omits_server_content(self):
+        response = Reply(400, {"error": {"code": "failed", "message": "private question and answer"},
+                               "input": "private context", "api_key": "sk-" + "x" * 20})
+        with self.assertLogs("bridge.chatgpt_auth", level="WARNING") as logs:
+            log_error(response)
+        self.assertNotIn("private", str(logs.output))
+        self.assertNotIn("sk-", str(logs.output))
+
     def setUp(self):
         # Fail every accidental real HTTP request, including SDK httpx2 requests.
         self.patches = [patch("bridge.chatgpt_auth.build_opener", side_effect=AssertionError("real network forbidden"))]

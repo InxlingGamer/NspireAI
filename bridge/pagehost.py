@@ -569,11 +569,11 @@ class PageHost:
             try:
                 words.refresh()
             except Exception as exc:
-                log.warning("context files not rescanned: %s: %s", type(exc).__name__, exc)
+                log.warning("context files not rescanned (%s)", type(exc).__name__)
         try:
             self.packs.refresh()
         except Exception as exc:
-            log.warning("context packs not rescanned: %s: %s", type(exc).__name__, exc)
+            log.warning("context packs not rescanned (%s)", type(exc).__name__)
 
     def on_action(self, payload: bytes) -> None:
         action = payload.decode("ascii", "replace").strip()
@@ -682,7 +682,7 @@ class PageHost:
                 self._send(OP_RESPONSE, b"", request_id)
             return
         except Exception as exc:
-            log.exception("backend failed")
+            log.error("backend failed (%s)", type(exc).__name__)
             from .chatgpt_auth import ChatGPTError
             reason = str(exc) if isinstance(exc, ChatGPTError) else f"{type(exc).__name__}: {exc}"
             self._send(OP_ERROR, reason.encode("ascii", "replace")[:200], request_id)

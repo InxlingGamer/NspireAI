@@ -14,7 +14,8 @@ from typing import Optional
 from . import wordcomplete
 
 log = logging.getLogger(__name__)
-CACHE_VERSION = 1
+CACHE_VERSION = 2
+MAX_CONTEXT_FILE_BYTES = 100_000_000
 DEFAULT_MAX_CHARS = 240_000
 CUT_NOTE = ("\n[The context pack material was cut here: the pack is larger than the "
             "NSPIREAI_PACK_MAX_CHARS limit.]")
@@ -65,6 +66,7 @@ class ContextPacks:
         self._files: Optional[dict] = None
         self._formatted: dict[tuple, tuple[str, bool]] = {}
         self._warned: set[tuple[str, int]] = set()
+        self._skipped: set[tuple[str, str]] = set()
 
     def list(self) -> list[Pack]:
         """The direct context pack folders, with current text sizes."""
@@ -120,9 +122,15 @@ class ContextPacks:
                 relative = path.relative_to(folder).as_posix()
                 key = f"{folder.name}/{relative}"
                 try:
+                    if not path.resolve().is_relative_to(folder.resolve()):
+                        self._warn_skip(key, relative, "outside the pack folder")
+                        continue
                     stat = path.stat()
                 except OSError as exc:
                     log.warning("cannot read context pack file %s: %s", key, exc)
+                    continue
+                if stat.st_size > MAX_CONTEXT_FILE_BYTES:
+                    self._warn_skip(key, relative, "larger than 100 MB")
                     continue
                 entry = self._files.get(key)
                 if not (isinstance(entry, dict) and entry.get("m") == stat.st_mtime_ns
@@ -132,8 +140,7 @@ class ContextPacks:
                     try:
                         pages = wordcomplete.extract_pages(path)
                     except Exception as exc:  # one damaged file must not hide the context pack
-                        log.warning("cannot read context pack file %s: %s: %s",
-                                    key, type(exc).__name__, exc)
+                        log.warning("cannot read context pack file %s (%s)", relative, type(exc).__name__)
                         pages = []
                     entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "pages": pages}
                     changed = True
@@ -157,6 +164,11 @@ class ContextPacks:
         self._files = seen
         self._formatted = formatted
         return result
+
+    def _warn_skip(self, key: str, relative: str, reason: str) -> None:
+        if (key, reason) not in self._skipped:
+            log.warning("skipping context pack file %s: %s", relative, reason)
+            self._skipped.add((key, reason))
 
     def _format(self, name: str, files: list[str], entries: dict) -> tuple[str, bool]:
         sections = []

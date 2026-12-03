@@ -474,7 +474,7 @@ class NavNetBridge:
         try:
             getattr(host, method)(*args)
         except Exception as exc:
-            print(f"page host {method} failed: {type(exc).__name__}: {exc}",
+            print(f"page host {method} failed: {type(exc).__name__}",
                   file=sys.stderr, flush=True)
 
     def _page_request(self, key: tuple[int, int], payload: bytes) -> None:
@@ -484,7 +484,7 @@ class NavNetBridge:
                 self.page_host.on_request(request_id, payload)
             self.processed.add(key)
         except Exception as exc:
-            print(f"page request failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            print(f"page request failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             reason = f"{type(exc).__name__}: {exc}".encode("ascii", "replace")[:200]
             self.send_message(OP_ERROR, request_id, conversation_id, reason)
         finally:
@@ -586,8 +586,12 @@ class NavNetBridge:
             self.inject(request.get("data", "").encode("latin-1"))
             return {"ok": True}
         if command == "dump":
+            path = request.get("path")
+            if (not isinstance(path, str) or not Path(path).is_absolute()
+                    or Path(path).suffix.lower() != ".png"):
+                return {"ok": False, "error": "dump requires an absolute .png path"}
             png = self.dump_screen(float(request.get("timeout", 20)))
-            Path(request["path"]).write_bytes(png)
+            Path(path).write_bytes(png)
             return {"ok": True, "bytes": len(png)}
         if command == "block":
             # Synthetic image block, for throughput measurements.

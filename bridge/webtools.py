@@ -785,14 +785,28 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
             raise
 
 
-def read_capped(stream, limit: int = MAX_BODY_BYTES, deadline: Optional[float] = None) -> bytes:
+def read_capped(stream, limit: int = MAX_BODY_BYTES, deadline: Optional[float] = None,
+                *, sock=None, clock=None) -> bytes:
     """Read at most ``limit`` bytes from ``stream``; the rest of the body is left unread."""
     chunks: list[bytes] = []
     remaining = limit
+    clock = clock or time.monotonic
+    read = getattr(stream, "read1", stream.read)
     while remaining > 0:
-        if deadline is not None and time.monotonic() > deadline:
+        if isinstance(stream, http.client.HTTPResponse) and stream.isclosed():
+            break
+        if deadline is not None:
+            seconds = deadline - clock()
+            if seconds <= 0:
+                raise WebError("the page took too long to download")
+            if sock is not None:
+                sock.settimeout(seconds)
+        try:
+            chunk = read(min(65536, remaining))
+        except TimeoutError:
+            raise WebError("the page took too long to download") from None
+        if deadline is not None and clock() >= deadline:
             raise WebError("the page took too long to download")
-        chunk = stream.read(min(65536, remaining))
         if not chunk:
             break
         chunks.append(chunk)
@@ -825,10 +839,13 @@ def default_opener(url: str, ip: str, timeout: float) -> tuple[int, dict[str, st
     else:
         connection = _PinnedHTTPConnection(host, port, ip, timeout)
     deadline = time.monotonic() + timeout
+    response = None
     try:
         headers = _request_headers()
         headers["Connection"] = "close"
         connection.request("GET", path, headers=headers)
+        # HTTPConnection can detach its socket in getresponse() for Connection: close.
+        sock = connection.sock
         response = connection.getresponse()
         found = {name.lower(): value for name, value in response.getheaders()}
         if not 200 <= response.status < 300:
@@ -836,8 +853,10 @@ def default_opener(url: str, ip: str, timeout: float) -> tuple[int, dict[str, st
         media_type = found.get("content-type", "").split(";", 1)[0].strip().lower()
         if media_type and media_type not in ALLOWED_CONTENT_TYPES:
             return response.status, found, b""   # refused by the caller, no need to download it
-        return response.status, found, read_capped(response, MAX_BODY_BYTES, deadline)
+        return response.status, found, read_capped(response, MAX_BODY_BYTES, deadline, sock=sock)
     finally:
+        if response is not None:
+            response.close()
         connection.close()
 
 
@@ -873,12 +892,20 @@ def _with_timeout(function: Callable, timeout: float, what: str):
 
 def http_get(url: str, timeout: float) -> str:
     """Text of a search provider's page (fixed, public hosts only); raises unless the answer is HTTP 200."""
-    request = urllib.request.Request(url, headers=_request_headers())
-    with urllib.request.urlopen(request, timeout=timeout, context=tls_context()) as response:
-        status = getattr(response, "status", 200)
-        body = read_capped(response, MAX_BODY_BYTES, time.monotonic() + timeout)
-        content_type = response.headers.get("Content-Type", "")
-        encoding = response.headers.get("Content-Encoding", "")
+    parts = urllib.parse.urlsplit(url)
+    if (parts.scheme != "https" or parts.hostname not in {"html.duckduckgo.com", "www.bing.com"}
+            or parts.port not in (None, 443) or parts.username or parts.password):
+        raise WebError("unsupported search provider host")
+    deadline = time.monotonic() + timeout
+    addresses = _with_timeout(lambda: default_resolver(parts.hostname, 443), timeout, "search lookup")
+    if not addresses:
+        raise WebError("search provider has no address")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise WebError("the page took too long to download")
+    status, headers, body = default_opener(url, addresses[0], remaining)
+    content_type = headers.get("content-type", "")
+    encoding = headers.get("content-encoding", "")
     if status != 200:
         # DuckDuckGo answers 202 with a "prove you are human" page; that is not a result page.
         raise WebError(f"HTTP {status} instead of a result page (the provider may want a human check)")
@@ -1282,7 +1309,7 @@ class WebTools:
             except Exception as exc:
                 failed = True
                 problems.append(f"{name}: {_clip(_short_error(exc), 80)}")
-                log.warning("search provider %s failed: %s", name, _short_error(exc))
+                log.warning("search provider %s failed (%s)", name, type(exc).__name__)
                 continue
             if found:
                 self.last_provider = name
@@ -1503,7 +1530,7 @@ class WebSession:
         except WebError as exc:
             return "error: " + _short_error(exc)
         except Exception as exc:
-            log.warning("tool call %r failed", name, exc_info=True)
+            log.warning("tool call %r failed (%s)", name, type(exc).__name__)
             return "error: " + _clip(f"{exc.__class__.__name__}: {_short_error(exc)}", ERROR_CHARS)
 
     def _call(self, name: str, arguments: object) -> str:

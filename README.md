@@ -126,6 +126,8 @@ More detail lives in `docs/`:
 
 ## Safety and disclaimer
 
+See [SECURITY.md](SECURITY.md) for supported versions and private vulnerability reporting.
+
 Ndless is a jailbreak. The NspireAI page can freeze the calculator; use the
 reset button on the back, then reinstall Ndless as described in
 [README-FIRST](packaging/app/README-FIRST.txt). Never use NspireAI in exams or
