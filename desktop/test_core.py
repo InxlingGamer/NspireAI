@@ -1,6 +1,7 @@
 """AppCore tests Windows start / stop / status behaviour (no USB, no real bridge)."""
 from pathlib import Path
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -295,6 +296,29 @@ class CalculatorSetupTests(Base):
         self.assertEqual(json.loads(line[6:]), {"page": True, "ndless": {
             "ndless.cfg.tns": False, self.INSTALLER_NAME: True, core.NDLESS_RESOURCES: False}})
 
+    def test_check_keeps_only_steps_with_pending_copies_incomplete(self):
+        self.stage_calculator_files()
+        record = self.record()
+        self.core.remote = mock.Mock(return_value="CHECK " + json.dumps(record))
+        installer = f"{core.NDLESS_FOLDER}/{self.INSTALLER_NAME}"
+        for target, expected in ((installer, ["to do", "done"]),
+                                 (core.PAGE_NAME, ["done", "to do"]),
+                                 (None, ["done", "done"])):
+            with self.subTest(target=target):
+                copies = {"serial:other": {installer: self.PAGE_HASH, core.PAGE_NAME: self.PAGE_HASH}}
+                if target:
+                    copies[record["id"]] = {target: self.PAGE_HASH}
+                self.core.set_app_setting(core.PENDING_COPIES_SETTING, copies)
+                check = self.core.check_calculator()
+                self.assertEqual(check, self.core.last_calculator_check())
+                self.assertEqual(check["message"].endswith(core.COPY_INTERRUPTED), target is not None)
+                self.assertTrue(check["page"])
+                self.assertIn(self.INSTALLER_NAME, check["ndlessFiles"])
+                steps = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                         check=check, signed_in=True, api_key_saved=False)
+                self.assertEqual([step["state"] for step in steps[2:4]], expected)
+        self.assertNotIn(core.COPY_INTERRUPTED, self.core.app_settings()["last_calculator_check"]["message"])
+
     def test_check_and_install_guard_active_bridge_student_and_lock(self):
         self.core.remote = mock.Mock()
         operations = (self.core.check_calculator, lambda: self.core.install_calculator(mock.Mock()))
@@ -411,6 +435,36 @@ class CalculatorSetupTests(Base):
                 self.assertEqual(remote[stopped], self.PAGE_CONTENT)
                 self.assertEqual(self.core.app_settings()[core.PENDING_COPIES_SETTING],
                                  {other_device: {other: self.PAGE_HASH}})
+
+    def test_readback_error_keeps_replaced_page_pending_for_retry(self):
+        self.stage_calculator_files()
+        before = self.save_check(pageSha256=self.OLD_PAGE_HASH)
+        device, page = before["id"], core.PAGE_NAME
+        written = []
+        ready = "CHECK " + json.dumps(self.record())
+
+        def fake_install(args, *, timeout, on_copy):
+            self.assertEqual(args[4], "false" if written else "true")
+            retries = f"{core.INSTALL_JOURNAL}{self.PAGE_HASH}={page}" if written else core.INSTALL_JOURNAL
+            self.assertEqual(args[5], retries)
+            on_copy(True, page, self.PAGE_HASH)
+            written.append(self.PAGE_CONTENT)
+            if len(written) == 1:
+                raise subprocess.CalledProcessError(1, args, output="ERROR download failed")
+            on_copy(False, page, self.PAGE_HASH)
+            return f"{ready}\n{ready}"
+
+        self.core.remote = mock.Mock(side_effect=fake_install)
+        with self.assertRaisesRegex(UserError, "Could not copy all the files"):
+            self.core.install_calculator(mock.Mock(), replace_page=True)
+        self.assertEqual(self.core._pending_copies(device), {page: self.PAGE_HASH})
+        self.core.remote = mock.Mock(return_value=ready)
+        self.assertFalse(self.core.confirm_page_replacement(self.core.check_calculator()))
+        self.core.remote = mock.Mock(side_effect=fake_install)
+        self.core.install_calculator(mock.Mock())
+        self.assertEqual(written, [self.PAGE_CONTENT, self.PAGE_CONTENT])
+        self.assertEqual(self.core._pending_copies(device), {})
+        self.assertNotIn(core.COPY_INTERRUPTED, self.core.last_calculator_check()["message"])
 
     def test_install_refuses_unsupported_unknown_and_unchecked_devices(self):
         self.core.remote = mock.Mock()
@@ -1091,14 +1145,38 @@ class RunnerTests(unittest.TestCase):
                 runner._watch_cancel(home, gate)
             cancel.assert_not_called()
 
-    def test_env_file_cannot_turn_takeover_back_on(self):
+    def test_desktop_keeps_profile_and_takeover_settings_after_loading_env(self):
+        from scripts.win import run_bridge
+
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "env").write_text("NSPIREAI_FORCE_TAKEOVER=1\n")
-            environment = {"NSPIREAI_HOME": tmp, "NSPIREAI_ENV": str(Path(tmp) / "env")}
-            with mock.patch.dict(os.environ, environment), \
-                    mock.patch("desktop.runner.run_script") as run, self.assertRaises(SystemExit):
+            home = Path(tmp)
+            (home / "env").write_text("nSpIrEaI_hOmE=elsewhere\nnspireai_no_takeover=0\n"
+                                     "NSPIREAI_FORCE_TAKEOVER=1\nCHATGPT_MODEL=example\n",
+                                     encoding="utf-8", newline="\n")
+
+            def fake_script(path, args):
+                self.assertEqual(path, runner.BRIDGE_SCRIPT)
+                self.assertEqual(run_bridge.main(args), 0)
+                self.assertEqual(os.environ["NSPIREAI_HOME"], str(home))
+                self.assertEqual(os.environ["NSPIREAI_NO_TAKEOVER"], "1")
+                self.assertEqual(os.environ["NSPIREAI_FORCE_TAKEOVER"], "0")
+                self.assertEqual(os.environ["CHATGPT_MODEL"], "example")
+
+            with mock.patch.dict(os.environ, {"NSPIREAI_HOME": tmp}, clear=True), \
+                    mock.patch.object(sys, "meta_path", sys.meta_path.copy()), \
+                    mock.patch("desktop.runner.threading.Thread") as watcher, \
+                    mock.patch.object(runner, "run_script", side_effect=fake_script) as run, \
+                    mock.patch.object(run_bridge, "InstanceLock") as lock, \
+                    mock.patch.object(run_bridge, "UsbMutex"), \
+                    mock.patch.object(run_bridge, "run_with_usb", return_value=0) as launch, \
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO) as log:
                 runner.bridge_mode(["chatgpt"])
-            run.assert_not_called()
+            run.assert_called_once_with(runner.BRIDGE_SCRIPT, ["--desktop", "chatgpt"])
+            self.assertEqual(watcher.call_args.kwargs["args"][0], home)
+            lock.assert_called_once_with(home / "bridge.lock")
+            launch.assert_called_once()
+            self.assertEqual(log.getvalue().splitlines(), ["Ignoring env file overrides of desktop settings: "
+                                                          "NSPIREAI_FORCE_TAKEOVER, NSPIREAI_HOME, NSPIREAI_NO_TAKEOVER"])
 
     def test_script_mode_only_runs_bundled_scripts(self):
         self.assertFalse(runner.script_mode(["--something"]))

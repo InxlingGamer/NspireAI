@@ -200,7 +200,8 @@ ScrollView {
                 textFormat: Text.PlainText
                 font.family: uiFont
                 font.pixelSize: Theme.body
-                color: s.lastCheck.verdict === "supported" ? Theme.success
+                color: s.lastCheck.pendingCopies ? Theme.caution
+                    : s.lastCheck.verdict === "supported" ? Theme.success
                     : s.lastCheck.verdict === "unknown" ? Theme.textSecondary : Theme.caution
             }
         }

@@ -95,7 +95,8 @@ Rectangle {
             textFormat: Text.PlainText
             font.family: uiFont
             font.pixelSize: Theme.body
-            color: card.s.lastCheck.verdict === "supported" ? Theme.success
+            color: card.s.lastCheck.pendingCopies ? Theme.caution
+                : card.s.lastCheck.verdict === "supported" ? Theme.success
                 : card.s.lastCheck.verdict === "unknown" ? Theme.textSecondary : Theme.caution
         }
 

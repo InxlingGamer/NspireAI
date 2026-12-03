@@ -269,7 +269,12 @@ class ContextPacks:
                 log.warning("context pack %s has %d characters; cut to limit %d", name, size, self.max_chars)
                 self._warned.add((name, size))
             if end <= first_text_start:
-                return ""
+                if self.max_chars <= first_text_start:
+                    text = text[first_text_start:]
+                    first_text_start = 0
+                end = self.max_chars
+                if not text[first_text_start:end].strip():
+                    return ""
             text = text[:end].rstrip() + CUT_NOTE
         elif cut:
             text += CUT_NOTE

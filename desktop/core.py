@@ -70,6 +70,7 @@ NDLESS_FOLDER = "ndless"
 NDLESS_RESOURCES = "ndless_resources.tns"
 PENDING_COPIES_SETTING = "pending_calculator_copies"
 INSTALL_JOURNAL = "--retry:"
+COPY_INTERRUPTED = "A copy was interrupted; use Install on calculator again."
 NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
 CHECK_FIRST = "Run Check calculator before installing."
 RECHECK_PAGE = "Run Check calculator before replacing NspireAI."
@@ -222,7 +223,11 @@ def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: O
                 check: dict, signed_in: Optional[bool], api_key_saved: bool) -> list[dict]:
     software = False if not ti_found else None if student_running is None else not student_running
     ndless = ndless_present(check, bundled_ndless_files(calculator_files()[1])) if check else None
-    values = (software, True if check else connected, ndless, check.get("page"),
+    pending = check.get("pendingCopies", ())
+    if any(name.startswith(NDLESS_FOLDER + "/") for name in pending):
+        ndless = False
+    page = False if PAGE_NAME in pending else check.get("page")
+    values = (software, True if check else connected, ndless, page,
               True if api_key_saved else signed_in)
     return [dict(title=title, anchor=anchor, help=NDLESS_HELP if anchor == "install-ndless" else "",
                  state="done" if value is True else
@@ -368,11 +373,19 @@ class AppCore:
         with self.log_path.open("a", encoding="utf-8") as stream:
             stream.write("CHECK " + json.dumps({"ndless": flags, "page": result["page"]}) + "\n")
         self.set_app_setting("last_calculator_check", result)
-        return result
+        return self._check_with_pending_copies(result)
 
     def last_calculator_check(self) -> dict:
         check = self.app_settings().get("last_calculator_check")
-        return check if isinstance(check, dict) else {}
+        return self._check_with_pending_copies(check) if isinstance(check, dict) else {}
+
+    def _check_with_pending_copies(self, check: dict) -> dict:
+        pending = self._pending_copies(check.get("id"))
+        if not pending:
+            return check
+        message = check.get("message")
+        message = f"{message}\n{COPY_INTERRUPTED}" if message else COPY_INTERRUPTED
+        return dict(check, pendingCopies=list(pending), message=message)
 
     def check_calculator(self) -> dict:
         with self._calculator_access():
@@ -380,6 +393,8 @@ class AppCore:
             return self._save_calculator_check(self._check_record(output))
 
     def _pending_copies(self, device: Optional[str]) -> dict:
+        if not isinstance(device, str):
+            return {}
         copies = self.app_settings().get(PENDING_COPIES_SETTING)
         entries = copies.get(device) if isinstance(copies, dict) else None
         if not isinstance(entries, dict):

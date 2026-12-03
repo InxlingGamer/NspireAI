@@ -220,7 +220,7 @@ public final class NspireRemoteControl {
         boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSha256(), bundledHash,
                 replacePage, pending.get(NSPIREAI_PAGE));
         var journal = new BufferedReader(new InputStreamReader(System.in));
-        CalculatorInstall.FileAction deleteFailedUpload = remote -> {
+        CalculatorInstall.FileAction deleteNewFile = remote -> {
             verifyConnectedCalculator(proxy, expectedId);
             proxy.deleteFileFromNode(node, DOCUMENTS + remote);
         };
@@ -231,16 +231,17 @@ public final class NspireRemoteControl {
             String name = source.getName();
             String journalName = NDLESS + "/" + name;
             if (!CalculatorInstall.needsNdlessFile(existing, name, pending.containsKey(journalName))) continue;
-            String remoteName = existing.stream().filter(name::equalsIgnoreCase).findFirst().orElse(name);
+            var existingName = existing.stream().filter(name::equalsIgnoreCase).findFirst();
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, source.getPath(), folderName + "/" + remoteName, createNdless,
-                    deleteFailedUpload, journal, journalName);
+            put(proxy, node, source.getPath(), folderName + "/" + existingName.orElse(name), createNdless,
+                    existingName.isEmpty() ? deleteNewFile : null, journal, journalName);
             createNdless = false;
             existing.add(name);
         }
         if (copyPage) {
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, page.getPath(), before.pageName(), false, deleteFailedUpload, journal, NSPIREAI_PAGE);
+            put(proxy, node, page.getPath(), before.pageName(), false, before.page() ? null : deleteNewFile,
+                    journal, NSPIREAI_PAGE);
         }
         printCheck(check(proxy, node, expectedId, expectedOs));
     }
@@ -343,7 +344,7 @@ public final class NspireRemoteControl {
      * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
      * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
     private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
-                            boolean createNdless, CalculatorInstall.FileAction deleteFailedUpload,
+                            boolean createNdless, CalculatorInstall.FileAction deleteNewFile,
                             BufferedReader journal, String journalName) throws Exception {
         File source = new File(local);
         if (!source.isFile() || !source.getName().endsWith(TNS)
@@ -366,7 +367,7 @@ public final class NspireRemoteControl {
         }
         proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
         CalculatorInstall.verifyUpload(remote, want, back -> proxy.receiveFileFromNode(node, remote, back),
-                deleteFailedUpload);
+                deleteNewFile);
         if (journal != null) {
             System.out.println(COPY_VERIFIED + " " + want + " " + jsonValue(journalName));
             System.out.flush();

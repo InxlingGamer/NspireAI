@@ -26,7 +26,6 @@ import threading
 ROOT = Path(__file__).resolve().parents[1]
 BRIDGE_SCRIPT = ROOT / "scripts" / "win" / "run_bridge.py"
 GATE_MODULE = "bridge.navnet_bridge"
-APP_FLAGS = {"NSPIREAI_NO_TAKEOVER": "1", "NSPIREAI_FORCE_TAKEOVER": "0"}
 
 
 class StartGate(importlib.abc.MetaPathFinder):
@@ -69,17 +68,7 @@ def _watch_cancel(home: Path, gate: StartGate, stop: threading.Event | None = No
 
 
 def bridge_mode(args: list[str]) -> None:
-    from bridge.bridge import env_file_path, read_env_file
     from bridge.hostconfig import default_home
-    # run_bridge.py loads the env file over the environment; the app's takeover
-    # flags must win, so an env file that sets them is refused.
-    env = read_env_file(env_file_path())
-    for key, value in APP_FLAGS.items():
-        if key in env and env[key] != value:
-            print(f"{key}={env[key]} in {env_file_path()} is not allowed with NspireAI.exe "
-                  f"(it must be {value}); remove that line and start again.", file=sys.stderr, flush=True)
-            raise SystemExit(2)
-    os.environ.update(APP_FLAGS)
     gate = StartGate()
     sys.meta_path.insert(0, gate)
     threading.Thread(target=_watch_cancel, args=(default_home(), gate), daemon=True,

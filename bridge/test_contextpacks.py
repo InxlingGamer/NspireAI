@@ -46,8 +46,9 @@ class ContextPackTests(unittest.TestCase):
         self.file("Pack/third.txt", "c" * 12)
         self.packs = ContextPacks(self.home, max_chars=10)
         with patch.object(wordcomplete, "extract_pages", wraps=wordcomplete.extract_pages) as extract:
-            self.assertIsNone(self.packs.text("Pack"))
-            self.packs.text("Pack")
+            expected = "a" * self.packs.max_chars + CUT_NOTE
+            self.assertEqual(self.packs.text("Pack"), expected)
+            self.assertEqual(self.packs.text("Pack"), expected)
         self.assertEqual([call.kwargs["max_chars"] for call in extract.call_args_list], [21, 9])
         entries = self.cache()["files"]
         self.assertEqual(set(entries), {"Pack/first.txt", "Pack/second.txt"})
@@ -347,6 +348,16 @@ class ContextPackTests(unittest.TestCase):
         self.assertEqual(len(logs.output), 1)
         self.assertTrue(pack.truncated)
         self.assertEqual(pack.chars, packs.max_chars)
+
+    def test_long_first_line_keeps_a_bounded_prefix(self):
+        line = "a long first line " * 20
+        self.file("Pack/a.txt", line)
+        heading = "=== a ===\n"
+        for limit, text in ((30, heading + line), (5, line)):
+            with self.subTest(limit=limit), self.assertLogs("bridge.contextpacks", level="WARNING"):
+                packs = ContextPacks(self.home, max_chars=limit)
+                self.assertEqual(packs.text("Pack"), text[:limit].rstrip() + CUT_NOTE)
+                self.assertTrue(packs.list()[0].truncated)
 
     def test_environment_cap(self):
         with patch.dict(os.environ, {"NSPIREAI_PACK_MAX_CHARS": "1234"}):

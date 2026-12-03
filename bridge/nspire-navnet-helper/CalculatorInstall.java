@@ -70,20 +70,17 @@ final class CalculatorInstall {
         }
     }
 
-    static void verifyUpload(String remote, String want, FileAction receive, FileAction delete) throws Exception {
-        try {
-            String got = readbackHash(receive);
-            if (!got.equals(want))
-                throw new IllegalStateException("readback mismatch for " + remote + ": " + got + " != " + want);
-        } catch (Exception failure) {
-            if (delete != null) {
-                try {
-                    delete.run(remote);
-                } catch (Exception cleanup) {
-                    failure.addSuppressed(cleanup);
-                }
+    static void verifyUpload(String remote, String want, FileAction receive, FileAction deleteNewFile) throws Exception {
+        String got = readbackHash(receive);
+        if (got.equals(want)) return;
+        var failure = new IllegalStateException("readback mismatch for " + remote + ": " + got + " != " + want);
+        if (deleteNewFile != null) {
+            try {
+                deleteNewFile.run(remote);
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
             }
-            throw failure;
         }
+        throw failure;
     }
 }

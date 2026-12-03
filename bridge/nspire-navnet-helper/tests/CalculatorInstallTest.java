@@ -14,7 +14,8 @@ public final class CalculatorInstallTest {
         oneNodeAndSameDeviceRequired();
         copyOnlyMissingNdlessFiles();
         compareDownloadedPageBeforeAllowingReplacement();
-        failedReadbackRemovesOnlyTheUploadAndRetryCopiesIt();
+        confirmedMismatchRemovesOnlyNewFiles();
+        readbackErrorKeepsNewAndReplacedFiles();
     }
 
     private static void oneNodeAndSameDeviceRequired() {
@@ -62,7 +63,7 @@ public final class CalculatorInstallTest {
                 () -> CalculatorInstall.needsPage(null, null, bundled, true, null));
     }
 
-    private static void failedReadbackRemovesOnlyTheUploadAndRetryCopiesIt() throws Exception {
+    private static void confirmedMismatchRemovesOnlyNewFiles() throws Exception {
         var calculator = new FakeCalculator();
         String file = "ndless/ndless_installer.tns";
         String content = "bundled installer";
@@ -70,7 +71,7 @@ public final class CalculatorInstallTest {
         calculator.files.put(CONFIG, "user config");
         calculator.files.put(file, "damaged installer");
         try {
-            calculator.verify(file, bundled);
+            calculator.verify(file, bundled, true);
             throw new AssertionError("Expected readback mismatch");
         } catch (IllegalStateException error) {
             expect(error.getMessage().startsWith("readback mismatch for " + file));
@@ -78,29 +79,48 @@ public final class CalculatorInstallTest {
         expect(calculator.files.equals(Map.of(CONFIG, "user config")));
         expect(CalculatorInstall.needsNdlessFile(Set.of("ndless.cfg.tns"), "ndless_installer.tns", false));
         calculator.files.put(file, content);
-        calculator.verify(file, bundled);
+        calculator.verify(file, bundled, true);
         expect(calculator.files.equals(Map.of(CONFIG, "user config", file, content)));
 
-        calculator.files.put(PAGE, content);
+        calculator.files.put(PAGE, "damaged replacement");
         try {
-            CalculatorInstall.verifyUpload(PAGE, bundled, path -> { throw new IOException("download failed"); },
-                    calculator.files::remove);
-            throw new AssertionError("Expected download failure");
-        } catch (IOException error) {
-            expect(error.getMessage().equals("download failed"));
+            calculator.verify(PAGE, bundled, false);
+            throw new AssertionError("Expected readback mismatch");
+        } catch (IllegalStateException error) {
+            expect(error.getMessage().startsWith("readback mismatch for " + PAGE));
         }
-        expect(calculator.files.equals(Map.of(CONFIG, "user config", file, content)));
+        expect(calculator.files.get(PAGE).equals("damaged replacement"));
+    }
+
+    private static void readbackErrorKeepsNewAndReplacedFiles() throws Exception {
+        var calculator = new FakeCalculator();
+        String content = "correct page";
+        calculator.files.put(PAGE, content);
+        String bundled = CalculatorInstall.readbackHash(path -> calculator.download(PAGE, path));
+        calculator.failReadback = true;
+        for (boolean newlyCreated : new boolean[] {true, false}) {
+            try {
+                calculator.verify(PAGE, bundled, newlyCreated);
+                throw new AssertionError("Expected download failure");
+            } catch (IOException error) {
+                expect(error.getMessage().equals("download failed"));
+            }
+            expect(calculator.files.equals(Map.of(PAGE, content)));
+        }
     }
 
     private static final class FakeCalculator {
         final Map<String, String> files = new HashMap<>();
+        boolean failReadback;
 
         void download(String remote, String local) throws IOException {
+            if (failReadback) throw new IOException("download failed");
             Files.writeString(Path.of(local), files.get(remote));
         }
 
-        void verify(String remote, String bundled) throws Exception {
-            CalculatorInstall.verifyUpload(remote, bundled, path -> download(remote, path), files::remove);
+        void verify(String remote, String bundled, boolean newlyCreated) throws Exception {
+            CalculatorInstall.verifyUpload(remote, bundled, path -> download(remote, path),
+                    newlyCreated ? files::remove : null);
         }
     }
 

@@ -13,21 +13,31 @@ from bridge.hostlock import InstanceLock, USB_BUSY, UsbMutex
 from bridge.control import call
 
 OPENAI_API_URL = "https://api.openai.com/v1"
+DESKTOP_TAKEOVER = {"NSPIREAI_NO_TAKEOVER": "1", "NSPIREAI_FORCE_TAKEOVER": "0"}
+DESKTOP_OPENAI_KEYS = ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_LOG")
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     desktop = argv[:1] == ["--desktop"]
     model = DEFAULT_OPENAI_MODEL
+    desktop_env = {}
     values = read_env_file(env_file_path())
     if desktop:
         argv = argv[1:]
         if argv == ["openai"]:
             model = os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+        desktop_env = dict(DESKTOP_TAKEOVER, NSPIREAI_HOME=str(default_home()))
+        changed = sorted({key.upper() for key, value in values.items()
+                          if key.upper() in desktop_env and value != desktop_env[key.upper()]})
+        if changed:
+            print("Ignoring env file overrides of desktop settings: " + ", ".join(changed),
+                  file=sys.stderr, flush=True)
         # Use only the saved desktop credentials and the OpenAI endpoint.
         values = {key: value for key, value in values.items()
-                  if key.upper() not in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_LOG")}
+                  if key.upper() not in DESKTOP_OPENAI_KEYS and key.upper() not in desktop_env}
     apply_env(values)
+    os.environ.update(desktop_env)
     api_key = os.environ.pop("OPENAI_API_KEY", None)
     if desktop and argv == ["openai"] and not api_key:
         raise RuntimeError("Save an OpenAI API key in Settings first.")
