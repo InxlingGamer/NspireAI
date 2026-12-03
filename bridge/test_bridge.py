@@ -132,6 +132,22 @@ class ToolLoopTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
+    def test_failed_api_response_disables_storage_and_removes_failed_turn(self):
+        from unittest.mock import Mock
+        from bridge.bridge import OpenAIBackend
+
+        backend = OpenAIBackend.__new__(OpenAIBackend)
+        backend.client = Mock()
+        backend.client.responses.create.side_effect = RuntimeError("service unavailable")
+        backend.model = "test-model"
+        history = [{"role": "user", "content": "Earlier question"},
+                   {"role": "assistant", "content": "Earlier answer"}]
+        backend.messages = list(history)
+        with self.assertRaisesRegex(RuntimeError, "service unavailable"):
+            backend.answer("Private question")
+        self.assertIs(backend.client.responses.create.call_args.kwargs["store"], False)
+        self.assertEqual(backend.messages, history)
+
     def test_openai_api_backend_keeps_configuration_and_responses_path(self):
         from unittest.mock import Mock, patch
         from bridge.bridge import OpenAIBackend, make_backend
@@ -143,7 +159,7 @@ class SetupTests(unittest.TestCase):
             sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17)
             self.assertEqual(backend.answer("Question"), "API answer")
             sdk.return_value.responses.create.assert_called_once_with(
-                model="api-model", input=backend.messages)
+                model="api-model", input=backend.messages, store=False)
             backend.reset()
             self.assertEqual(backend.messages, [])
 

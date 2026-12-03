@@ -124,21 +124,28 @@ More detail lives in `docs/`:
 - [`docs/navnet-crash-investigation.md`](docs/navnet-crash-investigation.md): the freezes, and what fixed them
 - [`docs/upstream-versions.md`](docs/upstream-versions.md): pinned upstream repos and licenses
 
-## Things to know
+## Safety and disclaimer
 
-- **Be careful with old builds.** Earlier iterations froze or crashed the
-  handheld. The IRQ-scope build from 2026-09-22 (SHA256
-  `ce92ae85e1d60cf9c3d4fea08ff1e897d35e13718cafd0ce23080fddd9e13c6c`) is
-  one to never upload. Stick to what the current scripts build.
-- The old Lua version is gone for good; it froze the device.
-- Frames are capped at 224 bytes (NavNet's service limit is 254, minus our
-  header). Longer messages are split and reassembled, up to 64 KiB.
-- One calculator at a time; there's no device picker.
-- The USB interface is exclusive. Close Student Software before running the bridge or diagnostic helpers.
-- A calculator USB descriptor or host `READY` state is not a `CONNECTED` application channel. The latest physical test has no trusted calculator-originated `RX` or same-page response.
-- Do not describe the model as having completed a calculator round trip until the echo path succeeds on the open page; model API checks and host tests are separate evidence.
+Ndless is a jailbreak. The NspireAI page can freeze the calculator; use the
+reset button on the back, then reinstall Ndless as described in
+[README-FIRST](packaging/app/README-FIRST.txt). Never use NspireAI in exams or
+where calculators are restricted. Press-to-Test disables Ndless. Do not update
+the calculator OS past **6.4.0.74**.
 
-## License
+NspireAI is provided without warranty; see GPL-3.0 sections 15-16 in
+[LICENSE](LICENSE).
 
-GPL-3.0, see [`LICENSE`](LICENSE). Upstream projects keep their own licenses, listed in
-`docs/upstream-versions.md`.
+## Privacy
+
+Questions, recent chat history, system/extra instructions and selected context
+pack text are sent to the model service using your own account; optional web
+tools send search queries to providers and fetch public sites. Chats, documents,
+credentials and logs are also saved locally; see [Privacy](docs/PRIVACY.md) for
+request details, logging, controls and deletion.
+
+## License and credits
+
+NspireAI is free software under GPL-3.0; see [LICENSE](LICENSE) and
+[NOTICE.md](NOTICE.md) for modification notices and third-party terms. Original
+NspireAI by [TypeThe0ry](https://github.com/TypeThe0ry/NspireAI); calculator
+jailbreak/runtime by [Ndless](https://github.com/ndless-nspire/Ndless).

@@ -18,3 +18,6 @@ ddgs>=9.0,<10
 PyJWT[crypto]>=2.10,<3
 # ChatGPT sign-in: verify TLS with the OS (Windows) certificate logic
 truststore>=0.10,<1
+
+# English suggestions use wordfreq as a library; its filtered cache stays on the PC.
+wordfreq==3.1.1

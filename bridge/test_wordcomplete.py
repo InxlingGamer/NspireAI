@@ -12,7 +12,9 @@ import unittest
 from bridge import imagecodec
 from bridge.bridge import EchoBackend
 from bridge.pagehost import OP_IME, PageHost
-from bridge.wordcomplete import BASE_PATH, WordCompleter, match_case
+from bridge.wordcomplete import WordCompleter, match_case
+from unittest.mock import Mock, patch
+from bridge.wordbase import load_base, BLOCKED, TOP
 
 BASE = {"more": 6.0, "model": 4.9, "modern": 5.2, "modulation": 3.3, "modulator": 2.0,
         "mode": 5.0, "rayleigh": 2.6, "raymond": 3.5, "signal": 4.8, "signals": 4.5}
@@ -133,11 +135,65 @@ class CompleterTests(unittest.TestCase):
         (self.home / "words-user.json").write_text("{nope", encoding="utf-8")
         self.assertEqual(self.completer().candidates("mo", 1), ["more"])
 
-    def test_the_shipped_word_list_loads(self):
-        found = WordCompleter(self.home, base_path=BASE_PATH)
-        found.load()
-        self.assertIn("frequency", found.candidates("freq"))
-        self.assertGreater(len(found._sorted), 50000)
+    def test_missing_wordfreq_uses_context_and_learned_words_only(self):
+        (self.home / "context").mkdir()
+        (self.home / "context" / "notes.txt").write_text("qpsk", encoding="utf-8")
+        with patch("bridge.wordbase.metadata.version", side_effect=ModuleNotFoundError("wordfreq")):
+            with self.assertLogs("bridge.wordbase", level="WARNING") as warnings:
+                found = WordCompleter(self.home)
+                found.load()
+                found.load()
+        self.assertEqual(len(warnings.output), 1)
+        self.assertTrue(found.ready)
+        self.assertEqual(found.candidates("qp"), ["qpsk"])
+        self.assertEqual(found.candidates("freq"), [])  # no built-in domain list on failure
+        found.learn_text("zebrafish zebrafish")
+        self.assertEqual(found.candidates("zeb"), ["zebrafish"])
+
+    def test_base_cache_reuses_scores_and_rebuilds_for_new_version(self):
+        fake = Mock()
+        fake.top_n_list.return_value = ["model", "a", "ABC", "two-words", "abc123"]
+        fake.zipf_frequency.return_value = 4.567
+        with patch("bridge.wordbase.metadata.version", return_value="fake-1"), \
+                patch.dict(sys.modules, {"wordfreq": fake}):
+            self.assertEqual(load_base(self.home), {"model": 4.57})
+            fake.top_n_list.assert_called_once_with("en", TOP)
+            fake.zipf_frequency.assert_called_once_with("model", "en")
+            fake.top_n_list.side_effect = AssertionError("cache should avoid wordfreq calls")
+            self.assertEqual(load_base(self.home), {"model": 4.57})
+        fake.top_n_list.side_effect = None
+        fake.top_n_list.return_value = ["modern"]
+        with patch("bridge.wordbase.metadata.version", return_value="fake-2"), \
+                patch.dict(sys.modules, {"wordfreq": fake}):
+            self.assertEqual(load_base(self.home), {"modern": 4.57})
+        cache = json.loads((self.home / "cache/en-base-words.json").read_text())
+        self.assertEqual(cache["wordfreq"], "fake-2")
+
+    def test_broken_wordfreq_falls_back_without_crashing(self):
+        fake = Mock()
+        fake.top_n_list.side_effect = RuntimeError("broken English data")
+        with patch("bridge.wordbase.metadata.version", return_value="fake-1"), \
+                patch.dict(sys.modules, {"wordfreq": fake}), \
+                self.assertLogs("bridge.wordbase", level="WARNING") as warnings:
+            found = WordCompleter(self.home)
+            found.load()
+        self.assertTrue(found.ready)
+        self.assertEqual(found.candidates("freq"), [])
+        self.assertEqual(len(warnings.output), 1)
+
+    def test_base_filter_blocks_sha256_matches_and_rebuilds_damaged_cache(self):
+        import hashlib
+        cache = self.home / "cache/en-base-words.json"
+        cache.parent.mkdir()
+        cache.write_text("{broken", encoding="utf-8")
+        fake = Mock()
+        fake.top_n_list.return_value = ["model", "modern"]
+        fake.zipf_frequency.return_value = 5.0
+        blocked = BLOCKED | {hashlib.sha256(b"model").hexdigest()}
+        with patch("bridge.wordbase.metadata.version", return_value="fake-1"), \
+                patch.dict(sys.modules, {"wordfreq": fake}), \
+                patch("bridge.wordbase.BLOCKED", blocked):
+            self.assertEqual(load_base(self.home), {"modern": 5.0})
 
 
 class FakeWords:

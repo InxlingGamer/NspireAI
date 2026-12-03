@@ -1,0 +1,161 @@
+# NspireAI privacy
+
+This describes the checked-in Windows host and desktop app. The default data
+folder is `%APPDATA%\NspireAI`; `NSPIREAI_HOME` can move it. NspireAI has no
+application telemetry or analytics sender in `bridge/`, `desktop/`, or
+`scripts/win/`. Local calculator link diagnostics called "telemetry" in the
+code are device status, not an upload to an analytics service.
+
+## Model requests
+
+When you submit a question, the ChatGPT sign-in backend sends it to
+`https://api.openai.com/v1/responses` using your own OAuth grant. It also asks
+that service for the models available to your account. Requests include:
+
+- The effective system instructions: the built-in prompt or
+  `NSPIREAI_SYSTEM_PROMPT` replacement, plus `NSPIREAI_EXTRA_PROMPT` (Settings'
+  extra instructions). An empty, `none`, or `off` system prompt disables these
+  instructions.
+- The selected context pack's extracted text as additional system instructions,
+  with the pack name, file/page markers and reference instructions. Extraction
+  includes text from PDF, text and Markdown files, not embedded figures or
+  images. The default extraction limit is 240,000 characters, adjustable with
+  `NSPIREAI_PACK_MAX_CHARS`; the truncation note and instruction wrapper add
+  characters beyond that limit. This is separate from the chat history cap and is
+  sent again with each question using that pack.
+- Recent user and assistant messages selected by `bridge/sessions.py`'s
+  `context_messages`: at most 24,000 content characters by default, counting
+  the newly stored question. It works backward from the latest message,
+  stops when the next message would exceed the cap, and drops initial assistant
+  messages. A single oversized latest user message is truncated to the cap.
+  The newest quick command, when present, replaces that last message with its
+  expanded prompt after this selection and can exceed the cap.
+- The selected model and reasoning setting, `stream:true`, and `store:false`.
+  A calculator setting of off or no tag uses the PC's `CHATGPT_REASONING`,
+  which defaults to high. Low is sent as low and high/max as high; a PC default
+  of off sends no reasoning setting. Unsupported reasoning can be retried
+  without it.
+- When web tools are enabled, tool definitions, model tool calls, and returned
+  search snippets or fetched page text in follow-up requests.
+
+`store:false` is a request setting; it is not a promise that OpenAI keeps no
+service/security records. OpenAI's account and service policies also apply.
+
+The API-key backend in `bridge/bridge.py` uses your `OPENAI_API_KEY` and selected
+model. The Responses backend sends its in-memory user/assistant conversation
+and explicitly sets `store:false`;
+the chat-completions implementation sends the supplied system instructions and
+history, output-token limits, supported reasoning settings, and tool results
+when used by the page host. The generic chat-completions backend leaves the
+provider's `store` default unchanged. These backends can use a custom
+`OPENAI_BASE_URL`, in which case that provider receives the requests instead
+of the default `api.openai.com`. The legacy plain-text `answer()` routes keep
+in-memory history without the page host's 24,000-character cap. Echo mode does
+not send model requests, though its explicit search/open commands can use web
+tools when enabled.
+
+## ChatGPT sign-in
+
+Sign-in opens `auth.openai.com` in your browser, using OAuth authorization code
+flow with PKCE, state and nonce checks and ID-token signature validation. The
+temporary callback server listens on `127.0.0.1:1455`, or another loopback port
+if that port is unavailable. Tokens are exchanged/refreshed with
+`auth.openai.com`; discovery, signing keys and revocation also use that host.
+The browser's own sign-in cookies and history are managed by the browser.
+
+On Windows, credentials are encrypted with DPAPI for the Windows user in
+`%APPDATA%\NspireAI\chatgpt\<sha256(client_id + NUL + subject)>.dat`.
+The encrypted record includes access, refresh and ID tokens, token type,
+expiry/refresh times, granted scopes, email, issuer, subject, client ID and
+the generated agent host ID. That folder also contains `active` (the selected
+record's hash), `host-id` (a generated UUID), and a credentials lock file.
+The host ID is sent during OAuth registration/sign-in. Non-Windows development
+uses plaintext credential records with mode 0600 instead of DPAPI.
+Signing out attempts revocation and removes token fields from the selected
+record; it does not erase all local files or other stored account records.
+
+## Web tools
+
+Web search sends the model's search query to a search provider. It can contain
+parts of your question, history or context material. The provider sees the
+query, your network address and HTTP request metadata. NspireAI tries `ddgs`,
+then DuckDuckGo's HTML search (`html.duckduckgo.com`), then Bing (`www.bing.com`)
+until a provider returns results. `NSPIREAI_SEARCH_PROVIDER` selects one of
+these paths; `NSPIREAI_DDGS_BACKEND` selects ddgs engines.
+
+The inspected ddgs 9.16.1 text-engine registry enables Brave
+(`search.brave.com`), DuckDuckGo (`html.duckduckgo.com`), Grokipedia
+(`grokipedia.com`), Mojeek (`www.mojeek.com`), Startpage (`www.startpage.com`),
+Wikipedia (`<language>.wikipedia.org`, English by default), and Yahoo
+(`search.yahoo.com`). Auto selection may contact multiple providers. The
+installed dependency version and engine configuration determine the actual
+set; disabled engine modules are not evidence of an active request.
+
+The model can fetch public HTTP(S) URLs supplied by you or returned by search,
+including their redirects. Those sites receive the URL/path/query, your IP
+address and HTTP metadata. NspireAI sends returned snippets/page text back to
+the model service. It does not send your whole chat directly to those sites.
+URL parameters themselves may contain private information. Local/private IP
+destinations and non-default HTTP(S) ports are rejected by the page fetcher.
+
+Turn web tools off with **menu, 7** on the calculator, or set `NSPIREAI_WEB=0`
+before starting the bridge. Settings also offers a web switch while stopped.
+`NSPIREAI_WEB=0` prevents web tools from loading, even if `settings.json` has
+web enabled. With tools loaded, menu 7 controls the saved web setting.
+Disabling web tools does not
+disable model requests.
+
+## Local files and logs
+
+The following stay on the PC unless used in a request as described above or
+you choose to share them:
+
+- `sessions/`: chat index, titles, timestamps, pack selection, questions,
+  answers and command/reasoning tags. The disk history is not limited by the
+  model context cap.
+- `context/`: imported context pack documents; `cache/context-text.json`:
+  extracted text and file information; `cache/context-words.json`: words and
+  frequency information extracted for suggestions.
+- `cache/en-base-words.json`: the local English suggestions cache, built from
+  the installed wordfreq library and keyed by its version. It is never uploaded.
+- `words-user.json`: learned words/frequencies from submitted questions.
+- `env`: settings, optional API key, extra instructions and provider options;
+  `NSPIREAI_ENV` can put this file elsewhere. It is plain text, not DPAPI encrypted.
+- `settings.json`, `app.json`: bridge/web and desktop preferences;
+  optional `commands.json`: your quick-command prompts;
+  `chatgpt/`: sign-in state described above.
+- `bridge.log`, rotated `bridge.log.old`: bridge stdout/stderr and launch
+  markers. They contain startup/USB/helper lifecycle, frame opcodes, request
+  and conversation IDs, byte counts, timings, device heartbeat/status text,
+  errors and tracebacks. Incoming opcode 9 (HELLO) payload text is logged;
+  it contains the page's protocol/display/session/menu status fields.
+  Normal question/answer bodies and raw received frame hex are not deliberately
+  logged by the bridge's normal or plain-text fallback paths. This is **not a
+  content-free log**: OAuth/API errors include diagnostic response bodies and
+  request IDs (with credential fields/known credentials redacted); exceptions
+  can contain service-returned content, paths or filenames. Web redirect logs
+  include URLs and query parameters when info logging is enabled. Renderer
+  debug logs can include text/formulas when debug logging is enabled. Dependency
+  warnings/errors can also enter stderr. Review logs before sharing them.
+- Local process/control state such as `bridge.port`, `bridge.token`, locks,
+  `app-bridge.json` and temporary cancellation flags. The control token
+  authorizes the local bridge control endpoint; it is not an OpenAI token.
+
+The desktop's Copy diagnostics command copies status/build information, paths
+and the last 200 log lines to the clipboard. It does not upload them. Opening
+Source code opens GitHub in your browser. Build/development tools can contact
+GitHub or package indexes when you explicitly run those tools; this is separate
+from running the distributed app.
+
+## Delete your data
+
+Close the calculator page with Esc, sign out in the desktop app if you want to
+attempt remote token revocation, then quit NspireAI from the tray. Delete
+`%APPDATA%\NspireAI` (or your `NSPIREAI_HOME`), any separately configured
+`NSPIREAI_ENV` file, the extracted app folder, and its desktop/Start menu
+shortcuts. Empty the Recycle Bin if you deleted context packs through the app.
+Remove any copies of source documents, exported diagnostics, clipboard content
+or backups you no longer want; source documents imported from elsewhere are
+not erased by deleting NspireAI's copy. Local deletion does not delete data
+already received by OpenAI or search/fetched-page providers, or browser
+cookies/history. Manage those through the respective service or browser.

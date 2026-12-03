@@ -3,8 +3,8 @@
 The page sends the letters of the word being typed (2 or more); this module
 answers with whole words that begin with them, best first.  Words come from:
 
-* ``data/en_words.txt.gz``  ~70,000 common English words with frequencies
-                            (scripts/make-en-wordlist.py, from wordfreq)
+* ``wordfreq``             common English words, cached on this PC in
+                            ``<home>/cache/en-base-words.json``
 * ``DOMAIN_WORDS``          math, engineering and wireless terms, ranked higher
 * ``<home>/context/**``     the user's context files (PDF, .txt, .md): words
                             used there rank higher, and new terms (ofdm,
@@ -18,7 +18,6 @@ word with a capital (``Ray`` -> ``Rayleigh``) or typed it all in capitals.
 from __future__ import annotations
 
 import bisect
-import gzip
 import heapq
 import json
 import logging
@@ -34,7 +33,6 @@ from typing import Iterable, Optional
 
 log = logging.getLogger(__name__)
 
-BASE_PATH = Path(__file__).resolve().parent / "data" / "en_words.txt.gz"
 MIN_PREFIX = 2          # the page asks from two letters on
 MIN_GAIN = 1            # one letter more still saves a key: the pick adds the space
 MAX_WORD = 24
@@ -153,10 +151,9 @@ def _write_json(path: Path, data: dict) -> None:
 
 
 class WordCompleter:
-    def __init__(self, home: Path, base_path: Path = BASE_PATH,
-                 base_words: Optional[dict[str, float]] = None):
+    def __init__(self, home: Path, base_words: Optional[dict[str, float]] = None):
         self.home = Path(home)
-        self.base_path = Path(base_path)
+        self._domain = _DOMAIN
         self.user_path = self.home / "words-user.json"
         self.context_dir = self.home / "context"
         self.cache_path = self.home / "cache" / "context-words.json"
@@ -194,15 +191,11 @@ class WordCompleter:
                 self._rebuild()
 
     def _read_base(self) -> dict[str, float]:
-        words: dict[str, float] = {}
-        try:
-            with gzip.open(self.base_path, "rt", encoding="utf-8") as fh:
-                for line in fh:
-                    word, _, score = line.rstrip("\n").partition("\t")
-                    if word:
-                        words[word] = int(score or 0) / 100.0
-        except (OSError, ValueError) as exc:
-            log.warning("word list unreadable (%s): %s", self.base_path, exc)
+        from .wordbase import load_base
+        words = load_base(self.home)
+        if words is None:
+            self._domain = frozenset()
+            return {}
         return words
 
     def _read_user(self) -> Counter:
@@ -259,7 +252,7 @@ class WordCompleter:
         base = self._base.get(word)
         context = self._context.get(word, 0)
         user = self._user.get(word, 0)
-        domain = word in _DOMAIN
+        domain = word in self._domain
         if base is None and not domain and context < CONTEXT_MIN_COUNT and user < USER_MIN_COUNT:
             return None
         score = base if base is not None else 0.0
@@ -277,7 +270,7 @@ class WordCompleter:
 
     def _rebuild(self) -> None:
         score: dict[str, float] = {}
-        for word in set(self._base) | _DOMAIN | set(self._context) | set(self._user):
+        for word in set(self._base) | self._domain | set(self._context) | set(self._user):
             value = self._word_score(word)
             if value is not None:
                 score[word] = value

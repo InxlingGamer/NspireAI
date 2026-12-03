@@ -80,7 +80,7 @@ class OpenAIBackend:
     def answer(self, prompt: str) -> str:
         self.messages.append({"role": "user", "content": prompt})
         try:
-            response = self.client.responses.create(model=self.model, input=self.messages)
+            response = self.client.responses.create(model=self.model, input=self.messages, store=False)
             answer = response.output_text
         except Exception:
             # Keep the failed user turn out of the next retry's context.

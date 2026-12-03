@@ -48,6 +48,14 @@ CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 
+def license_file(app_folder: Optional[Path] = None, source_root: Optional[Path] = None) -> Path:
+    """Release notices live next to the exe (ROOT is _internal in a frozen app)."""
+    folder = Path(app_folder) if app_folder is not None else (
+        Path(sys.executable).parent if getattr(sys, "frozen", False) else ROOT)
+    notice = folder / "THIRD-PARTY-LICENSES.txt"
+    return notice if notice.is_file() else (Path(source_root) if source_root is not None else ROOT) / "NOTICE.md"
+
+
 def hidden_console():
     """Like start.ps1's "Start-Process -WindowStyle Hidden": a new console whose window
     is hidden. Console programs the bridge starts (the USB probe, TI's Java) share it,

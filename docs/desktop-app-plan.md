@@ -222,7 +222,7 @@ large and small sizes before building with it.
   `backend.py` for status/start/stop/log, tests) + `scripts/win/build-app.py`
   (PyInstaller spec: one-folder, windowed, icon, Windows version resource
   with product name, version, git sha; includes `bridge/` data files, the
-  compiled helper classes, `en_words.txt.gz`, fonts used by render).
+  compiled helper classes, wordfreq English library data, fonts used by render).
 - Output: `dist/NspireAI-<date>-<sha>/NspireAI.exe` + `_internal/`, zipped for
   the laptop together with `calculator/` (page + Ndless files) and a short
   README-FIRST.txt (extract, run NspireAI.exe, sign in, context packs).

@@ -19,7 +19,9 @@ import argparse
 import ast
 from datetime import datetime
 import hashlib
+import importlib.metadata as metadata
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -63,7 +65,7 @@ VSVersionInfo(
       StringStruct('FileDescription', 'NspireAI'),
       StringStruct('FileVersion', '{version}'),
       StringStruct('InternalName', 'NspireAI'),
-      StringStruct('LegalCopyright', 'GPL-3.0'),
+      StringStruct('LegalCopyright', 'Copyright (C) 2026 InxlingGamer and NspireAI contributors. GPL-3.0.'),
       StringStruct('OriginalFilename', 'NspireAI.exe'),
       StringStruct('ProductName', 'NspireAI'),
       StringStruct('ProductVersion', '{version} ({sha[:8]})')])]),
@@ -71,6 +73,147 @@ VSVersionInfo(
   ]
 )
 """
+
+
+def bundled_packages(analysis_toc: Path) -> list[str]:
+    """Match collected source/binary/data files to installed wheel RECORDs.
+
+    Use Analysis output, not everything installed in the build environment.
+    PyInstaller's own embedded runtime has a separate notice below.
+    """
+    collected = set()
+
+    def visit(value):
+        if isinstance(value, (list, tuple)):
+            if (len(value) == 3 and isinstance(value[1], str)
+                    and value[2] in {"PYMODULE", "PYSOURCE", "EXTENSION", "BINARY", "DATA"}):
+                collected.add(str(Path(value[1]).resolve()).casefold())
+            for child in value:
+                visit(child)
+
+    visit(ast.literal_eval(analysis_toc.read_text(encoding="utf-8")))
+    excluded = {"pip", "setuptools", "pip-licenses", "prettytable", "pyinstaller",
+                "pyinstaller-hooks-contrib", "altgraph", "pefile", "pywin32-ctypes"}
+    packages = []
+    for dist in metadata.distributions():
+        name = dist.metadata["Name"]
+        if re.sub(r"[-_.]+", "-", name).lower() in excluded:
+            continue
+        if any(str(Path(dist.locate_file(f)).resolve()).casefold() in collected for f in dist.files or ()):
+            packages.append(name)
+    if not packages:
+        raise RuntimeError("No bundled packages found in PyInstaller Analysis output")
+    return sorted(packages, key=str.casefold)
+
+
+def component_sources() -> str:
+    """Resolve exact source downloads using this build interpreter's versions."""
+    from PySide6.QtCore import qVersion
+    versions = {name: metadata.version(dist) for name, dist in (
+        ("PyMuPDF", "PyMuPDF"), ("PyInstaller", "PyInstaller"),
+        ("PySide6", "PySide6-Essentials"), ("shiboken6", "shiboken6"))}
+    versions["Qt"] = qVersion()
+    versions["NspireAI"] = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+    downloads = json.loads(subprocess.check_output(
+        ["node", str(ROOT / "scripts/win/source-downloads.mjs"), json.dumps(versions)],
+        text=True, encoding="utf-8"))
+    lines = ["Source code for third-party components", "=" * 38,
+             "Download the corresponding source for the bundled versions from:"]
+    for item in downloads:
+        if item["component"] == "NspireAI":
+            continue
+        lines += [f"{item['component']} {item['version']}: {item['url']}"]
+        if "sha256" in item:
+            lines += [f"  SHA256: {item['sha256']}"]
+        lines += [f"  Verified from: {item['evidence']}"]
+    release = next(item for item in downloads if item["component"] == "NspireAI")
+    if release["httpStatus"] != 200:
+        # Not an error before the release tag is pushed; the tag must be public
+        # before the zip is published (GPL source availability).
+        print(f"WARNING: {release['url']} answered HTTP {release['httpStatus']}; push the "
+              "release tag publicly before publishing this build.", file=sys.stderr)
+    lines += ["Ndless r2022: https://github.com/ndless-nspire/Ndless/tree/r2022",
+              "  Tag commit: b88e4af2f74f10f3b28c9f7290a79de8fd9108b8",
+              "  Verified with git ls-remote --tags https://github.com/ndless-nspire/Ndless.git r2022",
+              "The fork's own complete source is the GitHub repository at the release tag:",
+              f"  {release['url']}",
+              'GPLv3 section 13 permits combining GPL-3.0 code with AGPL-3.0 PyMuPDF:',
+              '  "permission to link or combine any covered work with a work licensed"',
+              '  (LICENSE section 13; the following line specifies GNU AGPL version 3.)',
+              'The AGPL special requirements apply to the combination as section 13 states.']
+    return "\n".join(lines) + "\n"
+
+
+def wordfreq_notice() -> str:
+    """The wheel's short Apache notice omits the README's data attribution."""
+    description = metadata.distribution("wordfreq").metadata.get("Description", "")
+    if "## License" not in description or "## Citing wordfreq" not in description:
+        raise RuntimeError("wordfreq metadata lacks its README License section; review the installed version")
+    section = description.split("## License", 1)[1].split("## Citing wordfreq", 1)[0]
+    # Some upstream README revisions insert a conversion FAQ after License.
+    section = section.split("## Can I convert", 1)[0]
+    return f"wordfreq {metadata.version('wordfreq')} - README License section (installed wheel)\n" + section.strip()
+
+
+def generate_third_party_licenses(destination: Path, analysis_toc: Path) -> list[str]:
+    """Generate release notices with this interpreter; never starts the app or TI tools."""
+    packages = bundled_packages(analysis_toc)
+    report = subprocess.check_output(
+        [sys.executable, "-m", "piplicenses", "--with-license-file", "--no-license-path",
+         "--with-urls", "--format=plain-vertical", "--packages", *packages],
+        text=True, encoding="utf-8", env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    sections = [
+        "NspireAI - third-party licenses\n"
+        "Generated from the build interpreter's installed metadata and PyInstaller Analysis.\n"
+        "NspireAI itself is GPL-3.0; see LICENSE and NOTICE.md.\n"
+        + component_sources() + "\n"
+        "Bundled Python distributions: " + ", ".join(packages) + "\n\n" + report,
+    ]
+
+    def append_file(title, path):
+        sections.append(title + "\n" + "=" * len(title) + "\n" + path.read_text(encoding="utf-8"))
+
+    # pip-licenses' legacy --with-license-file can say UNKNOWN for modern
+    # dist-info/licenses directories. Preserve every wheel license/notice,
+    # including licenses for native libraries, instead of trusting that field.
+    sections.append("Wheel license and attribution files\n"
+                    "UNKNOWN file fields above are pip-licenses discovery results; "
+                    "the recorded wheel files follow in full.")
+    for name in packages:
+        dist = metadata.distribution(name)
+        for entry in sorted(dist.files or (), key=str):
+            relative = str(entry).replace("\\", "/")
+            if ".dist-info/" in relative and (
+                    "/licenses/" in relative.lower()
+                    or re.search(r"(?:license|copying|notice|authors)", entry.name, re.I)):
+                append_file(f"{name} {dist.version} - {relative}", Path(dist.locate_file(entry)))
+
+    append_file("CPython " + sys.version.split()[0] + " - interpreter license and bundled notices",
+                Path(sys.base_prefix) / "LICENSE.txt")
+    installer = metadata.distribution("PyInstaller")
+    copying = next(f for f in installer.files if f.name == "COPYING.txt")
+    append_file("PyInstaller " + installer.version + " - bootloader exception and runtime licensing",
+                Path(installer.locate_file(copying)))
+    from PySide6.QtCore import qVersion
+    qt_version = qVersion()
+    sections.append(
+        f"Qt {qt_version} / PySide6 {metadata.version('PySide6-Essentials')}\n"
+        "Qt is used under LGPL-3.0. Its DLLs are separate replaceable files in _internal\\PySide6.\n"
+        "PySide6/Shiboken license alternatives are recorded in their package metadata above.\n")
+    append_file("Qt / PySide6 - GNU Lesser General Public License version 3",
+                ROOT / "packaging/app/licenses/LGPL-3.0.txt")
+    append_file("PyMuPDF - GNU Affero General Public License version 3",
+                ROOT / "packaging/app/licenses/AGPL-3.0.txt")
+    # Font files have their own notices, independent of matplotlib's main license.
+    mpl = metadata.distribution("matplotlib")
+    for name in ("LICENSE_DEJAVU", "LICENSE_STIX"):
+        append_file("matplotlib bundled fonts - " + name,
+                    Path(mpl.locate_file("matplotlib/mpl-data/fonts/ttf/" + name)))
+    append_file("Ndless r2022 - MPL 1.1 (upstream license, HTML text)",
+                ROOT / "third_party/ndless-r2022/LICENSE-MPL-1.1.html")
+    sections.append(wordfreq_notice())
+    destination.write_text("\n\n".join(sections) + "\n", encoding="utf-8", newline="\n")
+    return packages
 
 
 def main():
@@ -123,7 +266,6 @@ def main():
         (stage / "build-info.json", "."),
         (ROOT / "LICENSE", "."),
         (ROOT / "bridge" / "commands.default.json", "bridge"),
-        (ROOT / "bridge" / "data" / "en_words.txt.gz", "bridge/data"),
         (icon / "NspireAI.ico", "packaging/app/icon"),
         (icon / "icon-1024.png", "packaging/app/icon"),
     ]
@@ -145,7 +287,7 @@ except Exception:
     pass
 a = Analysis([{str(ROOT / 'desktop' / 'main.py')!r}], pathex=[{str(ROOT)!r}],
              datas={[(str(s), d) for s, d in datas]!r},
-             hiddenimports=hidden,
+             hiddenimports=hidden, hookspath=[{str(ROOT / "scripts/win/hooks")!r}],
              excludes=['tkinter', '_tkinter', 'matplotlib.backends.backend_tkagg', 'IPython', 'pytest',
                        'PySide6.QtWebEngineCore', 'PySide6.QtWebEngineWidgets', 'PySide6.Qt3DCore',
                        'PySide6.QtMultimedia', 'PySide6.QtCharts', 'PySide6.QtDataVisualization',
@@ -165,6 +307,11 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
     subprocess.run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--log-level", "WARN",
                     "--distpath", str(dist), "--workpath", str(WORK / "work"), str(spec_path)], check=True, cwd=stage)
     folder = dist / "NspireAI"
+    for name in ("LICENSE", "NOTICE.md"):
+        shutil.copyfile(ROOT / name, folder / name)
+    shutil.copyfile(ROOT / "docs/PRIVACY.md", folder / "PRIVACY.md")
+    generate_third_party_licenses(folder / "THIRD-PARTY-LICENSES.txt",
+                                  WORK / "work/NspireAI/Analysis-00.toc")
     # Not needed: Qt's software OpenGL fallback (Qt Quick uses Direct3D 11) and Qt's translations.
     for extra in ("_internal/PySide6/opengl32sw.dll", "_internal/PySide6/translations", "_internal/PySide6/qml/QtTest"):
         target = folder / extra
@@ -187,7 +334,7 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
         archive.write(page, top + "calculator/nspire_ai.tns")
         archive.writestr(top + "calculator/nspire_ai.tns.sha256", page_sha + "  nspire_ai.tns\n")
         for path in sorted((ROOT / "third_party" / "ndless-r2022").iterdir()):
-            if path.suffix == ".tns" or path.name == "README.md":
+            if path.suffix == ".tns" or path.name in ("README.md", "LICENSE-MPL-1.1.html"):
                 archive.write(path, top + "calculator/ndless/" + path.name)
         archive.writestr(top + "VERSION.txt", json.dumps(info, indent=2) + "\n")
     if not subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}"], cwd=ROOT,

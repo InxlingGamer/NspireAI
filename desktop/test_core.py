@@ -15,6 +15,22 @@ from desktop import core, runner  # noqa: E402
 from desktop.core import AppCore, UserError  # noqa: E402
 
 
+class LicenseFileTests(unittest.TestCase):
+    def test_release_file_next_to_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            notices = folder / "THIRD-PARTY-LICENSES.txt"
+            notices.write_text("licenses", encoding="utf-8")
+            with mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "executable", str(folder / "NspireAI.exe")):
+                self.assertEqual(core.license_file(), notices)
+
+    def test_dev_falls_back_to_repository_notice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            self.assertEqual(core.license_file(folder, folder / "source"), folder / "source/NOTICE.md")
+
+
 class FakeHandle:
     def __init__(self, world, pid):
         if pid not in world.processes:

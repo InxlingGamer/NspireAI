@@ -175,16 +175,6 @@ ScrollView {
             color: Theme.textTertiary
         }
 
-        SectionLabel { text: "About" }
-
-        SettingsCard {
-            glyph: Theme.iconInfo
-            title: "NspireAI " + app.version.version
-            description: (app.version.git_sha ? "Build " + app.version.git_sha.substring(0, 7) : "Development build")
-                         + (app.version.build_date ? ", " + app.version.build_date.substring(0, 10) : "")
-                         + (app.version.page_sha256 ? ". Calculator page " + app.version.page_sha256.substring(0, 8) : "")
-        }
-
         SettingsCard {
             glyph: Theme.iconFolder
             title: "Data folder"
@@ -192,6 +182,21 @@ ScrollView {
             Button {
                 text: "Open"
                 onClicked: app.openFolder("")
+            }
+        }
+        SectionLabel { text: "About" }
+
+        SettingsCard {
+            glyph: Theme.iconInfo
+            title: "NspireAI " + app.version.version
+            description: "Free software under GPL-3.0. Not affiliated with Texas Instruments or OpenAI."
+            Button {
+                text: "Licenses"
+                onClicked: app.openLicenses()
+            }
+            Button {
+                text: "Source code"
+                onClicked: app.openSource()
             }
         }
         Item { implicitHeight: 24 }

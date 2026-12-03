@@ -123,3 +123,38 @@ REMOVING IT
      Start menu).
   3. Delete %APPDATA%\NspireAI (paste that into the File Explorer
      address bar). It holds your chats, context packs and the ChatGPT sign-in.
+
+
+SAFETY
+------
+
+Ndless is a jailbreak. The NspireAI page can freeze the calculator. If it
+freezes, use the reset button on the back, then reinstall Ndless (steps above).
+Never use NspireAI in exams or where calculators are restricted.
+Press-to-Test disables Ndless. Do not update the calculator OS past 6.4.0.74.
+There is no warranty; see GPL-3.0 sections 15-16 in LICENSE.
+
+
+PRIVACY
+-------
+
+Your questions, recent history, system/extra instructions and selected context
+pack text are sent to the model service under your own account. Optional web
+tools send queries to search providers and fetch public pages; turn them off
+with menu 7 or NSPIREAI_WEB=0. Chats, context packs, credentials and logs are
+saved in %APPDATA%\NspireAI. Logs can include sensitive errors and URLs;
+review them before sharing. For request details, controls and deletion:
+See PRIVACY.md next to NspireAI.exe, or:
+https://github.com/InxlingGamer/NspireAI
+See REMOVING IT above to delete local data.
+
+
+LICENSES
+--------
+
+NspireAI is free software under GPL-3.0. LICENSE, NOTICE.md and
+THIRD-PARTY-LICENSES.txt are next to NspireAI.exe. Settings -> About -> Licenses
+opens the third-party notices; Source code opens the public fork.
+Original NspireAI: TypeThe0ry/NspireAI. Ndless has its own license in
+calculator\ndless\LICENSE-MPL-1.1.html. No TI NavNet files or TI Java runtime are included.
+NspireAI is not affiliated with or endorsed by Texas Instruments or OpenAI.

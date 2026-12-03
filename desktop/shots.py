@@ -31,10 +31,14 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps.append(("context", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
+    steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
     steps.append(("log", 3, STATES["stopped"]))
     steps.append(("notice", 0, STATES["stopped"]))
 
+    normal_height = window.height()
+
     def run(index=0):
+        nonlocal normal_height
         if index > 0:
             image = window.grabWindow()
             image.save(str(folder / f"{scheme}-{steps[index - 1][0]}.png"))
@@ -42,6 +46,11 @@ def capture(app, window, controller, folder: Path, scheme: str):
             app.quit()
             return
         name, page, state = steps[index]
+        if name == "settings-full":
+            normal_height = window.height()
+            window.setHeight(1250)
+        elif index > 0 and steps[index - 1][0] == "settings-full":
+            window.setHeight(normal_height)
         controller._set(**state)
         window.setProperty("currentPage", page)
         if name == "notice":

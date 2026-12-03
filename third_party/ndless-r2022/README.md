@@ -2,7 +2,14 @@
 
 Byte-identical copies of the official Ndless r2022 release files for
 OS 6.2.0.333 / 6.4.0.74, kept for recovery after a calculator reset.
-Source and license: https://github.com/ndless-nspire/Ndless (MPL 1.1 / GPL).
+Source for these binaries: https://github.com/ndless-nspire/Ndless/tree/r2022.
+The r2022 tag resolves to commit `b88e4af2f74f10f3b28c9f7290a79de8fd9108b8`
+(verified using `git ls-remote --tags`).
+License: Mozilla Public License 1.1; see
+[LICENSE-MPL-1.1.html](LICENSE-MPL-1.1.html), an exact copy of
+`Mozilla-Public-License-v1.1.html` fetched from that tag. The upstream HTML
+is preserved verbatim. Upstream source and other component notices are
+available at the r2022 source URL above.
 
 | File | sha256 |
 | --- | --- |

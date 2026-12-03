@@ -10,13 +10,13 @@ import threading
 import traceback
 
 from PySide6.QtCore import (QObject, Property, QTimer, QUrl, Qt, Signal, Slot)
-from PySide6.QtGui import QAction, QColor, QFontDatabase, QGuiApplication, QIcon, QPalette
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFontDatabase, QGuiApplication, QIcon, QPalette
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .core import AppCore, CREATE_NO_WINDOW, ROOT, UserError, is_problem, script_command
+from .core import AppCore, CREATE_NO_WINDOW, ROOT, UserError, is_problem, license_file, script_command
 
 HERE = Path(__file__).resolve().parent
 ICON = ROOT / "packaging" / "app" / "icon" / "NspireAI.ico"
@@ -371,6 +371,14 @@ class Controller(QObject):
         self._run(lambda: self.core.diagnostics(self._version), done)
 
     # ----- shell ------------------------------------------------------------------------
+
+    @Slot()
+    def openLicenses(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(license_file())))
+
+    @Slot()
+    def openSource(self):
+        QDesktopServices.openUrl(QUrl("https://github.com/InxlingGamer/NspireAI"))
 
     @Slot()
     def openLog(self):
