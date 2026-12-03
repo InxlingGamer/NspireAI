@@ -400,6 +400,21 @@ class StopTests(Base):
 
 
 class SettingsTests(Base):
+    def test_web_fails_closed_and_app_settings_require_json_booleans(self):
+        settings = self.home / "settings.json"
+        self.assertTrue(self.core.web_enabled())
+        with self.assertLogs("desktop.core", "WARNING") as logs:
+            settings.write_text('{"web": "false"}', encoding="utf-8")
+            self.assertFalse(self.core.web_enabled())
+            settings.write_text("[" * 2000, encoding="utf-8")
+            self.assertFalse(self.core.web_enabled())
+            self.core.app_settings_path.write_text(
+                '{"start_bridge_on_open": "false", "tray_hint_shown": 1}', encoding="utf-8")
+            self.assertEqual(self.core.app_settings(), {})
+        self.assertEqual(len(logs.output), 2)
+        settings.write_text('{"web": true}', encoding="utf-8")
+        self.assertTrue(self.core.web_enabled())
+
     def test_only_lf_delimits_env_lines(self):
         self.core.env_path.write_bytes(b'CHATGPT_MODEL="one\rOTHER=two"\r\n')
         expected = {"CHATGPT_MODEL": "one\rOTHER=two"}

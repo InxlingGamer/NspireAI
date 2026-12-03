@@ -15,6 +15,8 @@ from pathlib import Path
 import re
 import tempfile
 
+from .localfiles import BAD_FILE_ERRORS, MAX_CACHE_BYTES, read_object, warn_bad_file
+
 log = logging.getLogger(__name__)
 CACHE_VERSION = 1
 TOP = 80000
@@ -56,16 +58,19 @@ def load_base(home: Path) -> dict[str, float] | None:
         version = metadata.version("wordfreq")
         path = Path(home) / "cache" / "en-base-words.json"
         try:
-            cached = json.loads(path.read_text(encoding="utf-8"))
-            if cached["schema"] == CACHE_VERSION and cached["wordfreq"] == version:
-                scores = cached["scores"]
-                if (isinstance(scores, dict) and scores
+            cached = read_object(path, MAX_CACHE_BYTES)
+            if cached.get("schema") == CACHE_VERSION and cached.get("wordfreq") == version:
+                scores = cached.get("scores")
+                if (isinstance(scores, dict) and 0 < len(scores) <= TOP
                         and all(isinstance(w, str) and re.fullmatch(r"[a-z]{4,}", w)
                                 and type(n) is int and 0 <= n <= 1000
                                 for w, n in scores.items())):
                     return {w: n / 100.0 for w, n in scores.items()}
-        except (OSError, ValueError, KeyError, TypeError):
+                warn_bad_file(log, path)
+        except FileNotFoundError:
             pass
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, path)
 
         import wordfreq
         scores = {}

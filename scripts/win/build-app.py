@@ -33,6 +33,14 @@ ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "app-build"
 SCRIPTS = ["scripts/win/run_bridge.py", "scripts/probe-nspire-usb.py", "scripts/chatgpt.py",
            "scripts/pagectl.py", "scripts/contextpacks.py"]
+HELPER_CLASSES = ("NspireNavnetHelper.class", "NspireNavnetHelper$1.class",
+                  "NspireNavnetHelper$2.class", "NspireRemoteControl.class")
+HELPER_SOURCES = ("NspireNavnetHelper.java", "NspireRemoteControl.java")
+QML_FILES = ("ContextPage.qml", "Glyph.qml", "HomePage.qml", "InfoBar.qml", "LogPage.qml",
+             "Main.qml", "NavItem.qml", "PageHeader.qml", "qmldir", "SectionLabel.qml",
+             "SettingsCard.qml", "SettingsPage.qml", "StateText.qml", "Theme.qml")
+PUBLIC_REPO = "https://github.com/InxlingGamer/NspireAI"
+PUBLIC_TAG_TIMEOUT_SECONDS = 30
 
 
 def git(*args):
@@ -106,37 +114,51 @@ def bundled_packages(analysis_toc: Path) -> list[str]:
     return sorted(packages, key=str.casefold)
 
 
-def component_sources() -> str:
+def public_tag_commit(version: str) -> str:
+    tag = f"refs/tags/v{version}"
+    try:
+        output = subprocess.check_output(
+            ["git", "ls-remote", PUBLIC_REPO + ".git", tag, tag + "^{}"],
+            cwd=ROOT, text=True, timeout=PUBLIC_TAG_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    refs = dict((ref, sha) for sha, ref in (line.split() for line in output.splitlines()))
+    return refs.get(tag + "^{}") or refs.get(tag, "")
+
+
+def verify_public_tag(version: str, sha: str) -> str:
+    release_url = f"{PUBLIC_REPO}/tree/v{version}"
+    remote = public_tag_commit(version)
+    if remote != sha:
+        status = f"points to {remote}" if remote else "could not be verified"
+        print(f"WARNING: public tag v{version} {status}; it must point to build commit {sha} "
+              "before publishing.", file=sys.stderr)
+    return release_url
+
+
+def component_sources(version: str, sha: str) -> str:
     """Resolve exact source downloads using this build interpreter's versions."""
     from PySide6.QtCore import qVersion
     versions = {name: metadata.version(dist) for name, dist in (
         ("PyMuPDF", "PyMuPDF"), ("PyInstaller", "PyInstaller"),
         ("PySide6", "PySide6-Essentials"), ("shiboken6", "shiboken6"))}
     versions["Qt"] = qVersion()
-    versions["NspireAI"] = (ROOT / "VERSION").read_text(encoding="ascii").strip()
+    release_url = verify_public_tag(version, sha)
     downloads = json.loads(subprocess.check_output(
         ["node", str(ROOT / "scripts/win/source-downloads.mjs"), json.dumps(versions)],
         text=True, encoding="utf-8"))
     lines = ["Source code for third-party components", "=" * 38,
              "Download the corresponding source for the bundled versions from:"]
     for item in downloads:
-        if item["component"] == "NspireAI":
-            continue
         lines += [f"{item['component']} {item['version']}: {item['url']}"]
         if "sha256" in item:
             lines += [f"  SHA256: {item['sha256']}"]
         lines += [f"  Verified from: {item['evidence']}"]
-    release = next(item for item in downloads if item["component"] == "NspireAI")
-    if release["httpStatus"] != 200:
-        # Not an error before the release tag is pushed; the tag must be public
-        # before the zip is published (GPL source availability).
-        print(f"WARNING: {release['url']} answered HTTP {release['httpStatus']}; push the "
-              "release tag publicly before publishing this build.", file=sys.stderr)
     lines += ["Ndless r2022: https://github.com/ndless-nspire/Ndless/tree/r2022",
               "  Tag commit: b88e4af2f74f10f3b28c9f7290a79de8fd9108b8",
               "  Verified with git ls-remote --tags https://github.com/ndless-nspire/Ndless.git r2022",
               "The fork's own complete source is the GitHub repository at the release tag:",
-              f"  {release['url']}",
+              f"  {release_url}",
               'GPLv3 section 13 permits combining GPL-3.0 code with AGPL-3.0 PyMuPDF:',
               '  "permission to link or combine any covered work with a work licensed"',
               '  (LICENSE section 13; the following line specifies GNU AGPL version 3.)',
@@ -155,7 +177,8 @@ def wordfreq_notice() -> str:
     return f"wordfreq {metadata.version('wordfreq')} - README License section (installed wheel)\n" + section.strip()
 
 
-def generate_third_party_licenses(destination: Path, analysis_toc: Path) -> list[str]:
+def generate_third_party_licenses(destination: Path, analysis_toc: Path,
+                                  version: str, sha: str) -> list[str]:
     """Generate release notices with this interpreter; never starts the app or TI tools."""
     packages = bundled_packages(analysis_toc)
     report = subprocess.check_output(
@@ -166,7 +189,7 @@ def generate_third_party_licenses(destination: Path, analysis_toc: Path) -> list
         "NspireAI - third-party licenses\n"
         "Generated from the build interpreter's installed metadata and PyInstaller Analysis.\n"
         "NspireAI itself is GPL-3.0; see LICENSE and NOTICE.md.\n"
-        + component_sources() + "\n"
+        + component_sources(version, sha) + "\n"
         "Bundled Python distributions: " + ", ".join(packages) + "\n\n" + report,
     ]
 
@@ -216,8 +239,10 @@ def generate_third_party_licenses(destination: Path, analysis_toc: Path) -> list
     return packages
 
 
-def warn_lock_versions(lock_path: Path = ROOT / "scripts/win/requirements-lock.txt") -> None:
-    """Warn when a build interpreter differs from the tested release dependencies."""
+def check_lock_versions(lock_path: Path = ROOT / "scripts/win/requirements-lock.txt",
+                        *, dev: bool = False) -> None:
+    """Require the release interpreter's installed versions to match the lock."""
+    mismatches = []
     for name, expected in re.findall(r"^([A-Za-z0-9_.-]+)==([^\s\\]+)",
                                      lock_path.read_text(encoding="utf-8"), re.M):
         try:
@@ -225,14 +250,26 @@ def warn_lock_versions(lock_path: Path = ROOT / "scripts/win/requirements-lock.t
         except metadata.PackageNotFoundError:
             installed = "not installed"
         if installed != expected:
-            print(f"WARNING: {name} is {installed}; release lock requires {expected}", file=sys.stderr)
+            mismatches.append(f"{name} is {installed}; release lock requires {expected}")
+    if mismatches and not dev:
+        raise SystemExit("Build dependency mismatch:\n" + "\n".join(mismatches))
+    for mismatch in mismatches:
+        print(f"WARNING: {mismatch}", file=sys.stderr)
+
+
+def bundle_files(directory: Path, names: tuple[str, ...]) -> list[Path]:
+    paths = [directory / name for name in names]
+    missing = [path.name for path in paths if not path.is_file()]
+    if missing:
+        raise SystemExit(f"Missing build inputs in {directory}: {', '.join(missing)}")
+    return paths
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dev", action="store_true", help="build from the working tree, no zip or tag")
     args = parser.parse_args()
-    warn_lock_versions()
+    check_lock_versions(dev=args.dev)
 
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
     if not re.fullmatch(r"[0-9]+\.[0-9]+", version):
@@ -251,9 +288,9 @@ def main():
             raise SystemExit(f"Tag v{version} is on {tagged[:8]}, not HEAD. Bump VERSION.")
 
     helper = ROOT / "bridge" / "nspire-navnet-helper"
-    classes = sorted((helper / "build").glob("*.class"))
-    sources = sorted(helper.glob("*.java"))
-    if not classes or min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
+    classes = bundle_files(helper / "build", HELPER_CLASSES)
+    sources = bundle_files(helper, HELPER_SOURCES)
+    if min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
         raise SystemExit("Java helper classes are missing or older than the sources; "
                          "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
     page = ROOT / "src" / "page" / "nspire_ai.tns"
@@ -284,7 +321,7 @@ def main():
     ]
     datas += [(path, "bridge/nspire-navnet-helper/build") for path in classes]
     datas += [(ROOT / script, str(Path(script).parent).replace("\\", "/")) for script in SCRIPTS]
-    datas += [(path, "desktop/qml") for path in sorted((ROOT / "desktop" / "qml").iterdir()) if path.is_file()]
+    datas += [(path, "desktop/qml") for path in bundle_files(ROOT / "desktop" / "qml", QML_FILES)]
 
     bridge_modules = sorted("bridge." + p.stem for p in (ROOT / "bridge").glob("*.py")
                             if not p.name.startswith("test_") and p.stem != "__init__")
@@ -324,7 +361,7 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
         shutil.copyfile(ROOT / name, folder / name)
     shutil.copyfile(ROOT / "docs/PRIVACY.md", folder / "PRIVACY.md")
     generate_third_party_licenses(folder / "THIRD-PARTY-LICENSES.txt",
-                                  WORK / "work/NspireAI/Analysis-00.toc")
+                                  WORK / "work/NspireAI/Analysis-00.toc", version, sha)
     # Not needed: Qt's software OpenGL fallback (Qt Quick uses Direct3D 11) and Qt's translations.
     for extra in ("_internal/PySide6/opengl32sw.dll", "_internal/PySide6/translations", "_internal/PySide6/qml/QtTest"):
         target = folder / extra

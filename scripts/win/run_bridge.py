@@ -15,7 +15,7 @@ from bridge.control import call
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    os.environ.update(read_env_file(env_file_path()))
+    apply_env(read_env_file(env_file_path()))
     backend = argv[0] if argv else os.environ.get("NSPIRE_AI_BACKEND", "echo")
     if len(argv) > 1 or backend not in ("echo", "openai", "chatgpt"):
         print("usage: run-bridge.cmd [echo|openai|chatgpt]", file=sys.stderr)
@@ -80,6 +80,14 @@ def main(argv=None):
         os.environ.setdefault("NSPIRE_NAVNET_INITIAL_READ_DELAY_MS", "0")
     from bridge.navnet_bridge import main as run
     return run(["--backend", backend])
+
+
+def apply_env(values):
+    for key, value in values.items():
+        try:
+            os.environ[key] = value
+        except (OSError, ValueError):
+            print(f"ignoring invalid environment value for {key}", file=sys.stderr)
 
 
 if __name__ == "__main__":

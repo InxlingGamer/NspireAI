@@ -22,11 +22,13 @@ import warnings
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BufferedReader
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from urllib.error import HTTPError, URLError
 
+from .deadlines import DeadlineReader
 from .hostconfig import default_home
 from .hostlock import InstanceLock
 
@@ -40,6 +42,9 @@ SIGNIN = "Sign in again in the NspireAI app on the PC."
 TERMINAL_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired",
                     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"}
 log = logging.getLogger(__name__)
+
+
+CALLBACK_READ_SECONDS = 5
 
 
 class ChatGPTError(RuntimeError):
@@ -518,18 +523,35 @@ class ChatGPTAuth:
             auth = self
 
             class Callback(BaseHTTPRequestHandler):
+                def setup(self):
+                    super().setup()
+                    self.rfile.close()
+                    end = min(deadline, time.monotonic() + CALLBACK_READ_SECONDS)
+                    self.rfile = BufferedReader(DeadlineReader(self.connection, end, time.monotonic))
+                    self.connection.settimeout(CALLBACK_READ_SECONDS)
+
                 def log_message(self, *args):
                     pass    # request URLs contain authorization codes
 
                 def do_GET(self):
-                    parts = urlsplit(self.path)
+                    try:
+                        parts = urlsplit(self.path)
+                    except ValueError:
+                        self.send_error(400)
+                        return
                     if parts.path != "/auth/callback":
                         self.send_error(404)
                         return
+                    query = parse_qs(parts.query, keep_blank_values=True)
+                    state = query.get("state", [""])
+                    if (len(state) != 1 or not state[0].isascii()
+                            or not secrets.compare_digest(state[0], attempt.state)):
+                        self.send_error(400, "Invalid ChatGPT callback state")
+                        return
+                    if any(len(v) != 1 for v in query.values()):
+                        self.send_error(400, "Invalid ChatGPT callback")
+                        return
                     try:
-                        query = parse_qs(parts.query, keep_blank_values=True)
-                        if any(len(v) != 1 for v in query.values()):
-                            raise ChatGPTError("Invalid ChatGPT callback.")
                         result["record"] = auth.exchange(attempt, {k: v[0] for k, v in query.items()})
                         message, status = "Signed in, you can close this tab", 200
                     except Exception as exc:
@@ -553,8 +575,8 @@ class ChatGPTAuth:
                 output(attempt.url(include_id_token=False))
                 opener(attempt.url())
                 deadline = time.monotonic() + timeout
-                server.timeout = 0.5
                 while not result and time.monotonic() < deadline:
+                    server.timeout = max(0, deadline - time.monotonic())
                     server.handle_request()
             if "error" in result:
                 raise result["error"] from None

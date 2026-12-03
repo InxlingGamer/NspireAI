@@ -2112,17 +2112,23 @@ class _Span:
     style: _Style = _Style()
 
 
+MAX_MARKDOWN_CHARS = 60_000
+MAX_TABLE_CELLS = 200
+MAX_INLINE_MARKUP_CHARS = 512
+_INLINE_REPEAT = rf"{{1,{MAX_INLINE_MARKUP_CHARS}}}?"
 _EMPHASIS = re.compile(
-    r"(?P<bi>\*\*\*(?=\S)(?P<bi_text>.+?)(?<=\S)\*\*\*)"
-    r"|(?P<b>\*\*(?=\S)(?P<b_text>.+?)(?<=\S)\*\*)"
-    r"|(?P<u>(?<![\w\\])__(?=\S)(?P<u_text>.+?)(?<=\S)__(?!\w))"
-    r"|(?P<s>~~(?=\S)(?P<s_text>.+?)(?<=\S)~~)"
-    r"|(?P<i>(?<![*\\])\*(?=[^\s*])(?P<i_text>[^*\n]+?)(?<=[^\s*])\*(?!\*))"
-    r"|(?P<e>(?<![\w\\])_(?=[^\s_])(?P<e_text>[^_\n]+?)(?<=[^\s_])_(?!\w))",
+    rf"(?P<bi>\*\*\*(?=\S)(?P<bi_text>.{_INLINE_REPEAT})(?<=\S)\*\*\*)"
+    rf"|(?P<b>\*\*(?=\S)(?P<b_text>.{_INLINE_REPEAT})(?<=\S)\*\*)"
+    rf"|(?P<u>(?<![\w\\])__(?=\S)(?P<u_text>.{_INLINE_REPEAT})(?<=\S)__(?!\w))"
+    rf"|(?P<s>~~(?=\S)(?P<s_text>.{_INLINE_REPEAT})(?<=\S)~~)"
+    rf"|(?P<i>(?<![*\\])\*(?=[^\s*])(?P<i_text>[^*\n]{_INLINE_REPEAT})(?<=[^\s*])\*(?!\*))"
+    rf"|(?P<e>(?<![\w\\])_(?=[^\s_])(?P<e_text>[^_\n]{_INLINE_REPEAT})(?<=[^\s_])_(?!\w))",
     re.S,
 )
-_LINK = re.compile(r"(!?)\[([^\]\n]*)\]\(\s*<?([^)\s>]*)>?(?:\s+\"[^\"]*\")?\s*\)")
-_AUTOLINK = re.compile(r"<((?:https?|mailto|ftp):[^>\s]+)>")
+_LINK_START = re.compile(r"!?\[")
+_LINK = re.compile(r"(!?)\[([^\]\n]*)\]\(\s*(?!\s)<?([^)\s>]*)(?![^)\s>])"
+                   r">?(?:\s+(?!\s)\"[^\"]*\")?\s*\)")
+_AUTOLINK = re.compile(rf"<((?:https?|mailto|ftp):[^>\s]{{1,{MAX_INLINE_MARKUP_CHARS}}})>")
 _BREAK_TAG = re.compile(r"<br\s*/?>", re.I)
 _MARK = re.compile(_MARK_OPEN + r"(\d+)" + _MARK_CLOSE)
 _ENTITY = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,15}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,6});")
@@ -2169,7 +2175,7 @@ def _protect(text: str, markdown: bool) -> tuple[str, list[_Span]]:
             following = text[index + 1]
             if following in "([":
                 closing = "\\)" if following == "(" else "\\]"
-                end = text.find(closing, index + 2)
+                end = text.find(closing, index + 2, index + _MAX_INLINE_MATH)
                 if end != -1 and text[index + 2:end].strip():
                     mark(_Span("math" if following == "(" else "display", text[index + 2:end].strip()))
                     index = end + 2
@@ -2189,13 +2195,14 @@ def _protect(text: str, markdown: bool) -> tuple[str, list[_Span]]:
             while index + run < length and text[index + run] == "`":
                 run += 1
             fence = "`" * run
-            end = text.find(fence, index + run)
+            stop = index + run + MAX_INLINE_MARKUP_CHARS
+            end = text.find(fence, index + run, stop)
             while end != -1 and text[end + run:end + run + 1] == "`":
                 # A longer run of backticks does not close this span.
                 skip = end
                 while skip < length and text[skip] == "`":
                     skip += 1
-                end = text.find(fence, skip)
+                end = text.find(fence, skip, stop)
             if end == -1:
                 out.append(fence)
                 index += run
@@ -2261,6 +2268,20 @@ def _link_text(match: "re.Match[str]") -> str:
     return label or target
 
 
+def _replace_links(text: str) -> str:
+    pieces = []
+    end = 0
+    for start in _LINK_START.finditer(text):
+        if start.start() < end:
+            continue
+        match = _LINK.match(text, start.start(), start.end() + MAX_INLINE_MARKUP_CHARS)
+        if match:
+            pieces.extend((text[end:start.start()], _link_text(match)))
+            end = match.end()
+    pieces.append(text[end:])
+    return "".join(pieces)
+
+
 def _emphasis(text: str, style: _Style, out: list[tuple[str, _Style]], depth: int = 0) -> None:
     position = 0
     while position < len(text):
@@ -2288,7 +2309,7 @@ def _parse_inline(text: str, markdown: bool = True, style: _Style = _Style()) ->
     protected, spans = _protect(text, markdown)
     pieces: list[tuple[str, _Style]] = []
     if markdown:
-        protected = _LINK.sub(_link_text, protected)
+        protected = _replace_links(protected)
         protected = _ENTITY.sub(lambda match: _clean(html.unescape(match.group(0))), protected)
         _emphasis(protected, style, pieces)
     else:
@@ -2634,12 +2655,15 @@ class _Canvas:
 # Markdown blocks
 # ==========================================================================
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})\s*([^`]*)$")
+_FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)|~{3,}(?!~))[^`]*$")
 _HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
 _RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 _QUOTE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
 _ITEM = re.compile(r"^([ \t]*)(?:([-*+•])|(\d{1,9})([.)]))(?:[ \t]+(.*)|[ \t]*)$")
-_TABLE_RULE = re.compile(r"^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
+_TABLE_RULE = re.compile(
+    r"^ {0,3}\|?[ \t]*(?![ \t]):?-+:?[ \t]*(?![ \t])"
+    r"(?:\|[ \t]*(?![ \t]):?-+:?[ \t]*(?![ \t]))*(?:\|[ \t]*)?$"
+)
 _SETEXT = re.compile(r"^ {0,3}={3,}[ \t]*$")
 _MATH_OPEN = re.compile(r"^ {0,3}(\$\$|\\\[)")
 _ENVIRONMENT_OPEN = re.compile(r"^ {0,3}\\begin\{([A-Za-z*]+)\}")
@@ -2727,7 +2751,7 @@ def _parse_blocks(lines: Sequence[str], depth: int = 0) -> list[_Block]:
             index += 1
             while index < count:
                 closing = lines[index].strip()
-                if closing.startswith(marker[0] * len(marker)) and not closing.strip(marker[0]):
+                if len(closing) >= len(marker) and not closing.strip(marker[0]):
                     index += 1
                     break
                 body.append(lines[index][min(indent, _indent(lines[index])):])
@@ -3221,6 +3245,9 @@ class _Layout:
     def table(self, block: _Block, x: int, width: int) -> None:
         cfg = self.cfg
         columns = max([len(block.header)] + [len(row) for row in block.rows])
+        if columns * (1 + len(block.rows)) > MAX_TABLE_CELLS:
+            self.records(block.header, block.rows, x, width)
+            return
         header = list(block.header) + [""] * (columns - len(block.header))
         rows = [list(row) + [""] * (columns - len(row)) for row in block.rows]
         alignments = list(block.alignments) + ["l"] * (columns - len(block.alignments))
@@ -3321,6 +3348,8 @@ class _Layout:
                 self.canvas.rectangle(x, self.y, x + width, self.y + 1, GRAY_RULE)
                 self.skip(3)
             for column, cell in enumerate(row):
+                if self.full:
+                    break
                 if not cell.strip() and column >= len(header):
                     continue
                 name = header[column].strip() if column < len(header) else ""
@@ -3434,10 +3463,17 @@ def _render_plain(text: str, cfg: RenderConfig) -> Image.Image:
 def render_markdown(text: str, cfg: Optional[RenderConfig] = None) -> Image.Image:
     """Render an assistant answer (Markdown with LaTeX math) to a mode "L" image."""
 
+    text = text if isinstance(text, str) else ""
+    truncated = len(text) > MAX_MARKDOWN_CHARS
+    text = text[:MAX_MARKDOWN_CHARS]
+
     def render(safe: RenderConfig) -> Image.Image:
         layout = _Layout(safe)
         lines = [line.expandtabs(4) for line in _clean(text).split("\n")]
-        layout.blocks(_parse_blocks(lines), safe.margin, safe.width - 2 * safe.margin)
+        blocks = _parse_blocks(lines)
+        if truncated:
+            blocks.append(_Block("paragraph", text=TRUNCATED_NOTE))
+        layout.blocks(blocks, safe.margin, safe.width - 2 * safe.margin)
         return layout.finish()
 
     return _guarded(render, text, cfg)

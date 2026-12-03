@@ -19,6 +19,7 @@ from dataclasses import dataclass, field, asdict
 from datetime import datetime
 import fnmatch
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -35,6 +36,11 @@ if str(ROOT) not in sys.path:
 
 from bridge.control import call as control_call  # noqa: E402
 from bridge.hostconfig import default_home  # noqa: E402
+from bridge.localfiles import (BAD_FILE_ERRORS, MAX_ENV_BYTES, MAX_SETTINGS_BYTES,  # noqa: E402
+                               read_bytes, read_object, read_web_settings, warn_bad_file)
+
+log = logging.getLogger(__name__)
+APP_BOOLEAN_SETTINGS = ("start_bridge_on_open", "tray_hint_shown")
 
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 START_TIMEOUT = 60.0
@@ -189,9 +195,14 @@ class AppCore:
 
     def tracked_child(self) -> Optional[dict]:
         try:
-            child = json.loads(self.child_path.read_text(encoding="utf-8"))
-            pid, created = int(child["pid"]), int(child["created"])
-        except (OSError, ValueError, KeyError, TypeError):
+            child = read_object(self.child_path, MAX_SETTINGS_BYTES)
+            pid, created = child.get("pid"), child.get("created")
+            if type(pid) is not int or pid <= 0 or type(created) is not int or created < 0:
+                raise ValueError("invalid bridge process record")
+        except FileNotFoundError:
+            return None
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.child_path)
             return None
         if self.winapi.process_alive(pid, created):
             return child
@@ -374,12 +385,15 @@ class AppCore:
             raise ValueError(f"unexpected value for {key}: {value!r}")
         path = self.env_path
         try:
-            with path.open(encoding="utf-8", newline="") as stream:
-                lines = [line.removesuffix("\r") for line in stream.read().split("\n")]
+            data = read_bytes(path, MAX_ENV_BYTES).decode("utf-8")
+            lines = [line.removesuffix("\r") for line in data.split("\n")]
             if lines and not lines[-1]:
                 lines.pop()
         except FileNotFoundError:
             lines = []
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, path)
+            raise UserError("Couldn't read the env file.") from None
         pattern = re.compile(r"^\s*(?:export\s+)?" + re.escape(key) + r"=")
         kept = [line for line in lines if not pattern.match(line)]
         if value is not None:
@@ -392,22 +406,14 @@ class AppCore:
     # ----- bridge settings.json (menu 7 on the calculator writes the same key) ----
 
     def web_enabled(self) -> bool:
-        try:
-            raw = json.loads((self.home / "settings.json").read_text(encoding="utf-8"))
-            return bool(raw.get("web", True)) if isinstance(raw, dict) else True
-        except (OSError, ValueError):
-            return True
+        return read_web_settings(self.home / "settings.json", log).get("web", True) is True
 
     def set_web(self, enabled: bool) -> None:
         """Only while the bridge is stopped: a running bridge keeps its own copy."""
         if self.control_status().get("ok") or self.tracked_child():
             raise UserError("Stop the bridge first, or use menu 7 on the calculator.")
         path = self.home / "settings.json"
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-            settings = raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError):
-            settings = {}
+        settings = read_web_settings(path, log)
         settings["web"] = bool(enabled)
         self.home.mkdir(parents=True, exist_ok=True)
         temporary = self.home / ".settings.json.tmp"
@@ -422,9 +428,16 @@ class AppCore:
 
     def app_settings(self) -> dict:
         try:
-            raw = json.loads(self.app_settings_path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else {}
-        except (OSError, ValueError):
+            settings = read_object(self.app_settings_path, MAX_SETTINGS_BYTES)
+            for key in APP_BOOLEAN_SETTINGS:
+                if key in settings and type(settings[key]) is not bool:
+                    warn_bad_file(log, self.app_settings_path)
+                    settings.pop(key)
+            return settings
+        except FileNotFoundError:
+            return {}
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.app_settings_path)
             return {}
 
     def set_app_setting(self, key: str, value) -> None:

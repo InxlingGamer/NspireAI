@@ -25,7 +25,6 @@ entries are skipped with a warning; loading never raises.
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -50,8 +49,10 @@ _ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 
 try:
     from .hostconfig import default_home
+    from .localfiles import BAD_FILE_ERRORS, MAX_SETTINGS_BYTES, read_object, warn_bad_file
 except ImportError:  # direct scripts supported by the existing tools
     from hostconfig import default_home
+    from localfiles import BAD_FILE_ERRORS, MAX_SETTINGS_BYTES, read_object, warn_bad_file
 
 
 def _is_printable_ascii(text: str) -> bool:
@@ -169,14 +170,13 @@ class CommandSet:
 
     def _merge_file(self, path: Path, required: bool) -> None:
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+            data = read_object(path, MAX_SETTINGS_BYTES)
         except FileNotFoundError:
             if required:
                 log.warning("command file %s does not exist", path)
             return
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            log.warning("skipping unreadable command file %s: %s", path, exc)
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, path)
             return
         try:
             self.merge(data, source=str(path))

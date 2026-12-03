@@ -41,8 +41,4 @@ for (const version of new Set([versions.PySide6, versions.shiboken6])) {
 const qtRoot = `https://download.qt.io/official_releases/qt/${versions.Qt.split('.').slice(0, 2).join('.')}/${versions.Qt}/`;
 results.push(await archive('Qt', versions.Qt, [qtRoot + 'src/', qtRoot + 'single/'],
   new RegExp(`^qt-everywhere-src-${escaped(versions.Qt)}\\.tar\\.xz$`)));
-const releaseSource = `https://github.com/InxlingGamer/NspireAI/tree/v${versions.NspireAI}`;
-const releaseResponse = await fetch(releaseSource, {signal: AbortSignal.timeout(60000)});
-results.push({component: 'NspireAI', version: versions.NspireAI, url: releaseSource,
-  evidence: releaseSource, httpStatus: releaseResponse.status});
 console.log(JSON.stringify(results, null, 2));

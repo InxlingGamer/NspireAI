@@ -1,7 +1,6 @@
 """Cached context pack text sent with every question in a bound chat."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
@@ -12,11 +11,13 @@ from pathlib import Path
 from typing import Optional
 
 from . import wordcomplete
+from .localfiles import BAD_FILE_ERRORS, MAX_CACHE_BYTES, read_object, warn_bad_file
+from .wordcomplete import MAX_CONTEXT_FILE_BYTES
 
 log = logging.getLogger(__name__)
-CACHE_VERSION = 2
-MAX_CONTEXT_FILE_BYTES = 100_000_000
+CACHE_VERSION = 3
 DEFAULT_MAX_CHARS = 240_000
+EXTRACTION_MULTIPLIER = 2
 CUT_NOTE = ("\n[The context pack material was cut here: the pack is larger than the "
             "NSPIREAI_PACK_MAX_CHARS limit.]")
 
@@ -88,14 +89,16 @@ class ContextPacks:
 
     def _read_cache(self) -> tuple[dict, bool]:
         try:
-            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            if (isinstance(raw, dict) and raw.get("version") == CACHE_VERSION
-                    and isinstance(raw.get("files"), dict)):
-                return raw["files"], False
+            raw = read_object(self.cache_path, MAX_CACHE_BYTES)
+            files = raw.get("files")
+            if not isinstance(files, dict):
+                raise ValueError("invalid context file cache")
+            if raw.get("version") == CACHE_VERSION:
+                return files, False
         except FileNotFoundError:
             return {}, False
-        except (OSError, ValueError):
-            pass
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.cache_path)
         return {}, True
 
     def _scan(self) -> list[tuple[Pack, str]]:
@@ -105,11 +108,21 @@ class ContextPacks:
         seen: dict[str, dict] = {}
         formatted: dict[tuple, tuple[str, bool]] = {}
         result = []
+        try:
+            root = self.context_dir.resolve()
+        except (OSError, RuntimeError):
+            return result
         folders = sorted((p for p in self.context_dir.iterdir()
                           if p.is_dir() and not p.name.startswith(".")),
                          key=lambda p: (p.name.casefold(), p.name)) \
             if self.context_dir.is_dir() else []
         for folder in folders:
+            try:
+                if not folder.resolve().is_relative_to(root):
+                    self._warn_skip(folder.name, folder.name, "outside the context folder")
+                    continue
+            except (OSError, RuntimeError):
+                continue
             paths = sorted((p for p in folder.rglob("*")
                             if p.is_file() and p.suffix.lower() in wordcomplete.CONTEXT_SUFFIXES),
                            key=lambda p: (p.relative_to(folder).as_posix().casefold(),
@@ -118,42 +131,67 @@ class ContextPacks:
                 continue
             files = []
             signature = []
+            remaining = self.max_chars * EXTRACTION_MULTIPLIER
+            cut = False
             for path in paths:
                 relative = path.relative_to(folder).as_posix()
                 key = f"{folder.name}/{relative}"
                 try:
-                    if not path.resolve().is_relative_to(folder.resolve()):
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(root) or not resolved.is_relative_to(folder.resolve()):
                         self._warn_skip(key, relative, "outside the pack folder")
                         continue
-                    stat = path.stat()
-                except OSError as exc:
+                    stat = resolved.stat()
+                except (OSError, RuntimeError) as exc:
                     log.warning("cannot read context pack file %s: %s", key, exc)
                     continue
                 if stat.st_size > MAX_CONTEXT_FILE_BYTES:
                     self._warn_skip(key, relative, "larger than 100 MB")
                     continue
+                if remaining <= 0:
+                    cut = True
+                    break
+                target = resolved.relative_to(root).as_posix()
                 entry = self._files.get(key)
-                if not (isinstance(entry, dict) and entry.get("m") == stat.st_mtime_ns
+                pages = entry.get("pages") if isinstance(entry, dict) else None
+                valid = (isinstance(pages, list) and len(pages) <= wordcomplete.MAX_CONTEXT_PDF_PAGES
+                         and all(isinstance(page, str) for page in pages)
+                         and type(entry.get("budget")) is int
+                         and type(entry.get("cut")) is bool)
+                if entry is not None and not valid:
+                    warn_bad_file(log, self.cache_path)
+                if not (valid and entry.get("m") == stat.st_mtime_ns
                         and entry.get("s") == stat.st_size
-                        and isinstance(entry.get("pages"), list)
-                        and all(isinstance(p, str) for p in entry["pages"])):
+                        and entry.get("path") == target and sum(map(len, pages)) <= remaining
+                        and (not entry["cut"] or entry.get("budget") == remaining)):
                     try:
-                        pages = wordcomplete.extract_pages(path)
+                        pages = wordcomplete.extract_pages(resolved, max_chars=remaining + 1)
                     except Exception as exc:  # one damaged file must not hide the context pack
                         log.warning("cannot read context pack file %s (%s)", relative, type(exc).__name__)
                         pages = []
-                    entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "pages": pages}
+                    keep = remaining
+                    kept = []
+                    for page in pages:
+                        if keep <= 0:
+                            break
+                        kept.append(page[:keep])
+                        keep -= len(kept[-1])
+                    entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target,
+                             "pages": kept, "cut": sum(map(len, pages)) > remaining,
+                             "budget": remaining}
                     changed = True
                 seen[key] = entry
                 files.append(relative)
-                signature.append((key, entry["m"], entry["s"]))
+                remaining -= sum(map(len, entry["pages"]))
+                cut |= entry["cut"]
+                signature.append((key, target, entry["m"], entry["s"], entry["budget"], entry["cut"]))
             if not files:
                 continue
-            stamp = tuple(signature)
+            stamp = (cut, tuple(signature))
             if stamp in self._formatted:
                 text, truncated = self._formatted[stamp]
             else:
-                text, truncated = self._format(folder.name, files, seen)
+                text, truncated = self._format(folder.name, files, seen, cut)
             formatted[stamp] = (text, truncated)
             result.append((Pack(folder.name, folder, files, len(text), truncated), text))
         if changed or set(seen) != set(self._files):
@@ -170,7 +208,7 @@ class ContextPacks:
             log.warning("skipping context pack file %s: %s", relative, reason)
             self._skipped.add((key, reason))
 
-    def _format(self, name: str, files: list[str], entries: dict) -> tuple[str, bool]:
+    def _format(self, name: str, files: list[str], entries: dict, cut: bool = False) -> tuple[str, bool]:
         sections = []
         for relative in files:
             pages = entries[f"{name}/{relative}"]["pages"]
@@ -194,4 +232,6 @@ class ContextPacks:
             if (name, size) not in self._warned:
                 log.warning("context pack %s has %d characters; cut to limit %d", name, size, self.max_chars)
                 self._warned.add((name, size))
-        return text, truncated
+        elif cut:
+            text += CUT_NOTE
+        return text, truncated or cut

@@ -3,13 +3,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 import time
 from contextlib import contextmanager
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
 from .chatgpt_auth import ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, HTTP, RESOURCE, Reply, log_error
+from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 
 USAGE_LIMIT_PAUSE_SECONDS = 60
+MAX_SSE_EVENT_BYTES = 1024 * 1024
+_LINE_BREAK = re.compile(rb"[\r\n]")
 
 
 class InferenceHTTP(HTTP):
@@ -31,12 +36,21 @@ class InferenceHTTP(HTTP):
             try:
                 with self.client.stream("POST", RESOURCE + "/responses", json=body,
                         headers={"Authorization": "Bearer " + token,
-                                 "Content-Type": "application/json"}) as response:
+                                 "Content-Type": "application/json",
+                                 "Accept-Encoding": "identity"}) as response:
                     if response.status_code != 200:
-                        response.read()
-                        yield response, ()
+                        raw = bytearray()
+                        for chunk in response.iter_bytes():
+                            if len(raw) + len(chunk) > MAX_SSE_EVENT_BYTES:
+                                break
+                            raw.extend(chunk)
+                        try:
+                            payload = json.loads(raw)
+                        except (ValueError, TypeError, RecursionError):
+                            payload = {}
+                        yield Reply(response.status_code, payload, response.headers), ()
                     else:
-                        yield response, sse_events(response.iter_lines())
+                        yield response, sse_events(sse_lines(response.iter_bytes()))
             except ChatGPTError:
                 raise
             except Exception:
@@ -48,7 +62,7 @@ class InferenceHTTP(HTTP):
                         timeout=self.timeout) as client:
                 try:
                     with client.responses.with_streaming_response.create(**body) as response:
-                        yield response, sse_events(response.iter_lines())
+                        yield response, sse_events(sse_lines(response.iter_bytes()))
                 except APIStatusError as exc:
                     try:
                         payload = exc.response.json()
@@ -62,20 +76,54 @@ class InferenceHTTP(HTTP):
                     raise ChatGPTError("ChatGPT stream interrupted; try again later.") from None
 
 
+def sse_lines(chunks):
+    """Split raw chunks without buffering an unlimited unterminated line."""
+    pending = bytearray()
+    after_cr = False
+    for chunk in chunks:
+        start = 0
+        for delimiter in _LINE_BREAK.finditer(chunk):
+            end = delimiter.start()
+            if after_cr and end == start and chunk[end] == 10:
+                after_cr = False
+                start = end + 1
+                continue
+            if len(pending) + end - start > MAX_SSE_EVENT_BYTES:
+                raise ChatGPTError("ChatGPT stream event was too large.")
+            pending.extend(memoryview(chunk)[start:end])
+            yield bytes(pending)
+            pending.clear()
+            after_cr = chunk[end] == 13
+            start = end + 1
+        if start < len(chunk):
+            after_cr = False
+            if len(pending) + len(chunk) - start > MAX_SSE_EVENT_BYTES:
+                raise ChatGPTError("ChatGPT stream event was too large.")
+            pending.extend(memoryview(chunk)[start:])
+
+
 def sse_events(lines):
     """An SSE event ends at a blank line; comments and unrelated fields are ignored."""
     data = []
+    size = 0
     for line in lines:
+        size += len(line if isinstance(line, bytes) else line.encode("utf-8")) + 1
+        if size > MAX_SSE_EVENT_BYTES:
+            raise ChatGPTError("ChatGPT stream event was too large.")
         if isinstance(line, bytes):
             line = line.decode("utf-8")
         if line == "":
+            size = 0
             if data:
                 raw = "\n".join(data)
                 data = []
                 if raw != "[DONE]":
                     try:
-                        yield json.loads(raw)
-                    except ValueError:
+                        event = json.loads(raw)
+                        if not isinstance(event, dict):
+                            raise ValueError("expected an event object")
+                        yield event
+                    except (ValueError, TypeError, RecursionError):
                         raise ChatGPTError("ChatGPT returned an invalid stream.") from None
         elif line.startswith("data:"):
             data.append(line[5:].lstrip(" "))
@@ -104,6 +152,7 @@ class ChatGPTPlanBackend:
         self.clock, self.wall_clock = clock, wall_clock
         self.usage_limit_at = None
         self._usage_limit_until = None
+        self._answer_lock = threading.Lock()
 
     def _check_usage_limit(self):
         if self._usage_limit_until is not None and self.clock() < self._usage_limit_until:
@@ -183,10 +232,12 @@ class ChatGPTPlanBackend:
             self._models = self._get_models(record)
         return list(self._models)
 
-    def _request(self, body):
+    def _request(self, body, budget=None):
         self._check_usage_limit()
+        budget = budget or AnswerBudget(self.clock)
         refreshed, retries, dropped = False, 0, False
         while True:
+            budget.check()
             record = self._credentials()
             with self.http.stream(body, record["access_token"]) as (response, events):
                 status = response.status_code
@@ -196,14 +247,27 @@ class ChatGPTPlanBackend:
                     chunks, output = [], []
                     error = None
                     for event in events:
+                        budget.check()
                         kind = event.get("type")
                         if kind == "response.output_text.delta":
                             delta = event.get("delta", "")
-                            chunks.append(delta)
+                            if not isinstance(delta, str):
+                                raise ChatGPTError("ChatGPT returned an invalid stream.")
+                            if not delta:
+                                continue
+                            chunks.append(budget.add(delta))
                             if self.on_delta is not None:
                                 self.on_delta(delta)
                         elif kind == "response.completed":
                             output = event.get("response", {}).get("output", [])
+                            # The terminal event repeats the streamed answer.
+                            # Check its size independently without charging it twice.
+                            size = sum(len(part.get("text", "")) for item in output
+                                       if item.get("type") == "message"
+                                       for part in item.get("content", [])
+                                       if part.get("type") == "output_text")
+                            if size > MAX_ANSWER_CHARS:
+                                raise ChatGPTError("ChatGPT answer was too long")
                             return "".join(chunks), output
                         elif kind in ("response.failed", "response.incomplete", "error"):
                             payload = event.get("response", event)
@@ -242,7 +306,12 @@ class ChatGPTPlanBackend:
             raise ChatGPTError(self._message(status, error))
 
     def complete(self, messages, effort=None, tools=None, progress=None):
+        budget = AnswerBudget(self.clock)
+        return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
+
+    def _complete(self, messages, effort, tools, progress, budget):
         models = self.list_models()
+        budget.check()
         if not models:
             raise ChatGPTError("No ChatGPT plan models are available for this account.")
         selected = os.environ.get("CHATGPT_MODEL") or read_env_file(env_file_path()).get("CHATGPT_MODEL")
@@ -261,32 +330,26 @@ class ChatGPTPlanBackend:
         if effort in ("low", "high", "max") and self.model not in self._no_reasoning:
             body["reasoning"] = {"effort": "low" if effort == "low" else "high"}
         if tools is not None:
-            from .webtools import tool_specs
+            from .webtools import prepare_tool_batch, tool_result, tool_specs
             body["tools"] = [dict(type="function", **spec["function"]) for spec in tool_specs()]
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             if tools is not None and round_number == MAX_TOOL_ROUNDS:
                 body["tool_choice"] = "none"
-            answer, output = self._request(body)
-            calls = [item for item in output if item.get("type") == "function_call"]
-            if not calls:
+            answer, output = self._request(body, budget)
+            if not any(item.get("type") == "function_call" for item in output):
                 self.usage_limit_at = self._usage_limit_until = None
                 return answer.strip()
             if tools is None or round_number == MAX_TOOL_ROUNDS:
                 raise ChatGPTError("ChatGPT exceeded the web tool limit.")
             # With store:false nothing is kept server-side, so output items
             # (reasoning, ids) cannot be referenced again; resend the calls only.
-            body["input"].extend(dict(type="function_call", call_id=call["call_id"],
-                                      name=call["name"], arguments=call.get("arguments") or "{}")
-                                 for call in calls)
-            for call in calls:
-                name, arguments = call["name"], call.get("arguments") or "{}"
-                if progress is not None:
-                    try:
-                        progress(tools.describe(name, arguments))
-                    except Exception:
-                        pass
-                body["input"].append(dict(type="function_call_output", call_id=call["call_id"],
-                                          output=tools.call(name, arguments)))
+            batch = prepare_tool_batch((item["call_id"], item["name"], item.get("arguments"))
+                                       for item in output if item.get("type") == "function_call")
+            body["input"].extend(dict(type="function_call", call_id=call_id, name=name, arguments=arguments)
+                                 for call_id, name, arguments, _ in batch)
+            for call_id, name, arguments, error in batch:
+                body["input"].append(dict(type="function_call_output", call_id=call_id,
+                                          output=tool_result(tools, name, arguments, error, progress, budget)))
         raise ChatGPTError("ChatGPT exceeded the web tool limit.")
 
     def answer(self, prompt, effort=None):

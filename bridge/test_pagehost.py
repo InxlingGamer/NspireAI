@@ -10,7 +10,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from bridge import imagecodec
 from bridge.bridge import EchoBackend
@@ -130,6 +130,61 @@ class HelperTests(unittest.TestCase):
 
 
 class PageHostTests(unittest.TestCase):
+    def test_queued_question_keeps_origin_history_and_pack_across_menu_switch(self):
+        from bridge.navnet_bridge import OP_ACTION, OP_REQUEST
+        from bridge.test_navnet_bridge import PageDispatchTests, make_bridge
+
+        host = self.host
+        original = host.store.create(pack="Course")
+        host.store.append(original.id, "user", "Earlier question")
+        host.store.append(original.id, "assistant", "Original history")
+        other = host.store.create()
+        host.store.append(other.id, "assistant", "Other history")
+        host.store.select(original.id)
+        bridge, _, _ = make_bridge()
+        bridge.page_conversation = bridge.conversation_id = 7
+        bridge.page_host = host
+        bridge._page_host = Mock(return_value=host)
+        bridge.executor = PageDispatchTests.Inline()
+        bridge.ui_executor = PageDispatchTests.Inline()
+        with patch.object(host.packs, "text", return_value="Course material"), \
+                patch.object(host, "_complete", return_value="Saved answer") as complete:
+            bridge.handle(OP_REQUEST, 41, 7, b"Queued question")
+            bridge.handle(OP_ACTION, 42, 7, f"session.select {other.id}".encode())
+            bridge.ui_executor.run()
+            self.assertEqual(host.store.active().id, other.id)
+            self.sent.clear()
+            bridge.executor.run()
+        messages = complete.call_args.args[0]
+        self.assertIn("Course material", messages[-4]["content"])
+        self.assertEqual([m["content"] for m in messages[-2:]], ["Original history", "Queued question"])
+        self.assertEqual(host.store.get(other.id).messages[-1]["content"], "Other history")
+        self.assertEqual(host.store.get(original.id).messages[-1]["content"], "Saved answer")
+
+    def test_cancel_during_model_call_blocks_answer_save_and_send(self):
+        from bridge.navnet_bridge import OP_CANCEL, OP_REQUEST
+        from bridge.test_navnet_bridge import PageDispatchTests, make_bridge
+
+        host = self.host
+        bridge, _, _ = make_bridge()
+        bridge.page_conversation = bridge.conversation_id = 7
+        bridge.page_host = host
+        bridge._page_host = Mock(return_value=host)
+        bridge.executor = PageDispatchTests.Inline()
+        bridge.ui_executor = PageDispatchTests.Inline()
+
+        def cancel(*_args):
+            self.sent.clear()
+            bridge.handle(OP_CANCEL, 41, 7, b"")
+            return "Canceled answer"
+
+        with patch.object(host, "_complete", side_effect=cancel):
+            bridge.handle(OP_REQUEST, 41, 7, b"Question")
+            bridge.ui_executor.run()
+            bridge.executor.run()
+        self.assertEqual([m["role"] for m in host.store.active().messages], ["user"])
+        self.assertEqual(self.sent, [])
+
     def test_context_refresh_exception_logs_omit_file_contents(self):
         self.host.words = Mock(ready=True)
         self.host.words.refresh.side_effect = ValueError("private file contents")
@@ -409,7 +464,7 @@ class PageHostTests(unittest.TestCase):
         self.host.store.create(pack="Physics")
         with patch.object(self.host, "send_info") as info:
             self.host.on_request(1, b"question")
-        info.assert_called_once_with("Context pack Physics is not on this PC; answering without it.")
+        info.assert_called_once_with("Context pack Physics is not on this PC; answering without it.", live=ANY)
         answer = self.host.store.active().messages[-1]["content"]
         self.assertEqual(answer, "Echo (turn 1, think default): question")
 
@@ -418,7 +473,7 @@ class PageHostTests(unittest.TestCase):
         self.host.store.create(pack="Physics")
         with patch.object(self.host, "send_info") as info:
             self.host.on_request(1, b"question")
-        info.assert_called_once_with("Context pack Physics has no readable text; answering without it.")
+        info.assert_called_once_with("Context pack Physics has no readable text; answering without it.", live=ANY)
         self.assertEqual(self.host.store.active().messages[-1]["content"],
                          "Echo (turn 1, think default): question")
 

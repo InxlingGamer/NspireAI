@@ -45,6 +45,7 @@ import argparse
 import base64
 import codecs
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -64,6 +65,11 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Callable, Optional, Union
 
+try:
+    from .deadlines import DeadlineReader, remaining, run_with_timeout
+except ImportError:  # direct scripts
+    from deadlines import DeadlineReader, remaining, run_with_timeout
+
 log = logging.getLogger(__name__)
 
 USER_AGENT = (
@@ -76,6 +82,9 @@ DEFAULT_MAX_CHARS = 6000
 MAX_BODY_BYTES = 1_500_000
 MAX_REDIRECTS = 5
 MAX_TOOL_CALLS = 8
+MAX_TOOL_CALLS_PER_ROUND = 8
+MAX_TOOL_RESULTS_PER_ROUND = 64
+MAX_TOOL_ARGUMENT_BYTES = 8 * 1024
 MAX_CONNECT_ATTEMPTS = 3
 MAX_URL_CHARS = 2000
 MAX_QUERY_CHARS = 300
@@ -449,8 +458,8 @@ def urls_in_text(text: str) -> list[str]:
 # Bodies: decompression, character sets, HTML to text
 # --------------------------------------------------------------------------
 
-_HEADER_CHARSET = re.compile(r"charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
-_META_CHARSET = re.compile(rb"<meta[^>]{0,300}?charset\s*=\s*[\"']?\s*([A-Za-z0-9_.:-]+)", re.IGNORECASE)
+_HEADER_CHARSET = re.compile(r"charset\s*=\s*(?:[\"']\s*)?([A-Za-z0-9_.:-]+)", re.IGNORECASE)
+_META_CHARSET = re.compile(rb"<meta[^>]{0,300}?charset\s*=\s*(?:[\"']\s*)?([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 _XML_ENCODING = re.compile(rb"<\?xml[^>]{0,100}?encoding\s*=\s*[\"']([A-Za-z0-9_.:-]+)", re.IGNORECASE)
 _BOMS = ((codecs.BOM_UTF8, "utf-8-sig"), (codecs.BOM_UTF16_LE, "utf-16"), (codecs.BOM_UTF16_BE, "utf-16"))
 # Browsers read these labels as their superset.
@@ -745,19 +754,36 @@ def tls_context() -> ssl.SSLContext:
         return _tls_context
 
 
+class _DeadlineSocket:
+    def __init__(self, sock, deadline):
+        self.sock, self.deadline = sock, deadline
+
+    def makefile(self, _mode):
+        return io.BufferedReader(DeadlineReader(self.sock, self.deadline, time.monotonic))
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Speaks to ``host`` but connects to the address that was checked."""
 
     def __init__(self, host: str, port: int, address: str, timeout: float) -> None:
         super().__init__(host, port, timeout=timeout)
         self._address = address
+        self.deadline = time.monotonic() + timeout
+        self.response_class = self._response
+
+    def _response(self, sock, *args, **kwargs):
+        return http.client.HTTPResponse(_DeadlineSocket(sock, self.deadline), *args, **kwargs)
 
     def _open_socket(self) -> socket.socket:
+        sock = socket.socket(socket.AF_INET6 if ":" in self._address else socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock = socket.create_connection((self._address, self.port), self.timeout)
+            sock.settimeout(remaining(self.deadline, time.monotonic))
+            sock.connect((self._address, self.port))
         except (socket.timeout, TimeoutError):
+            sock.close()
             raise _ConnectError(f"connecting to {self.host} timed out") from None
         except OSError as exc:
+            sock.close()
             raise _ConnectError(f"could not connect to {self.host}: {_short_error(exc)}") from None
         try:
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -767,6 +793,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         self.sock = self._open_socket()
+        self.sock.settimeout(remaining(self.deadline, time.monotonic))
 
 
 class _PinnedHTTPSConnection(_PinnedHTTPConnection):
@@ -779,7 +806,9 @@ class _PinnedHTTPSConnection(_PinnedHTTPConnection):
     def connect(self) -> None:
         sock = self._open_socket()
         try:
+            sock.settimeout(remaining(self.deadline, time.monotonic))
             self.sock = self._tls.wrap_socket(sock, server_hostname=self.host)
+            self.sock.settimeout(remaining(self.deadline, time.monotonic))
         except BaseException:
             sock.close()
             raise
@@ -823,12 +852,14 @@ def _request_headers() -> dict:
     }
 
 
-def default_opener(url: str, ip: str, timeout: float) -> tuple[int, dict[str, str], bytes]:
+def default_opener(url: str, ip: str, timeout: float, *, deadline=None) -> tuple[int, dict[str, str], bytes]:
     """One GET of ``url`` over a connection to ``ip``: ``(status, headers, body)``.
 
     No redirect is followed.  Header names are lower-case and the body is cut
     at ``MAX_BODY_BYTES`` (still compressed when ``content-encoding`` says so).
     """
+    if deadline is None:
+        deadline = time.monotonic() + timeout
     parts = urllib.parse.urlsplit(url)
     scheme = parts.scheme.lower()
     host = parts.hostname or ""
@@ -838,7 +869,7 @@ def default_opener(url: str, ip: str, timeout: float) -> tuple[int, dict[str, st
         connection: _PinnedHTTPConnection = _PinnedHTTPSConnection(host, port, ip, timeout, tls_context())
     else:
         connection = _PinnedHTTPConnection(host, port, ip, timeout)
-    deadline = time.monotonic() + timeout
+    connection.deadline = deadline
     response = None
     try:
         headers = _request_headers()
@@ -847,6 +878,7 @@ def default_opener(url: str, ip: str, timeout: float) -> tuple[int, dict[str, st
         # HTTPConnection can detach its socket in getresponse() for Connection: close.
         sock = connection.sock
         response = connection.getresponse()
+        remaining(deadline, time.monotonic)
         found = {name.lower(): value for name, value in response.getheaders()}
         if not 200 <= response.status < 300:
             return response.status, found, b""
@@ -870,24 +902,16 @@ def default_resolver(host: str, port: int) -> list[str]:
     return addresses
 
 
+MAX_DNS_WORKERS = 4
+_DNS_SLOTS = threading.BoundedSemaphore(MAX_DNS_WORKERS)
+
+
 def _with_timeout(function: Callable, timeout: float, what: str):
     """Run ``function`` in a helper thread; ``socket.getaddrinfo`` has no timeout of its own."""
-    outcome: dict = {}
-
-    def run() -> None:
-        try:
-            outcome["value"] = function()
-        except BaseException as exc:   # handed to the caller below
-            outcome["error"] = exc
-
-    worker = threading.Thread(target=run, name="webtools-resolve", daemon=True)
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise WebError(f"{what} timed out")
-    if "error" in outcome:
-        raise outcome["error"]
-    return outcome.get("value")
+    try:
+        return run_with_timeout(function, timeout, _DNS_SLOTS, "webtools-resolve")
+    except TimeoutError:
+        raise WebError(f"{what} timed out") from None
 
 
 def http_get(url: str, timeout: float) -> str:
@@ -903,7 +927,7 @@ def http_get(url: str, timeout: float) -> str:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise WebError("the page took too long to download")
-    status, headers, body = default_opener(url, addresses[0], remaining)
+    status, headers, body = default_opener(url, addresses[0], remaining, deadline=deadline)
     content_type = headers.get("content-type", "")
     encoding = headers.get("content-encoding", "")
     if status != 200:
@@ -1255,6 +1279,7 @@ class WebTools:
         resolver: Optional[Resolver] = None,
         opener: Optional[Opener] = None,
         provider: str = "auto",
+        clock=None,
     ) -> None:
         self.timeout = float(timeout)
         self.max_results = max(1, int(max_results))
@@ -1269,6 +1294,7 @@ class WebTools:
         self._searcher = searcher
         self._resolver = resolver
         self._opener = opener
+        self._clock = clock or time.monotonic
 
     @classmethod
     def from_env(cls) -> "WebTools":
@@ -1333,9 +1359,10 @@ class WebTools:
 
     def _fetch(self, url: str) -> tuple[str, str]:
         current = str(url)
+        deadline = self._clock() + self.timeout
         for _hop in range(MAX_REDIRECTS + 1):
             target = parse_public_url(current)
-            status, headers, body = self._open(target)
+            status, headers, body = self._open(target, deadline)
             if status in REDIRECT_STATUSES:
                 location = str(headers.get("location") or "").strip()
                 if not location:
@@ -1351,7 +1378,13 @@ class WebTools:
             return target.url, self._to_text(headers, body)
         raise WebError(f"too many redirects (more than {MAX_REDIRECTS})")
 
-    def _addresses(self, target: _Target) -> list[str]:
+    def _time_left(self, deadline: float) -> float:
+        try:
+            return remaining(deadline, self._clock)
+        except TimeoutError:
+            raise WebError("the page took too long to download") from None
+
+    def _addresses(self, target: _Target, deadline: float) -> list[str]:
         """The checked addresses of the host, IPv4 first."""
         if target.literal is not None:
             found = [target.literal]
@@ -1362,7 +1395,7 @@ class WebTools:
                 else:
                     found = _with_timeout(
                         lambda: default_resolver(target.host, target.port),
-                        self.timeout,
+                        self._time_left(deadline),
                         f"looking up {target.host}",
                     )
             except WebError:
@@ -1379,13 +1412,18 @@ class WebTools:
                 raise WebError(f"{target.host} points to a {reason} address and must not be opened")
         return sorted(addresses, key=lambda address: ":" in address)
 
-    def _open(self, target: _Target) -> tuple[int, dict[str, str], bytes]:
-        opener = self._opener or default_opener
-        addresses = self._addresses(target)[:MAX_CONNECT_ATTEMPTS]
+    def _open(self, target: _Target, deadline: float) -> tuple[int, dict[str, str], bytes]:
+        self._time_left(deadline)
+        addresses = self._addresses(target, deadline)[:MAX_CONNECT_ATTEMPTS]
         last_error: Optional[WebError] = None
         for address in addresses:
             try:
-                status, headers, body = opener(target.url, address, self.timeout)
+                seconds = self._time_left(deadline)
+                if self._opener is None:
+                    status, headers, body = default_opener(target.url, address, seconds, deadline=deadline)
+                else:
+                    status, headers, body = self._opener(target.url, address, seconds)
+                self._time_left(deadline)
             except _ConnectError as exc:
                 last_error = exc
                 continue
@@ -1448,20 +1486,69 @@ def _env_number(name: str, default, low, high, kind):
     return value
 
 
+def tool_arguments_too_large(arguments: str) -> bool:
+    return (len(arguments) > MAX_TOOL_ARGUMENT_BYTES
+            or len(arguments.encode("utf-8", "surrogatepass")) > MAX_TOOL_ARGUMENT_BYTES)
+
+
+def prepare_tool_batch(calls):
+    """Preserve call IDs for error replies; strip arguments for rejected calls."""
+    from .chatgpt_auth import ChatGPTError
+
+    batch = []
+    for index, (call_id, name, arguments) in enumerate(calls):
+        if index >= MAX_TOOL_RESULTS_PER_ROUND:
+            raise ChatGPTError("ChatGPT returned too many tool calls")
+        arguments = arguments or "{}"
+        if index >= MAX_TOOL_CALLS_PER_ROUND:
+            error = "error: too many tool calls"
+        elif not isinstance(arguments, str) or tool_arguments_too_large(arguments):
+            error = "error: tool arguments are too large"
+        else:
+            error = None
+        batch.append((call_id, name, "{}" if error else arguments, error))
+    return batch
+
+
+def tool_result(tools, name, arguments, error, progress, budget):
+    budget.check()
+    if error:
+        return error
+    if progress is not None:
+        try:
+            progress(tools.describe(name, arguments))
+        except Exception:
+            pass  # a note that cannot be shown must not cost the answer
+    budget.check()
+    result = tools.call(name, arguments)
+    budget.check()
+    return result
+
+
 def parse_arguments(arguments: object) -> dict:
     """The arguments of a tool call as a dict; raises ``WebError`` when they are not a JSON object."""
     if isinstance(arguments, dict):
+        try:
+            if tool_arguments_too_large(json.dumps(arguments, ensure_ascii=False)):
+                raise WebError("tool arguments are too large")
+        except (ValueError, TypeError, RecursionError):
+            raise WebError("the arguments are not valid JSON") from None
         return arguments
     if arguments is None:
         return {}
     if isinstance(arguments, (bytes, bytearray)):
+        if len(arguments) > MAX_TOOL_ARGUMENT_BYTES:
+            raise WebError("tool arguments are too large")
         arguments = bytes(arguments).decode("utf-8", errors="replace")
-    text = str(arguments).strip()
+    text = str(arguments)
+    if tool_arguments_too_large(text):
+        raise WebError("tool arguments are too large")
+    text = text.strip()
     if not text:
         return {}
     try:
         decoded = json.loads(text)
-    except ValueError:
+    except (ValueError, TypeError, RecursionError):
         raise WebError("the arguments are not valid JSON") from None
     if not isinstance(decoded, dict):
         raise WebError("the arguments must be a JSON object")

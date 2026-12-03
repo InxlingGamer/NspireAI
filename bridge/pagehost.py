@@ -23,6 +23,7 @@ import re
 
 from .bridge import SetupNeeded
 from .contextpacks import ContextPacks, context_instructions
+from .localfiles import read_web_settings
 from .protocol import (
     OP_BLOCK,
     OP_CLEAR,
@@ -32,6 +33,8 @@ from .protocol import (
     OP_RESPONSE,
     OP_SCREEN,
     OP_STATE,
+    PAGE_DUMP_HEIGHT,
+    PAGE_DUMP_WIDTH,
 )
 
 log = logging.getLogger("nspireai.pagehost")
@@ -253,18 +256,23 @@ def png_from_rgb565_runs(payload: bytes) -> tuple[int, int, bytes]:
     """Decode an OP_DUMP payload into PNG bytes (no third-party imports)."""
     import struct
 
-    if len(payload) < 5 or payload[4] != 1:
+    if len(payload) < 5 or payload[4] != 1 or (len(payload) - 5) % 3:
         raise ValueError("unsupported dump format")
     width, height = struct.unpack_from(">HH", payload)
+    if not (1 <= width <= PAGE_DUMP_WIDTH and 1 <= height <= PAGE_DUMP_HEIGHT):
+        raise ValueError("invalid dump dimensions")
+    expected = width * height * 3
     rows = bytearray()
     pixels = bytearray()
     for i in range(5, len(payload) - 2, 3):
         count = payload[i]
+        if len(pixels) + 3 * count > expected:
+            raise ValueError("dump runs exceed screen size")
         v = (payload[i + 1] << 8) | payload[i + 2]
         r, g, b = (v >> 11) & 31, (v >> 5) & 63, v & 31
         rgb = bytes(((r * 255 + 15) // 31, (g * 255 + 31) // 63, (b * 255 + 15) // 31))
         pixels += rgb * count
-    if len(pixels) != width * height * 3:
+    if len(pixels) != expected:
         raise ValueError(f"dump has {len(pixels) // 3} pixels, expected {width * height}")
     for y in range(height):
         rows.append(0)
@@ -337,14 +345,7 @@ class PageHost:
     # ----- settings and internet access ------------------------------------
 
     def _load_settings(self) -> dict:
-        try:
-            raw = json.loads((self.home / "settings.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as exc:
-            log.warning("ignoring unreadable settings.json: %s", exc)
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        return read_web_settings(self.home / "settings.json", log)
 
     def _save_settings(self) -> None:
         try:
@@ -372,7 +373,7 @@ class PageHost:
     @property
     def web_enabled(self) -> bool:
         return (self.web is not None and getattr(self.backend, "supports_tools", False)
-                and bool(getattr(self, "settings", {}).get("web", True)))
+                and getattr(self, "settings", {}).get("web", True) is True)
 
     def set_web(self, enabled: bool) -> None:
         self.settings["web"] = bool(enabled)
@@ -394,7 +395,8 @@ class PageHost:
             title = f"{ascii_label(session.pack, 8, 'context')}: {title}"[:16]
         self._send(OP_STATE, f"s={session.id};t={title};mv={self.menu_version}".encode("ascii"))
 
-    def send_image(self, kind: int, image, block_id: int) -> None:
+    def send_image(self, kind: int, image, block_id: int,
+                   live: Callable[[], bool] = lambda: True) -> None:
         """Send an image as strips; strips after the first join seamlessly."""
         width, height = image.size
         for top in range(0, height, STRIP_ROWS):
@@ -402,10 +404,12 @@ class PageHost:
             payload = bytearray(self.imagecodec.encode_block(kind, strip, block_id, bpp=4))
             if top > 0:
                 payload[7] |= 1  # continuation: no gap above
+            if not live():
+                return
             self._send(OP_BLOCK, bytes(payload))
 
-    def send_info(self, text: str) -> None:
-        self.send_image(KIND_INFO, self.render.render_info(text, self.cfg), 0)
+    def send_info(self, text: str, live: Callable[[], bool] = lambda: True) -> None:
+        self.send_image(KIND_INFO, self.render.render_info(text, self.cfg), 0, live=live)
 
     def send_history(self) -> None:
         session = self.store.active()
@@ -622,9 +626,9 @@ class PageHost:
                     self.send_info("Web search is on." if self.web_enabled
                                    else "Web search is off.")
                 else:
-                    log.warning("unknown page action %r", action)
+                    log.warning("unknown page action")
             except Exception as exc:  # never let a menu action kill the reader
-                log.exception("page action %r failed", action)
+                log.warning("page action failed (%s)", type(exc).__name__)
                 self.send_info(f"action failed: {type(exc).__name__}")
 
     def on_preview(self, request_id: int, payload: bytes) -> None:
@@ -642,16 +646,42 @@ class PageHost:
         payload = self.imagecodec.encode_block(KIND_USER, image, request_id & 0xFFFFFFFF, bpp=4)
         self._send(OP_PREVIEW, payload, request_id)
 
-    def on_request(self, request_id: int, payload: bytes) -> None:
+    def bind_request(self):
+        with self.lock:
+            session = self.store.active()
+            return session.id, session.created, self.page
+
+    def on_request(self, request_id: int, payload: bytes, binding=None,
+                   live: Callable[[], bool] = lambda: True) -> None:
         """Answer one question.  Runs on the bridge's worker thread."""
+        session_id, created, page = self.bind_request() if binding is None else binding
+
+        def current_page() -> bool:
+            return live() and self.page is page
+
+        def visible() -> bool:
+            active = self.store.active()
+            return active.id == session_id and active.created == created and current_page()
+
         tags, text = parse_tags(payload.decode("utf-8", "replace"))
         text = text.strip()
         effort = tags.get("think")
         command = tags.get("cmd") or None
         with self.lock:
-            session = self.store.active()
+            if not current_page():
+                return
+            try:
+                session = self.store.get(session_id)
+            except KeyError:
+                session = None
+            if session is None or session.created != created:
+                if current_page():
+                    self._send(OP_RESPONSE, b"", request_id)
+                return
             label = self.commands.label(command) if command else None
-            self.store.append(session.id, "user", text, think=effort, cmd=label)
+            if not current_page():
+                return
+            self.store.append(session_id, "user", text, think=effort, cmd=label)
             if self.words is not None:
                 try:
                     self.words.learn_text(text)
@@ -660,8 +690,10 @@ class PageHost:
             shown = auto_math(text)
             if label:
                 shown = f"[{label}] {shown}"
-            self.send_image(KIND_USER, self.render.render_user_turn(shown, self.cfg), request_id)
-            messages = self._context(session.id, command, text)
+            if visible():
+                self.send_image(KIND_USER, self.render.render_user_turn(shown, self.cfg),
+                                request_id, live=current_page)
+            messages = self._context(session_id, command, text, visible)
             tools = self.web.session(text) if self.web_enabled else None
         notes = itertools.count()
 
@@ -670,39 +702,51 @@ class PageHost:
             if next(notes) >= MAX_TOOL_NOTES:
                 return
             with self.lock:
-                if self.store.active().id == session.id:
-                    self.send_info(note)
+                if visible():
+                    self.send_info(note, live=current_page)
 
         try:
+            if not current_page():
+                return
             answer = self._complete(messages, effort, tools, progress)
         except SetupNeeded as exc:
             # Shown in full, but not part of the conversation.
             with self.lock:
-                self.send_image(KIND_INFO, self.render.render_markdown(str(exc), self.cfg), request_id)
-                self._send(OP_RESPONSE, b"", request_id)
+                if visible():
+                    self.send_image(KIND_INFO, self.render.render_markdown(str(exc), self.cfg),
+                                    request_id, live=current_page)
+                if current_page():
+                    self._send(OP_RESPONSE, b"", request_id)
             return
         except Exception as exc:
             log.error("backend failed (%s)", type(exc).__name__)
             from .chatgpt_auth import ChatGPTError
             reason = str(exc) if isinstance(exc, ChatGPTError) else f"{type(exc).__name__}: {exc}"
-            self._send(OP_ERROR, reason.encode("ascii", "replace")[:200], request_id)
+            with self.lock:
+                if current_page():
+                    self._send(OP_ERROR, reason.encode("ascii", "replace")[:200], request_id)
             return
         with self.lock:
             try:
                 current = self.store.get(session.id)
             except KeyError:
                 current = None
-            if current is None or current.created != session.created:
+            if not current_page():
+                return
+            if current is None or current.created != created:
                 # Deleted while the model was thinking; the same number may
                 # already belong to a new chat, which must not get the answer.
-                self.send_info("That chat was deleted; its answer was dropped.")
+                self.send_info("That chat was deleted; its answer was dropped.", live=current_page)
             else:
-                self.store.append(session.id, "assistant", answer)
-                if self.store.active().id == session.id:
-                    self.send_image(KIND_AI, self.render.render_markdown(answer, self.cfg), request_id)
-                else:
+                self.store.append(session_id, "assistant", answer)
+                if visible():
+                    self.send_image(KIND_AI, self.render.render_markdown(answer, self.cfg),
+                                    request_id, live=current_page)
+                elif current_page():
                     # The user switched chats while the model was thinking.
-                    self.send_info(f"The answer was saved in chat {session.id}.")
+                    self.send_info(f"The answer was saved in chat {session_id}.", live=current_page)
+            if not current_page():
+                return
             self._send(OP_RESPONSE, b"", request_id)
             tools = bool(getattr(self.backend, "supports_tools", False))
             if tools != self._backend_tools:
@@ -714,7 +758,8 @@ class PageHost:
                 self.send_screens()
             self.send_state()  # the first message sets the session title
 
-    def _context(self, session_id: int, command: Optional[str], text: str) -> list[dict]:
+    def _context(self, session_id: int, command: Optional[str], text: str,
+                 visible: Callable[[], bool] = lambda: True) -> list[dict]:
         from .sessions import context_messages
 
         session = self.store.get(session_id)
@@ -728,11 +773,13 @@ class PageHost:
             material = self.packs.text(session.pack)
             if material is not None:
                 instructions.append({"role": "system", "content": context_instructions(session.pack, material)})
-            elif any(pack.name == session.pack for pack in self.packs.list()):
+            elif visible() and any(pack.name == session.pack for pack in self.packs.list()):
                 # Scanned PDFs have no text layer.
-                self.send_info(f"Context pack {session.pack} has no readable text; answering without it.")
-            else:
-                self.send_info(f"Context pack {session.pack} is not on this PC; answering without it.")
+                self.send_info(f"Context pack {session.pack} has no readable text; answering without it.",
+                               live=visible)
+            elif visible():
+                self.send_info(f"Context pack {session.pack} is not on this PC; answering without it.",
+                               live=visible)
         return instructions + messages
 
     def _complete(self, messages: list[dict], effort: Optional[str], tools=None,

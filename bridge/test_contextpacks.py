@@ -20,6 +20,57 @@ from scripts.contextpacks import main
 
 
 class ContextPackTests(unittest.TestCase):
+    def test_context_scans_skip_pack_folders_and_files_resolved_outside(self):
+        path = self.file("Escaped/private.txt")
+        folder = path.parent
+        outside = self.home / "outside"
+        resolve = Path.resolve
+
+        def resolved(candidate, *args, **kwargs):
+            if candidate == folder:
+                return outside
+            if candidate == path:
+                return outside / path.name
+            return resolve(candidate, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolved), \
+                patch.object(wordcomplete, "extract_pages") as extract, \
+                self.assertLogs("bridge.contextpacks", "WARNING"):
+            self.assertEqual(self.packs.list(), [])
+            self.assertEqual(wordcomplete.WordCompleter(self.home, {}).scan_context(), {})
+        extract.assert_not_called()
+
+    def test_pack_extraction_spends_one_budget_and_caches_only_the_prefix(self):
+        self.file("Pack/first.txt", "a" * 12)
+        self.file("Pack/second.txt", "b" * 12)
+        self.file("Pack/third.txt", "c" * 12)
+        self.packs = ContextPacks(self.home, max_chars=10)
+        with patch.object(wordcomplete, "extract_pages", wraps=wordcomplete.extract_pages) as extract:
+            self.assertIn(CUT_NOTE, self.packs.text("Pack"))
+            self.packs.text("Pack")
+        self.assertEqual([call.kwargs["max_chars"] for call in extract.call_args_list], [21, 9])
+        entries = self.cache()["files"]
+        self.assertEqual(set(entries), {"Pack/first.txt", "Pack/second.txt"})
+        self.assertEqual(sum(len(page) for entry in entries.values() for page in entry["pages"]), 20)
+
+    def test_word_scan_skips_oversize_and_rebuilds_invalid_cache(self):
+        self.file("small.txt", "visible")
+        large = self.file("large.txt")
+        words = wordcomplete.WordCompleter(self.home, {})
+        words.cache_path.parent.mkdir()
+        words.cache_path.write_text("[]", encoding="utf-8")
+        stat = Path.stat
+
+        def sized(candidate, *args, **kwargs):
+            original = stat(candidate, *args, **kwargs)
+            if candidate == large:
+                return SimpleNamespace(st_size=wordcomplete.MAX_CONTEXT_FILE_BYTES + 1,
+                                       st_mode=original.st_mode)
+            return original
+
+        with patch.object(Path, "stat", sized), self.assertLogs("bridge.wordcomplete", "WARNING"):
+            self.assertEqual(words.scan_context(), {"visible": 1})
+
     def test_oversize_file_is_skipped_once_with_relative_name(self):
         path = self.file("Pack/sub/large.txt")
         stat = Path.stat
@@ -204,17 +255,17 @@ class ContextPackTests(unittest.TestCase):
             "m": stat.st_mtime_ns, "s": stat.st_size, "pages": ["old unbounded cache"]}}}), encoding="utf-8")
         with patch.object(wordcomplete, "extract_pages", return_value=["new limited pages"]) as extract:
             self.assertIn("new limited pages", self.packs.text("Pack"))
-        extract.assert_called_once_with(path)
+        extract.assert_called_once_with(path, max_chars=self.packs.max_chars * 2 + 1)
 
     def test_extraction_failure_does_not_stop_other_files(self):
         self.file("Pack/bad.pdf")
         self.file("Pack/good.txt", "good")
         real = wordcomplete.extract_pages
 
-        def extract(path):
+        def extract(path, **kwargs):
             if path.suffix == ".pdf":
                 raise ValueError("private context contents")
-            return real(path)
+            return real(path, **kwargs)
 
         with patch.object(wordcomplete, "extract_pages", side_effect=extract), \
                 self.assertLogs("bridge.contextpacks", level="WARNING") as logs:

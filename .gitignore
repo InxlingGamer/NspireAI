@@ -16,4 +16,13 @@ app-build/
 *.zip
 context/
 sessions/
+cache/
+chatgpt/
+env
+bridge.token
+bridge.port
+settings.json
+app.json
+words-user.json
+bridge.log.old
 __pycache__/

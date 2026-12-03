@@ -28,7 +28,7 @@ class BuildRequirementsTests(unittest.TestCase):
         with mock.patch.object(Path, "read_text", return_value="same==1.0 \\\n    --hash=sha256:abc\ndrift==1.0\nmissing==1.0\n"), \
                 mock.patch.object(build.metadata, "version", side_effect=version), \
                 mock.patch("sys.stderr", new_callable=io.StringIO) as output:
-            build.warn_lock_versions(path)
+            build.check_lock_versions(path, dev=True)
         self.assertNotIn("same", output.getvalue())
         self.assertIn("drift is 2.0; release lock requires 1.0", output.getvalue())
         self.assertIn("missing is not installed", output.getvalue())

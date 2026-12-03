@@ -26,9 +26,11 @@ from bridge.navnet_bridge import (
     PAGE_FRESH_SECONDS,
     OP_BYE,
     OP_HELLO,
+    MAX_PENDING_MENU_ACTIONS,
+    RecentRequestIds,
 )
 from bridge.protocol import decode, encode
-from bridge.protocol import FragmentReassembler, fragment
+from bridge.protocol import FragmentReassembler, PAGE_PAYLOAD_LIMITS, fragment
 
 
 class RecordingBackend:
@@ -49,8 +51,16 @@ def make_bridge() -> tuple[NavNetBridge, RecordingBackend, list[bytes]]:
     backend = RecordingBackend()
     sent: list[bytes] = []
     bridge.backend = backend
-    bridge.processed = set()
-    bridge.canceled = set()
+    bridge.processed = RecentRequestIds()
+    bridge.canceled = RecentRequestIds()
+    bridge.in_flight = set()
+    bridge.active_cancellations = set()
+    bridge.request_lock = threading.Lock()
+    bridge.page_epoch = None
+    bridge.latest_input = {}
+    bridge.input_lock = threading.Lock()
+    bridge.ui_slots = threading.BoundedSemaphore(MAX_PENDING_MENU_ACTIONS)
+    bridge.fragments = FragmentReassembler(PAGE_PAYLOAD_LIMITS)
     bridge.conversation_id = None
     bridge.page_conversation = None
     bridge.page_lifecycle = "none"
@@ -68,6 +78,7 @@ class DumpPathTests(unittest.TestCase):
         bridge, _, _ = make_bridge()
         bridge.backend_lock = threading.Lock()
         bridge.in_flight = {(1, 2)}
+        bridge.conversation_id = 1
         bridge.send_message = Mock()
         host = Mock()
         host.on_request.side_effect = ValueError("private question and answer")
@@ -75,7 +86,7 @@ class DumpPathTests(unittest.TestCase):
         host.on_preview.side_effect = ValueError("private preview")
         with patch.object(bridge, "_page_host", return_value=host), \
                 patch("sys.stderr", new_callable=io.StringIO) as output:
-            bridge._page_request((1, 2), b"question")
+            bridge._page_request((1, 2), b"question", object(), bridge.page_epoch)
             bridge._page_call("on_preview", 1, b"question")
         self.assertNotIn("private", output.getvalue())
         self.assertIn("ValueError", output.getvalue())
@@ -280,7 +291,8 @@ class PageDispatchTests(unittest.TestCase):
                 function(*args)
 
     def test_superseded_requests_are_dropped(self):
-        from bridge.navnet_bridge import OP_IME_PICK, OP_IME_REQ
+        from bridge.navnet_bridge import OP_IME_REQ, OP_PREVIEW_REQ
+        from bridge.protocol import OP_IME_PICK
 
         bridge, _backend, _sent = make_bridge()
         host = self.Host()
@@ -290,10 +302,14 @@ class PageDispatchTests(unittest.TestCase):
         bridge.ui_executor = self.Inline()
         bridge.handle(OP_IME_REQ, 1, 7, b"\x80mo")
         bridge.handle(OP_IME_PICK, 1, 7, b"old page")   # ignored
-        bridge.handle(OP_IME_REQ, 2, 7, b"\x80mod")
-        bridge.handle(OP_IME_REQ, 3, 7, b"\x80modu")
+        host.on_preview = Mock()
+        for request_id in range(2, 200):
+            bridge.handle(OP_IME_REQ, request_id, 7, b"\x80mod")
+            bridge.handle(OP_PREVIEW_REQ, request_id, 7, str(request_id).encode())
+        self.assertEqual(len(bridge.ui_executor.queued), 2)
         bridge.ui_executor.run()
-        self.assertEqual(host.calls, [("ime", 3, b"\x80modu")])
+        self.assertEqual(host.calls, [("ime", 199, b"\x80mod")])
+        host.on_preview.assert_called_once_with(199, b"199")
 
 
 class PageCloseTests(unittest.TestCase):
@@ -341,7 +357,7 @@ class PageStateTests(unittest.TestCase):
     def test_incomplete_fragment_refreshes_silent_page(self):
         self.receive(OP_HELLO, 1)
         self.assertEqual(self.bridge.page_state(10), "silent")
-        frame = next(iter(fragment(OP_REQUEST, 2, 7, b"x" * 5000)))
+        frame = next(iter(fragment(OP_REQUEST, 2, 7, b"x" * 900)))
         with patch("bridge.navnet_bridge.time.monotonic", return_value=10):
             self.bridge.handle_frame(frame)
         self.assertEqual(self.bridge.last_rx_at, 10)
@@ -444,12 +460,12 @@ class HelperRecoveryTests(unittest.TestCase):
 
     def test_eof_restarts_and_reads_new_stdout(self):
         bridge = self.bridge()
-        frame = encode(OP_PONG, 7, 1, b"PONG recovered")
+        frame = encode(OP_PONG, 7, 1, b"PONG b=10 s=2 private text")
         self.new.stdout = io.StringIO("NODE 1\nRX " + frame.hex() + "\n")
         bridge.handle_frame = Mock(side_effect=lambda frame: bridge.stop())
         self.assertEqual(bridge.run(), 0)
         bridge.handle_frame.assert_called_once_with(frame)
-        self.assertEqual(bridge.telemetry, "PONG recovered")
+        self.assertEqual(bridge.telemetry, "PONG b=10 s=2")
         self.assertEqual(bridge.helper_restarts, 1)
         self.assertTrue(self.old.stdin.closed)
         self.assertTrue(self.new.stdin.closed)

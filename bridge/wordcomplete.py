@@ -31,6 +31,8 @@ from collections import Counter
 from pathlib import Path
 from typing import Iterable, Optional
 
+from .localfiles import BAD_FILE_ERRORS, MAX_CACHE_BYTES, read_object, warn_bad_file
+
 log = logging.getLogger(__name__)
 
 MIN_PREFIX = 2          # the page asks from two letters on
@@ -39,7 +41,7 @@ MAX_WORD = 24
 MAX_USER_WORDS = 20000
 CONTEXT_SUFFIXES = (".pdf", ".txt", ".md")
 CONTEXT_MIN_COUNT = 1   # every word of the context files is offered (user request)
-CACHE_VERSION = 2       # 2: ligatures, line-break hyphens, 3-letter words
+CACHE_VERSION = 3       # resolved file paths and validated word counts
 USER_MIN_COUNT = 2      # a word in no list (maybe a typo) must be sent twice first
 # Names often followed by a number (log2, qam16): no suggestions for exactly
 # these letters, so the digit after them is typed, not a pick.  (After a
@@ -98,15 +100,35 @@ def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
             yield word
 
 
+MAX_CONTEXT_FILE_BYTES = 100_000_000
 MAX_CONTEXT_PDF_PAGES = 2_000
 PDF_CUT_NOTE = "[The context file was cut here: the PDF exceeds the 2,000-page limit.]"
 
 
-def extract_pages(path: Path) -> list[str]:
-    """The text of a context file, one string per page."""
+def _pdf_pages(count, get_text, max_chars):
+    pages = []
+    remaining = max_chars
+    for index in range(min(count, MAX_CONTEXT_PDF_PAGES)):
+        page = get_text(index) or ""
+        if remaining is not None:
+            pages.append(page[:remaining])
+            remaining -= len(pages[-1])
+            if not remaining:
+                return pages
+        else:
+            pages.append(page)
+    if count > MAX_CONTEXT_PDF_PAGES:
+        note = "\n" + PDF_CUT_NOTE
+        pages[-1] += note if remaining is None else note[:remaining]
+    return pages
+
+
+def extract_pages(path: Path, max_chars: Optional[int] = None) -> list[str]:
+    """The text of a context file, one string per page, within the given budget."""
     suffix = path.suffix.lower()
     if suffix in (".txt", ".md"):
-        return [path.read_text(encoding="utf-8", errors="replace")]
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return [handle.read(-1 if max_chars is None else max_chars)]
     if suffix != ".pdf":
         return []
     try:
@@ -115,26 +137,38 @@ def extract_pages(path: Path) -> list[str]:
         pymupdf = None
     if pymupdf is not None:  # keeps the spaces between words better than pypdf
         with pymupdf.open(str(path)) as document:
-            pages = [document[index].get_text() for index in range(min(len(document), MAX_CONTEXT_PDF_PAGES))]
-            if len(document) > MAX_CONTEXT_PDF_PAGES:
-                pages[-1] += "\n" + PDF_CUT_NOTE
-            return pages
+            return _pdf_pages(len(document), lambda index: document[index].get_text(), max_chars)
     try:
         from pypdf import PdfReader
     except ImportError:
         log.warning("cannot read %s: install pymupdf", path.name)
         return []
     reader = PdfReader(str(path))
-    pages = [(reader.pages[index].extract_text() or "")
-             for index in range(min(len(reader.pages), MAX_CONTEXT_PDF_PAGES))]
-    if len(reader.pages) > MAX_CONTEXT_PDF_PAGES:
-        pages[-1] += "\n" + PDF_CUT_NOTE
-    return pages
+    return _pdf_pages(len(reader.pages), lambda index: reader.pages[index].extract_text(), max_chars)
 
 
 def extract_text(path: Path) -> str:
     """The text of a context file; empty when it cannot be read."""
     return "\n".join(extract_pages(path))
+
+
+def context_file(path: Path, root: Path):
+    try:
+        resolved = path.resolve()
+        if resolved.is_relative_to(root):
+            stat = resolved.stat()
+            if stat.st_size <= MAX_CONTEXT_FILE_BYTES:
+                return resolved, stat
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _valid_counts(counts):
+    return isinstance(counts, dict) and all(
+        word.isascii() and word.isalpha() and 1 <= len(word) <= MAX_WORD
+        and type(count) is int and 0 < count <= MAX_CONTEXT_FILE_BYTES
+        for word, count in counts.items())
 
 
 def match_case(word: str, typed: str) -> str:
@@ -211,42 +245,58 @@ class WordCompleter:
 
     def _read_user(self) -> Counter:
         try:
-            raw = json.loads(self.user_path.read_text(encoding="utf-8"))
-            return Counter({w: int(n) for w, n in raw.get("words", {}).items()
-                            if isinstance(w, str) and w.isalpha() and int(n) > 0})
+            raw = read_object(self.user_path, MAX_CACHE_BYTES)
+            words = raw.get("words")
+            if not _valid_counts(words) or len(words) > MAX_USER_WORDS:
+                raise ValueError("invalid learned word counts")
+            return Counter(words)
         except FileNotFoundError:
             return Counter()
-        except (OSError, ValueError, AttributeError, TypeError) as exc:
-            log.warning("learned words unreadable (%s): %s", self.user_path, exc)
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.user_path)
             return Counter()
 
     def scan_context(self) -> Counter:
         """Word counts over the context files, reusing the cache for unchanged files."""
         try:
-            cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
-            if cache.get("version") != CACHE_VERSION:
-                cache = {}
-        except (OSError, ValueError):
+            cache = read_object(self.cache_path, MAX_CACHE_BYTES)
+            if not isinstance(cache.get("files"), dict):
+                raise ValueError("invalid word cache")
+        except FileNotFoundError:
             cache = {}
-        files = cache.get("files", {}) if isinstance(cache.get("files"), dict) else {}
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.cache_path)
+            cache = {}
+        files = cache["files"] if cache.get("version") == CACHE_VERSION else {}
         seen: dict[str, dict] = {}
         total: Counter = Counter()
         changed = False
+        try:
+            root = self.context_dir.resolve()
+        except (OSError, RuntimeError):
+            return total
         paths = sorted(p for p in self.context_dir.rglob("*")
                        if p.is_file() and p.suffix.lower() in CONTEXT_SUFFIXES) \
             if self.context_dir.is_dir() else []
         for path in paths:
             key = str(path.relative_to(self.context_dir))
-            stat = path.stat()
+            checked = context_file(path, root)
+            if checked is None:
+                continue
+            resolved, stat = checked
+            target = resolved.relative_to(root).as_posix()
             entry = files.get(key)
             if not (isinstance(entry, dict) and entry.get("m") == stat.st_mtime_ns
-                    and entry.get("s") == stat.st_size and isinstance(entry.get("w"), dict)):
+                    and entry.get("s") == stat.st_size and entry.get("path") == target
+                    and _valid_counts(entry.get("w"))):
+                if entry is not None and (not isinstance(entry, dict) or not _valid_counts(entry.get("w"))):
+                    warn_bad_file(log, self.cache_path)
                 try:
-                    counts = Counter(_words_in(extract_text(path)))
+                    counts = Counter(_words_in(extract_text(resolved)))
                 except Exception as exc:  # a damaged file must not stop the rest
                     log.warning("cannot read context file %s (%s)", path.name, type(exc).__name__)
                     counts = Counter()
-                entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "w": dict(counts)}
+                entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target, "w": dict(counts)}
                 changed = True
             seen[key] = entry
             total.update(entry["w"])

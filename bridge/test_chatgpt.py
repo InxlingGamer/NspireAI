@@ -364,8 +364,10 @@ class AuthTests(unittest.TestCase):
                 pass
             def handle_request(self):
                 request = object.__new__(self.handler)
-                request.path = "/auth/callback?state=" + returned["state"] + "&code=fake&client_id=oaiapp_test"
+                state = returned["state"] if 400 in sequence else "wrong"
+                request.path = "/auth/callback?state=" + state + "&code=fake&client_id=oaiapp_test"
                 request.send_response = lambda status: sequence.append(status)
+                request.send_error = lambda status, *_: sequence.append(status)
                 request.send_header = lambda *args: None
                 request.end_headers = lambda: None
                 request.wfile = io.BytesIO()
@@ -382,6 +384,7 @@ class AuthTests(unittest.TestCase):
         with patch("bridge.chatgpt_auth.HTTPServer", Server), patch.object(auth, "validate_id_token", return_value={"sub": "subject"}):
             record = auth.signin(opener=opener, output=lambda url: sequence.append("print"))
         self.assertEqual(sequence[:4], [("127.0.0.1", 1455), ("127.0.0.1", 0), "print", "open"])
+        self.assertEqual(sequence[4:], [400, 200])
         self.assertIn(b"Signed in, you can close this tab", returned["html"])
         self.assertEqual(record["client_id"], "oaiapp_test")
 

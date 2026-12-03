@@ -129,16 +129,14 @@ you choose to share them:
   `chatgpt/`: sign-in state described above.
 - `bridge.log`, rotated `bridge.log.old`: bridge stdout/stderr and launch
   markers. They contain startup/USB/helper lifecycle, frame opcodes, request
-  and conversation IDs, byte counts, timings, device heartbeat/status text,
-  errors and tracebacks. Incoming opcode 9 (HELLO) payload text is logged;
-  it contains the page's protocol/display/session/menu status fields.
-  Normal question/answer bodies and raw received frame hex are not deliberately
-  logged by the bridge's normal or plain-text fallback paths. This is **not a
-  content-free log**: OAuth/API errors include diagnostic response bodies and
-  request IDs (with credential fields/known credentials redacted); exceptions
-  can contain service-returned content, paths or filenames. Web redirect logs
-  include URLs and query parameters when info logging is enabled. Renderer
-  debug logs can include text/formulas when debug logging is enabled. Dependency
+  and conversation IDs, byte counts, timings, errors and tracebacks.
+  HELLO and heartbeat diagnostics include known numeric fields with bounded
+  values. An unknown menu action produces a generic warning.
+  OAuth error logs include the HTTP status, a redacted request ID, and a
+  diagnostic code. The OAuth response body is kept out of the log. Other
+  exceptions can contain service-returned content, paths or filenames. Web
+  redirect entries record the HTTP status. Renderer debug logs can include
+  text or formulas when debug logging is enabled. Dependency
   warnings/errors can also enter stderr. Review logs before sharing them.
 - Local process/control state such as `bridge.port`, `bridge.token`, locks,
   `app-bridge.json` and temporary cancellation flags. The control token

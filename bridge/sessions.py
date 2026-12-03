@@ -34,8 +34,10 @@ SESSION_VERSION = 1
 
 try:
     from .hostconfig import default_home
+    from .localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, read_object, warn_bad_file
 except ImportError:  # direct scripts supported by the existing tools
     from hostconfig import default_home
+    from localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, read_object, warn_bad_file
 
 
 def make_title(text: str, limit: int = MAX_TITLE_CHARS) -> str:
@@ -83,7 +85,6 @@ class Session:
         messages = []
         for raw in raw_messages:
             if not isinstance(raw, dict) or raw.get("role") not in ROLES or not isinstance(raw.get("content"), str):
-                log.warning("session %s: skipping a malformed message", session_id)
                 continue
             think = raw.get("think")
             cmd = raw.get("cmd")
@@ -104,7 +105,7 @@ class Session:
             created=created,
             updated=updated if isinstance(updated, str) and updated else created,
             messages=messages,
-            auto_title=bool(data.get("auto_title", True)),
+            auto_title=data.get("auto_title", True) is True,
             pack=pack if isinstance(pack, str) and pack else None,
         )
 
@@ -337,12 +338,15 @@ class SessionStore:
         except KeyError:
             return None
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                return Session.from_json(json.load(handle), expected_id=session_id)
+            data = read_object(path, MAX_SESSION_BYTES)
+            session = Session.from_json(data, expected_id=session_id)
+            if len(session.messages) != len(data.get("messages", [])):
+                warn_bad_file(log, path)
+            return session
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            log.warning("skipping unreadable session file %s: %s", path, exc)
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, path)
             return None
 
     def _load_all(self) -> list[Session]:
@@ -355,10 +359,7 @@ class SessionStore:
     def _load_index(self) -> dict:
         index = {"active": None, "next_id": 1, "order": []}
         try:
-            with open(self.index_path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            if not isinstance(data, dict):
-                raise ValueError("index is not a JSON object")
+            data = read_object(self.index_path, MAX_SESSION_BYTES)
             active = data.get("active")
             if isinstance(active, int) and not isinstance(active, bool) and active >= 1:
                 index["active"] = active
@@ -367,8 +368,8 @@ class SessionStore:
                 index["next_id"] = next_id
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            log.warning("rebuilding unreadable session index %s: %s", self.index_path, exc)
+        except BAD_FILE_ERRORS:
+            warn_bad_file(log, self.index_path)
         # Never hand out an id that is still on disk, even if the index was lost.
         ids = self._session_ids()
         if ids:
@@ -415,10 +416,12 @@ class SessionStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
                 json.dump(data, stream, ensure_ascii=False, indent=1)
                 stream.write("\n")
                 stream.flush()
+                if stream.tell() > MAX_SESSION_BYTES:
+                    raise ValueError("session storage limit reached")
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
         except BaseException:

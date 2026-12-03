@@ -198,7 +198,7 @@ class Controller(QObject):
         self._set(model=env.get("CHATGPT_MODEL", ""), reasoning=env.get("CHATGPT_REASONING", "high").lower(),
                   keepAwake=env.get("NSPIREAI_KEEP_AWAKE", "display").lower(), web=self.core.web_enabled(),
                   extraPrompt=env.get("NSPIREAI_EXTRA_PROMPT", ""),
-                  autoStart=bool(self.core.app_settings().get("start_bridge_on_open", False)),
+                  autoStart=self.core.app_settings().get("start_bridge_on_open") is True,
                   tiFound=ti[0], tiError=ti[1])
 
     def _env_snapshot(self):
@@ -301,7 +301,10 @@ class Controller(QObject):
     def setEnv(self, key, value):
         if (self.core.env_values().get(key) or "") == (value or ""):
             return
-        self.core.set_env_value(key, value or None)
+        try:
+            self.core.set_env_value(key, value or None)
+        except UserError as exc:
+            self.notice.emit("warning", str(exc), "")
         self._read_settings()
         self._update_restart_pending()
 
@@ -537,7 +540,7 @@ def run(argv: list[str]) -> int:
     def stay_in_tray():
         controller.timer.setInterval(5000)
         settings = core.app_settings()
-        if not settings.get("tray_hint_shown"):
+        if settings.get("tray_hint_shown") is not True:
             tray.showMessage("NspireAI is still running",
                              "The bridge keeps running in the background. Use the tray icon to open NspireAI or quit.",
                              QIcon(str(ICON)), 6000)
@@ -558,7 +561,7 @@ def run(argv: list[str]) -> int:
             except Exception as exc:  # never block the window over a shortcut
                 print(f"shortcuts not updated: {exc}", file=sys.stderr)
         threading.Thread(target=shortcuts, daemon=True).start()
-    if shots is None and core.app_settings().get("start_bridge_on_open"):
+    if shots is None and core.app_settings().get("start_bridge_on_open") is True:
         QTimer.singleShot(500, lambda: controller.start() if controller.state["bridge"] == "stopped" else None)
 
     if live is not None:

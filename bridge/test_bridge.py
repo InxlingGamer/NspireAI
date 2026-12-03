@@ -6,7 +6,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 from bridge.bridge import EchoBackend
@@ -56,6 +59,8 @@ def chat_backend(replies):
     backend = ChatCompletionsBackend.__new__(ChatCompletionsBackend)
     backend.model = "test-model"
     backend.messages = []
+    backend._answer_lock = threading.Lock()
+    backend.clock = time.monotonic
     completions = FakeCompletions(replies)
     backend.client = type("Client", (), {"chat": type("Chat", (), {"completions": completions})()})()
     return backend, completions
@@ -138,14 +143,15 @@ class SetupTests(unittest.TestCase):
 
         backend = OpenAIBackend.__new__(OpenAIBackend)
         backend.client = Mock()
-        backend.client.responses.create.side_effect = RuntimeError("service unavailable")
+        backend._answer_lock = threading.Lock()
+        backend.client.responses.with_streaming_response.create.side_effect = RuntimeError("service unavailable")
         backend.model = "test-model"
         history = [{"role": "user", "content": "Earlier question"},
                    {"role": "assistant", "content": "Earlier answer"}]
         backend.messages = list(history)
         with self.assertRaisesRegex(RuntimeError, "service unavailable"):
             backend.answer("Private question")
-        self.assertIs(backend.client.responses.create.call_args.kwargs["store"], False)
+        self.assertIs(backend.client.responses.with_streaming_response.create.call_args.kwargs["store"], False)
         self.assertEqual(backend.messages, history)
 
     def test_openai_api_backend_keeps_configuration_and_responses_path(self):
@@ -153,13 +159,17 @@ class SetupTests(unittest.TestCase):
         from bridge.bridge import OpenAIBackend, make_backend
 
         with patch("openai.OpenAI") as sdk:
-            sdk.return_value.responses.create.return_value = Mock(output_text="API answer")
+            stream = sdk.return_value.responses.with_streaming_response.create
+            stream.return_value = nullcontext(Mock(iter_bytes=Mock(return_value=iter([
+                b'data: {"type":"response.completed","response":{"output":[{"type":"message",'
+                b'"content":[{"type":"output_text","text":"API answer"}]}]}}\n\n',
+            ]))))
             backend = make_backend("openai", "api-model", "test-key", "https://api.invalid/v1", 17)
             self.assertIsInstance(backend, OpenAIBackend)
             sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17)
             self.assertEqual(backend.answer("Question"), "API answer")
-            sdk.return_value.responses.create.assert_called_once_with(
-                model="api-model", input=backend.messages, store=False)
+            stream.assert_called_once_with(model="api-model",
+                input=[{"role": "user", "content": "Question"}], store=False, stream=True)
             backend.reset()
             self.assertEqual(backend.messages, [])
 

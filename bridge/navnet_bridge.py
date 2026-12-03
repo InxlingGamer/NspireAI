@@ -9,6 +9,7 @@ from __future__ import annotations
 from .hostconfig import default_home
 
 import argparse
+import io
 import json
 import os
 import signal
@@ -16,15 +17,18 @@ import socket
 import socketserver
 import secrets
 import hmac
+import re
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
 from .bridge import make_backend, split_think_prefix
+from .deadlines import DeadlineReader
 from .protocol import (
     OP_ACTION,
     OP_BYE,
@@ -35,6 +39,7 @@ from .protocol import (
     OP_IME_REQ,
     OP_INJECT,
     OP_PREVIEW_REQ,
+    PAGE_PAYLOAD_LIMITS,
     FragmentReassembler,
     decode,
     encode,
@@ -54,6 +59,68 @@ OP_FRAGMENT = 8
 # Host cap for legacy text replies (UTF-8 bytes, not characters).
 # src/page/page.c has no separate response limit: RX_CAP allows 96 KiB messages.
 MAX_RESPONSE_BYTES = 16384
+MAX_RECENT_REQUEST_IDS = 1024
+MAX_PENDING_QUESTIONS = 8
+MAX_PENDING_MENU_ACTIONS = 8
+MAX_CONTROL_HANDLERS = 4
+CONTROL_READ_SECONDS = 5
+MAX_CONTROL_LINE_BYTES = 32 * 1024
+MAX_CONTROL_DUMP_SECONDS = 120
+MAX_CONTROL_BLOCK_HEIGHT = 3000
+MAX_CONTROL_INJECT_BYTES = 4096
+HELLO_FIELDS = frozenset(("v", "w", "h", "bpp", "max", "n", "sid", "mv", "st", "sr", "d"))
+HEARTBEAT_FIELDS = frozenset(("b", "s", "u", "stall"))
+DIAGNOSTIC_VALUE = re.compile(r"[0-9]{1,10}\Z")
+
+
+def page_diagnostics(payload: bytes, fields, separator: str) -> str:
+    result = {}
+    for part in payload.decode("ascii", "replace").split(separator):
+        name, _, value = part.partition("=")
+        if name in fields and DIAGNOSTIC_VALUE.fullmatch(value):
+            result[name] = value
+    return separator.join(f"{name}={value}" for name, value in result.items())
+
+
+class RecentRequestIds:
+    def __init__(self):
+        self.ids = OrderedDict()
+        self.lock = threading.Lock()
+
+    def __contains__(self, key):
+        with self.lock:
+            return key in self.ids
+
+    def add(self, key):
+        with self.lock:
+            self.ids[key] = None
+            self.ids.move_to_end(key)
+            if len(self.ids) > MAX_RECENT_REQUEST_IDS:
+                self.ids.popitem(last=False)
+
+
+class BoundedControlHandlers:
+    daemon_threads = True
+
+    def __init__(self, *args):
+        self.slots = threading.BoundedSemaphore(MAX_CONTROL_HANDLERS)
+        super().__init__(*args)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        try:
+            super().process_request_thread(request, address)
+        finally:
+            self.slots.release()
 
 
 class NavNetBridge:
@@ -85,14 +152,16 @@ class NavNetBridge:
         self._restart_attempts = 0
         self._started_at = time.monotonic()
         self.process = self._spawn_helper()
-        self.processed: set[tuple[int, int]] = set()
-        self.canceled: set[tuple[int, int]] = set()
+        self.processed = RecentRequestIds()
+        self.canceled = RecentRequestIds()
         self.conversation_id: Optional[int] = None
-        self.fragments = FragmentReassembler()
+        self.fragments = FragmentReassembler(PAGE_PAYLOAD_LIMITS)
         self.send_lock = threading.Lock()
         self.message_lock = threading.Lock()
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ai")
         self.in_flight: set[tuple[int, int]] = set()
+        self.active_cancellations: set[tuple[int, int]] = set()
+        self.request_lock = threading.Lock()
         self.backend_lock = threading.Lock()
         self._closed = False
         self._close_lock = threading.Lock()
@@ -103,8 +172,12 @@ class NavNetBridge:
         # Menu and session actions must stay responsive while a model call
         # occupies the answer worker.
         self.ui_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ui")
+        self.ui_slots = threading.BoundedSemaphore(MAX_PENDING_MENU_ACTIONS)
         self.page_host_error: Optional[str] = None
         self.page_conversation: Optional[int] = None
+        self.page_epoch = None
+        self.latest_input = {}
+        self.input_lock = threading.Lock()
         self.page_lifecycle = "none"
         self.last_rx_at: Optional[float] = None
         self.telemetry = ""
@@ -113,8 +186,11 @@ class NavNetBridge:
         self.control = None
 
     def _spawn_helper(self):
+        env = {key: value for key, value in os.environ.items()
+               if not key.upper().startswith(("OPENAI_", "NSPIREAI_", "CHATGPT_"))}
         return subprocess.Popen(
             self.command, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            env=env,
             text=True, encoding="utf-8", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,
         )
@@ -197,7 +273,8 @@ class NavNetBridge:
             if time.monotonic() - self._started_at >= 300:
                 self._failures = 0
             self.page_conversation = None
-            self.fragments = FragmentReassembler()
+            self.page_epoch = None
+            self.fragments = FragmentReassembler(PAGE_PAYLOAD_LIMITS)
         while not self._closing.is_set():
             retired = False
             try:
@@ -298,7 +375,8 @@ class NavNetBridge:
                     # Page telemetry rides on the PONG payload; it
                     # arrives with every keepalive, so keep only the
                     # latest (shown by the control "status" command).
-                    self.telemetry = payload.decode("ascii", "replace")
+                    fields = page_diagnostics(payload, HEARTBEAT_FIELDS, " ")
+                    self.telemetry = f"PONG {fields}" if fields else "PONG"
                     now = time.monotonic()
                     # Log normal heartbeats every 10 s; stall telemetry
                     # must reach the log immediately.
@@ -307,7 +385,7 @@ class NavNetBridge:
                         self.telemetry_logged = now
                     self.telemetry_at = now
                 elif opcode not in (OP_PING, OP_FRAGMENT):
-                    extra = f" {payload.decode('ascii', 'replace')}" if opcode == 9 else ""
+                    extra = f" {page_diagnostics(payload, HELLO_FIELDS, ';')}" if opcode == OP_HELLO else ""
                     print(f"RX opcode={opcode} request={request_id} conversation={conversation_id} bytes={len(payload)}{extra}", flush=True)
                 self.handle_frame(frame)
             except Exception as exc:
@@ -357,9 +435,15 @@ class NavNetBridge:
             if complete is None:
                 return
             opcode, payload = complete
+        else:
+            self.fragments.expire()
         self.handle(opcode, request_id, conversation_id, payload)
 
     def handle(self, opcode: int, request_id: int, conversation_id: int, payload: bytes) -> None:
+        if opcode == OP_IME_PICK:
+            return  # Old pages only. Word suggestions no longer send picks.
+        if opcode not in PAGE_PAYLOAD_LIMITS or len(payload) > PAGE_PAYLOAD_LIMITS[opcode]:
+            return
         if not hasattr(self, "in_flight"):
             self.in_flight = set()
         if not hasattr(self, "executor"):
@@ -379,30 +463,33 @@ class NavNetBridge:
             # stays silent, then knocks slowly until a page answers again.
             print("page closed (BYE); link quiet for 3 s", flush=True)
             self.page_conversation = None
+            self.page_epoch = None
             if self.page_lifecycle != "none":
                 self.page_lifecycle = "closed"
             self.helper_command(f"IDLE {PAGE_CLOSE_QUIET_MS}")
             return
         if opcode == OP_HELLO:
+            if not self.ui_slots.acquire(blocking=False):
+                return
             self.page_conversation = conversation_id
+            self.page_epoch = object()
             self.page_lifecycle = "open"
-            self.ui_executor.submit(self._page_call, "on_hello", conversation_id, payload)
+            self._schedule_page_control("on_hello", conversation_id, payload)
             return
         if opcode == OP_ACTION:
-            self.ui_executor.submit(self._page_call, "on_action", payload)
+            if self.page_conversation == conversation_id and self.ui_slots.acquire(blocking=False):
+                self._schedule_page_control("on_action", payload)
             return
-        if opcode == OP_PREVIEW_REQ:
-            # Only the newest revision matters; drop previews still queued.
-            self.preview_latest = request_id
-            self.ui_executor.submit(self._page_preview, request_id, payload)
+        if opcode in (OP_PREVIEW_REQ, OP_IME_REQ):
+            method = "on_preview" if opcode == OP_PREVIEW_REQ else "on_ime"
+            epoch = self.page_epoch
+            with self.input_lock:
+                previous = self.latest_input.get(method)
+                pending = previous is not None and previous[0] is epoch
+                self.latest_input[method] = (epoch, request_id, payload)
+            if not pending:
+                self.ui_executor.submit(self._page_input, method, epoch)
             return
-        if opcode == OP_IME_REQ:
-            # Typing is faster than the link: answer the newest letters only.
-            self.ime_latest = request_id
-            self.ui_executor.submit(self._page_ime, request_id, payload)
-            return
-        if opcode == OP_IME_PICK:
-            return  # pinyin learning; pinyin input was removed
         if opcode == OP_DUMP:
             waiter = getattr(self, "dump_waiters", {}).pop(request_id, None)
             if waiter is not None:
@@ -410,27 +497,41 @@ class NavNetBridge:
                 waiter[0].set()
             return
         if opcode == OP_CANCEL:
-            self.canceled.add(key)
+            with self.request_lock:
+                self.canceled.add(key)
+                if key in self.in_flight:
+                    self.active_cancellations.add(key)
             return
         if opcode == OP_NEW:
             # Invalidate work from the old conversation; its late response
             # must never be displayed in the new chat.
-            self.canceled.update(self.in_flight)
+            with self.request_lock:
+                self.active_cancellations.update(self.in_flight)
             reset = getattr(self.backend, "reset", None)
             if reset is not None:
                 self.executor.submit(self._reset_backend, reset)
             self.conversation_id = conversation_id
             return
-        if opcode != OP_REQUEST or key in self.processed or key in self.canceled or key in self.in_flight:
+        if opcode != OP_REQUEST:
+            return
+        with self.request_lock:
+            if key in self.processed or key in self.canceled or key in self.in_flight:
+                return
+            busy = len(self.in_flight) >= MAX_PENDING_QUESTIONS
+            if not busy:
+                self.in_flight.add(key)
+        if busy:
+            self.send_message(OP_ERROR, request_id, conversation_id, b"Bridge is busy; try again.")
             return
         if self.conversation_id != conversation_id:
             reset = getattr(self.backend, "reset", None)
             if reset is not None:
                 self.executor.submit(self._reset_backend, reset)
             self.conversation_id = conversation_id
-        self.in_flight.add(key)
-        if getattr(self, "page_conversation", None) == conversation_id and self._page_host() is not None:
-            self.executor.submit(self._page_request, key, payload)
+        if self.page_conversation == conversation_id:
+            # Serialize session binding with earlier menu actions on arrival.
+            # Only the bound question waits behind earlier model calls.
+            self.ui_executor.submit(self._bind_page_request, key, payload, self.page_epoch)
         else:
             self.executor.submit(self._answer, key, payload)
 
@@ -457,15 +558,30 @@ class NavNetBridge:
                       file=sys.stderr, flush=True)
         return self.page_host
 
-    def _page_preview(self, request_id: int, payload: bytes) -> None:
-        if request_id != getattr(self, "preview_latest", request_id):
-            return  # superseded while waiting in the queue
-        self._page_call("on_preview", request_id, payload)
+    def _page_input(self, method: str, epoch) -> None:
+        with self.input_lock:
+            pending = self.latest_input.get(method)
+            if pending is None or pending[0] is not epoch:
+                return
+            _, request_id, payload = self.latest_input.pop(method)
+        if epoch is self.page_epoch:
+            self._page_call(method, request_id, payload)
 
-    def _page_ime(self, request_id: int, payload: bytes) -> None:
-        if request_id != getattr(self, "ime_latest", request_id):
-            return  # superseded while waiting in the queue
-        self._page_call("on_ime", request_id, payload)
+    def _schedule_page_control(self, method: str, *args) -> None:
+        epoch = self.page_epoch
+
+        def run():
+            try:
+                if epoch is self.page_epoch:
+                    self._page_call(method, *args)
+            finally:
+                self.ui_slots.release()
+
+        try:
+            self.ui_executor.submit(run)
+        except BaseException:
+            self.ui_slots.release()
+            raise
 
     def _page_call(self, method: str, *args) -> None:
         host = self._page_host()
@@ -477,18 +593,51 @@ class NavNetBridge:
             print(f"page host {method} failed: {type(exc).__name__}",
                   file=sys.stderr, flush=True)
 
-    def _page_request(self, key: tuple[int, int], payload: bytes) -> None:
+    def _request_live(self, key: tuple[int, int]) -> bool:
+        with self.request_lock:
+            return key not in self.active_cancellations and key not in self.canceled \
+                and key[0] == self.conversation_id
+
+    def _finish_request(self, key: tuple[int, int]) -> None:
+        with self.request_lock:
+            self.in_flight.discard(key)
+            self.active_cancellations.discard(key)
+
+    def _bind_page_request(self, key, payload, epoch) -> None:
+        if epoch is not self.page_epoch or not self._request_live(key):
+            self._finish_request(key)
+            return
+        try:
+            host = self._page_host()
+            if host is None:
+                self.executor.submit(self._answer, key, payload)
+            else:
+                self.executor.submit(self._page_request, key, payload, host.bind_request(), epoch)
+        except Exception as exc:
+            print(f"page request binding failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+            try:
+                if epoch is self.page_epoch and self._request_live(key):
+                    self.send_message(OP_ERROR, key[1], key[0], b"Could not open chat.")
+            finally:
+                self._finish_request(key)
+
+    def _page_request(self, key: tuple[int, int], payload: bytes, binding, epoch) -> None:
         conversation_id, request_id = key
+
+        def live():
+            return epoch is self.page_epoch and self._request_live(key)
+
         try:
             with self.backend_lock:
-                self.page_host.on_request(request_id, payload)
+                if live():
+                    self.page_host.on_request(request_id, payload, binding, live)
             self.processed.add(key)
         except Exception as exc:
             print(f"page request failed: {type(exc).__name__}", file=sys.stderr, flush=True)
-            reason = f"{type(exc).__name__}: {exc}".encode("ascii", "replace")[:200]
-            self.send_message(OP_ERROR, request_id, conversation_id, reason)
+            if live():
+                self.send_message(OP_ERROR, request_id, conversation_id, b"Could not answer this question.")
         finally:
-            self.in_flight.discard(key)
+            self._finish_request(key)
 
     # ----- control socket (tests and tools) ---------------------------------
 
@@ -562,6 +711,8 @@ class NavNetBridge:
         return "open"
 
     def control_command(self, request: dict) -> dict:
+        if not isinstance(request, dict):
+            return {"ok": False, "error": "control request must be an object"}
         command = request.get("cmd")
         if command == "stop":
             state = self.page_state()
@@ -583,22 +734,34 @@ class NavNetBridge:
                     "chatgpt_usage_limit_at": getattr(self.backend, "usage_limit_at", None),
                     "helper_state": getattr(self, "helper_state", "running")}
         if command == "inject":
-            self.inject(request.get("data", "").encode("latin-1"))
+            data = request.get("data", "")
+            if not isinstance(data, str) or len(data) > MAX_CONTROL_INJECT_BYTES:
+                return {"ok": False, "error": "invalid inject data length or type"}
+            try:
+                data = data.encode("latin-1")
+            except UnicodeEncodeError:
+                return {"ok": False, "error": "inject data must be Latin-1"}
+            self.inject(data)
             return {"ok": True}
         if command == "dump":
             path = request.get("path")
             if (not isinstance(path, str) or not Path(path).is_absolute()
                     or Path(path).suffix.lower() != ".png"):
                 return {"ok": False, "error": "dump requires an absolute .png path"}
-            png = self.dump_screen(float(request.get("timeout", 20)))
+            timeout = request.get("timeout", 20)
+            if type(timeout) not in (int, float) or not 0 < timeout <= MAX_CONTROL_DUMP_SECONDS:
+                return {"ok": False, "error": "invalid dump timeout"}
+            png = self.dump_screen(timeout)
             Path(path).write_bytes(png)
             return {"ok": True, "bytes": len(png)}
         if command == "block":
+            height = request.get("height", 120)
+            if type(height) is not int or not 1 <= height <= MAX_CONTROL_BLOCK_HEIGHT:
+                return {"ok": False, "error": "invalid block height"}
             # Synthetic image block, for throughput measurements.
             from PIL import Image, ImageDraw
 
             from . import imagecodec
-            height = int(request.get("height", 120))
             image = Image.new("L", (320, height), 255)
             draw = ImageDraw.Draw(image)
             for y in range(0, height, 12):
@@ -607,7 +770,7 @@ class NavNetBridge:
             started = time.monotonic()
             self.send_message(10, 0, self.page_conversation or 0, payload)
             return {"ok": True, "bytes": len(payload), "seconds": time.monotonic() - started}
-        return {"ok": False, "error": f"unknown command {command!r}"}
+        return {"ok": False, "error": "unknown control command"}
 
     def start_control(self, path: Path, *, tcp: Optional[bool] = None) -> None:
         bridge = self
@@ -616,25 +779,37 @@ class NavNetBridge:
 
         class Handler(socketserver.StreamRequestHandler):
             def handle(self):
-                self.request.settimeout(5)
+                deadline = time.monotonic() + CONTROL_READ_SECONDS
                 try:
-                    request = json.loads(self.rfile.readline(1048576))
+                    with io.BufferedReader(DeadlineReader(self.request, deadline, time.monotonic)) as stream:
+                        line = stream.readline(MAX_CONTROL_LINE_BYTES + 1)
+                    if not line.endswith(b"\n") or len(line) > MAX_CONTROL_LINE_BYTES:
+                        raise ValueError("invalid control request length")
+                    request = json.loads(line)
+                    if not isinstance(request, dict):
+                        raise ValueError("control request must be an object")
                     supplied = request.pop("token", "")
-                    if tcp and (not isinstance(supplied, str) or not hmac.compare_digest(supplied, token)):
+                    if tcp and (not isinstance(supplied, str) or not supplied.isascii()
+                                or not hmac.compare_digest(supplied, token)):
                         reply = {"ok": False, "error": "invalid control token"}
                     else:
                         reply = bridge.control_command(request)
                 except Exception as exc:
                     reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                self.request.settimeout(CONTROL_READ_SECONDS)
                 self.wfile.write((json.dumps(reply) + "\n").encode("utf-8"))
 
         path.parent.mkdir(parents=True, exist_ok=True)
         if tcp:
-            server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+            class Server(BoundedControlHandlers, socketserver.ThreadingTCPServer):
+                pass
+            server = Server(("127.0.0.1", 0), Handler)
             path = path.parent / "bridge.port"
         else:
             path.unlink(missing_ok=True)
-            server = socketserver.ThreadingUnixStreamServer(str(path), Handler)
+            class UnixServer(BoundedControlHandlers, socketserver.ThreadingUnixStreamServer):
+                pass
+            server = UnixServer(str(path), Handler)
         try:
             if tcp:
                 # Publish port last; the launcher holds the instance lock.
@@ -655,8 +830,8 @@ class NavNetBridge:
 
     def _answer(self, key: tuple[int, int], payload: bytes) -> None:
         conversation_id, request_id = key
-        if key in self.canceled or conversation_id != self.conversation_id:
-            self.in_flight.discard(key)
+        if not self._request_live(key):
+            self._finish_request(key)
             return
         try:
             effort, prompt = split_think_prefix(payload.decode("utf-8"))
@@ -675,11 +850,11 @@ class NavNetBridge:
             opcode = OP_ERROR
             answer = b"Response exceeds 16384 bytes; ask for a shorter answer."
         try:
-            if key not in self.canceled and conversation_id == self.conversation_id:
+            if self._request_live(key):
                 self.send_message(opcode, request_id, conversation_id, answer)
             self.processed.add(key)
         finally:
-            self.in_flight.discard(key)
+            self._finish_request(key)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:

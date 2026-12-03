@@ -3,11 +3,19 @@ from __future__ import annotations
 from .hostconfig import default_home
 
 import json
+import logging
 import os
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Optional
+
+from .localfiles import MAX_ENV_BYTES, read_bytes, warn_bad_file
+from .model_limits import AnswerBudget
+
+log = logging.getLogger(__name__)
 
 
 ECHO_DEMO = """\
@@ -73,6 +81,7 @@ class OpenAIBackend:
         self.client = OpenAI(**kwargs)
         self.model = model
         self.messages: list[dict[str, str]] = []
+        self._answer_lock = threading.Lock()
 
     def reset(self) -> None:
         self.messages.clear()
@@ -80,14 +89,43 @@ class OpenAIBackend:
     def answer(self, prompt: str) -> str:
         self.messages.append({"role": "user", "content": prompt})
         try:
-            response = self.client.responses.create(model=self.model, input=self.messages, store=False)
-            answer = response.output_text
+            budget = AnswerBudget()
+            answer = budget.run(self._answer_lock, self._response, list(self.messages), budget)
         except Exception:
             # Keep the failed user turn out of the next retry's context.
             self.messages.pop()
             raise
         self.messages.append({"role": "assistant", "content": answer})
         return answer
+
+    def _response(self, messages, budget):
+        from .chatgpt_auth import ChatGPTError
+        from .chatgpt_backend import sse_events, sse_lines
+
+        with self.client.responses.with_streaming_response.create(
+                model=self.model, input=messages, store=False, stream=True) as response:
+            for event in sse_events(sse_lines(response.iter_bytes())):
+                budget.check()
+                kind = event.get("type")
+                if kind == "response.output_text.delta":
+                    budget.add(event.get("delta", ""))
+                if kind in ("response.completed", "response.incomplete"):
+                    text = []
+                    size = 0
+                    for item in event.get("response", {}).get("output", []):
+                        if item.get("type") == "message":
+                            for part in item.get("content", []):
+                                if part.get("type") == "output_text":
+                                    value = part.get("text", "")
+                                    size += len(value)
+                                    text.append(value)
+                    from .model_limits import MAX_ANSWER_CHARS
+                    if size > MAX_ANSWER_CHARS:
+                        raise ChatGPTError("ChatGPT answer was too long")
+                    return "".join(text)
+                if kind in ("response.failed", "error"):
+                    raise ChatGPTError("ChatGPT response failed; check the PC log.")
+        raise ChatGPTError("ChatGPT stream ended before completion; try again.")
 
 
 THINK_PREFIX = "#think:"
@@ -132,6 +170,8 @@ class ChatCompletionsBackend:
         self.client = OpenAI(**kwargs)
         self.model = model
         self.messages: list[dict[str, str]] = []
+        self._answer_lock = threading.Lock()
+        self.clock = time.monotonic
 
     def reset(self) -> None:
         self.messages.clear()
@@ -153,6 +193,10 @@ class ChatCompletionsBackend:
         web and read pages before it answers; `progress(note)` is told what
         it looks up.
         """
+        budget = AnswerBudget(self.clock)
+        return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
+
+    def _complete(self, messages, effort, tools, progress, budget):
         options = dict(
             model=self.model,
             max_tokens=int(os.environ.get("NSPIREAI_MAX_TOKENS", "1500")),
@@ -160,31 +204,29 @@ class ChatCompletionsBackend:
         )
         if tools is None:
             response = self.client.chat.completions.create(messages=messages, **options)
-            return (response.choices[0].message.content or "").strip()
+            return budget.add(response.choices[0].message.content or "").strip()
 
-        from .webtools import tool_specs
+        from .webtools import prepare_tool_batch, tool_result, tool_specs
 
         specs = tool_specs()
         conversation = list(messages)
         for round_number in range(MAX_TOOL_ROUNDS + 1):
+            budget.check()
             last = round_number == MAX_TOOL_ROUNDS
             response = self.client.chat.completions.create(
                 messages=conversation, tools=specs,
                 tool_choice="none" if last else "auto", **options)
             message = response.choices[0].message
-            calls = [] if last else list(getattr(message, "tool_calls", None) or [])
+            content = budget.add(message.content or "")
+            calls = [] if last else (getattr(message, "tool_calls", None) or [])
             if not calls:
-                return (message.content or "").strip()
-            conversation.append(self._assistant_turn(message, calls))
-            for call in calls:
-                name, arguments = call.function.name, call.function.arguments or "{}"
-                if progress is not None:
-                    try:
-                        progress(tools.describe(name, arguments))
-                    except Exception:
-                        pass    # a note that cannot be shown must not cost the answer
-                conversation.append({"role": "tool", "tool_call_id": call.id,
-                                     "content": tools.call(name, arguments)})
+                return content.strip()
+            batch = prepare_tool_batch((call.id, call.function.name, call.function.arguments)
+                                       for call in calls)
+            conversation.append(self._assistant_turn(message, batch))
+            for call_id, name, arguments, error in batch:
+                conversation.append({"role": "tool", "tool_call_id": call_id,
+                                     "content": tool_result(tools, name, arguments, error, progress, budget)})
         return ""
 
     @staticmethod
@@ -193,10 +235,9 @@ class ChatCompletionsBackend:
         turn = {
             "role": "assistant",
             "content": message.content or "",
-            "tool_calls": [{"id": call.id, "type": "function",
-                            "function": {"name": call.function.name,
-                                         "arguments": call.function.arguments or "{}"}}
-                           for call in calls],
+            "tool_calls": [{"id": call_id, "type": "function",
+                            "function": {"name": name, "arguments": arguments}}
+                           for call_id, name, arguments, _ in calls],
         }
         # Preserve optional reasoning returned by compatible providers in tool rounds.
         reasoning = getattr(message, "reasoning_content", None)
@@ -209,13 +250,14 @@ class ChatCompletionsBackend:
         self.messages.append({"role": "user", "content": prompt})
         kwargs = self._effort_kwargs(effort)
         try:
-            response = self.client.chat.completions.create(
+            budget = AnswerBudget(self.clock)
+            response = budget.run(self._answer_lock, lambda: self.client.chat.completions.create(
                 model=self.model,
                 messages=[{"role": "system", "content": CALCULATOR_SYSTEM_PROMPT}] + self.messages,
                 max_tokens=600,
                 **kwargs,
-            )
-            answer = (response.choices[0].message.content or "").strip()
+            ))
+            answer = budget.add(response.choices[0].message.content or "").strip()
         except Exception:
             self.messages.pop()
             raise
@@ -229,6 +271,7 @@ class SetupNeeded(RuntimeError):
 
 
 ENV_LINE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+INVALID_ENV_VALUE = re.compile(r"[\x00\ud800-\udfff]")
 
 
 def read_env_file(path: Path) -> dict[str, str]:
@@ -239,9 +282,11 @@ def read_env_file(path: Path) -> dict[str, str]:
     """
     values: dict[str, str] = {}
     try:
-        with path.open(encoding="utf-8", errors="replace", newline="") as stream:
-            lines = [line.removesuffix("\r") for line in stream.read().split("\n")]
-    except OSError:
+        lines = read_bytes(path, MAX_ENV_BYTES).decode("utf-8", "surrogateescape").split("\n")
+    except FileNotFoundError:
+        return values
+    except (OSError, ValueError):
+        warn_bad_file(log, path)
         return values
     for line in lines:
         line = line.strip()
@@ -252,12 +297,18 @@ def read_env_file(path: Path) -> dict[str, str]:
         if key == "NSPIREAI_EXTRA_PROMPT" and value.startswith('"'):
             try:
                 decoded = json.loads(value)
-            except ValueError:
+            except (ValueError, TypeError, RecursionError):
                 pass  # also accept ordinary quoted values, like the other settings
             else:
                 if isinstance(decoded, str):
-                    values[key] = decoded
+                    if INVALID_ENV_VALUE.search(decoded):
+                        warn_bad_file(log, path)
+                    else:
+                        values[key] = decoded
                     continue
+        if INVALID_ENV_VALUE.search(value):
+            warn_bad_file(log, path)
+            continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
             value = value[1:-1]
         elif any(char.isspace() for char in value):
