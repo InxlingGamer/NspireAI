@@ -35,6 +35,7 @@ from .protocol import (
     OP_STATE,
     PAGE_DUMP_HEIGHT,
     PAGE_DUMP_WIDTH,
+    PAGE_REQUEST_BYTES,
 )
 
 log = logging.getLogger("nspireai.pagehost")
@@ -62,6 +63,7 @@ IME_TEXT_BYTES = 47         # IME_TEXT_CAP - 1 in src/page/page.c
 WORDS_FLAG = 0x80           # in OP_IME_REQ's page byte: English word suggestions
 WORD_CANDIDATES = 9         # as many as fit one bar are shown
 MAX_TOOL_NOTES = 8          # progress notes shown for one question
+MAX_USER_LABEL_CHARS = 80   # command label shown before a question
 
 # A short prompt for the tiny screen.  The page renders the Markdown and LaTeX
 # the model writes, and the web tools describe themselves.
@@ -429,16 +431,20 @@ class PageHost:
         self._send(OP_CLEAR, b"")
         for message in session.messages[-HISTORY_TURNS:]:
             if message["role"] == "user":
-                image = self.render.render_user_turn(self._user_display(message), self.cfg)
+                shown = self._user_display(message["content"], message.get("cmd"))
+                image = self.render.render_user_turn(shown, self.cfg)
                 self.send_image(KIND_USER, image, 0)
             else:
                 self.send_image(KIND_AI, self.render.render_markdown(message["content"], self.cfg), 0)
 
-    @staticmethod
-    def _user_display(message: dict) -> str:
-        cmd = message.get("cmd")
-        shown = auto_math(message["content"])
-        return f"[{cmd}] {shown}" if cmd else shown
+    def _user_display(self, text: str, cmd: Optional[str]) -> str:
+        # Every live turn fits the wire byte limit. Bound saved text to at
+        # most that many characters before passing it to math and layout.
+        shown = auto_math(text[:PAGE_REQUEST_BYTES])
+        label = cmd or ""
+        if len(text) > PAGE_REQUEST_BYTES or len(label) > MAX_USER_LABEL_CHARS:
+            shown += "\n" + self.render.TRUNCATED_NOTE
+        return f"[{label[:MAX_USER_LABEL_CHARS]}] {shown}" if label else shown
 
     # ----- screens -------------------------------------------------------
 
@@ -739,10 +745,8 @@ class PageHost:
                     self.words.learn_text(text)
                 except Exception as exc:
                     log.warning("words not learned: %s: %s", type(exc).__name__, exc)
-            shown = auto_math(text)
-            if label:
-                shown = f"[{label}] {shown}"
             if visible():
+                shown = self._user_display(text, label)
                 self.send_image(KIND_USER, self.render.render_user_turn(shown, self.cfg),
                                 request_id, live=current_page)
             if chat_too_long():

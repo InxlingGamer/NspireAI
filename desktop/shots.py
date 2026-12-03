@@ -9,10 +9,12 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
-from .core import setup_steps
+from .core import (CHECK_FIRST, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR,
+                   bundled_ndless_files, calculator_files, setup_steps)
 from .support import compatibility
 
-FILES_READY = dict(ndlessFolder=True, ndlessResources=True, page=True)
+FILES_READY = dict(ndlessFolder=True, ndlessFiles=[path.name for path in bundled_ndless_files(calculator_files()[1])],
+                   page=True, pageSize=4096)
 SETUP_DONE = setup_steps(ti_found=True, student_running=False, connected=True, check=FILES_READY,
                          signed_in=True, api_key_saved=False)
 SETUP_INCOMPLETE = setup_steps(ti_found=True, student_running=False, connected=None, check={},
@@ -25,7 +27,7 @@ SETUP_STUDENT_OPEN = setup_steps(ti_found=True, student_running=True, connected=
 
 def checked(model, version, **files):
     record = dict(platformName=model, os=version, **files)
-    return dict(compatibility(record), **files, time="2026-12-03T12:00:00-05:00")
+    return dict(compatibility(record), **files, id="serial:example", time="2026-12-03T12:00:00-05:00")
 
 
 STATES = {
@@ -57,13 +59,19 @@ STATES = {
     "check-blocked-student": dict(setupSteps=SETUP_STUDENT_OPEN, studentRunning=True),
     "page-never-opened": dict(bridge="running", bridgeText="Running", pageState="none",
                               calculatorConnected=True, showPageHint=True),
-    "install-confirm": dict(setupSteps=SETUP_INCOMPLETE),
+    "install-check-first": dict(setupSteps=SETUP_INCOMPLETE),
+    "install-unsupported": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked("CX II CAS", "6.5.0.1")),
+    "install-unknown": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked(None, None)),
+    "install-confirm": dict(setupSteps=SETUP_INCOMPLETE,
+                            lastCheck=checked("CX II CAS", "6.4.0.74", page=False)),
+    "install-replace": dict(setupSteps=SETUP_INCOMPLETE,
+                            lastCheck=checked("CX II CAS", "6.4.0.74", page=True, pageSize=None)),
     "install-copying": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
-                            calculatorProgress="Copying files to the calculator…"),
-    "install-checking": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
-                             calculatorProgress="Checking the copied files…"),
-    "install-checking-partial": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
-                                     calculatorProgress="Checking what was copied…"),
+                            calculatorProgress=COPYING_CALCULATOR_FILES),
+    "install-different-device": dict(setupSteps=SETUP_INCOMPLETE,
+                                     lastCheck=checked("CX II CAS", "6.4.0.74", page=False)),
+    "check-multiple-devices": dict(setupSteps=SETUP_INCOMPLETE),
+    "check-usb-busy": dict(setupSteps=SETUP_INCOMPLETE),
     "install-success": dict(lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
     "install-failed": dict(setupSteps=SETUP_INCOMPLETE),
     "api-ready": dict(useApiKey=True, apiKeySaved=True, signedIn=False, planUsage=False),
@@ -79,7 +87,11 @@ NOTICES = {
     "home-check-blocked-bridge": ("warning", "Stop the bridge first", ""),
     "home-check-blocked-student": ("warning", "Close TI-Nspire Student Software first", ""),
     "home-check-timeout": ("warning", "The calculator did not answer in time. Check the USB cable and try again.", ""),
-    "home-install-success": ("success", "Files copied and verified.", ""),
+    "home-install-check-first": ("warning", CHECK_FIRST, ""),
+    "home-install-different-device": ("warning", DIFFERENT_CALCULATOR, ""),
+    "home-check-multiple-devices": ("warning", "More than one calculator is connected; unplug the others", ""),
+    "home-check-usb-busy": ("warning", "Stop the bridge first", ""),
+    "home-install-success": ("success", "Calculator files are ready.", ""),
     "home-install-failed": ("warning", "Could not copy all the files. Check the USB cable and try again.", ""),
     "settings-advanced-invalid": ("warning", "Enter a valid OpenAI API key.", ""),
     "settings-advanced-saved": ("success", "OpenAI API key saved.", ""),
@@ -110,10 +122,12 @@ def capture(app, window, controller, folder: Path, scheme: str):
 
     normal_width, normal_height = window.width(), window.height()
     defaults = dict(controller.state, **STATES["stopped"])
-    defaults.update(setupSteps=SETUP_DONE, tiFound=True, studentRunning=False)
+    defaults.update(setupSteps=SETUP_DONE, tiFound=True, studentRunning=False, lastCheck={})
     settings = window.findChild(QObject, "settingsPage")
     key_input = window.findChild(QObject, "apiKeyInput")
     install_notice = window.findChild(QObject, "installNotice")
+    install_notice.setProperty("enter", None)
+    install_notice.setProperty("exit", None)
 
     def run(index=0):
         if index > 0:
@@ -134,8 +148,11 @@ def capture(app, window, controller, folder: Path, scheme: str):
         window.setProperty("currentPage", page)
         if page == 2:
             QTimer.singleShot(100, lambda: settings.scrollToAdvanced(name.startswith("settings-advanced")))
-        if name == "home-install-confirm":
-            install_notice.open()
+        if name in ("home-install-confirm", "home-install-replace", "home-install-unsupported", "home-install-unknown"):
+            with_check = controller.state["lastCheck"]
+            # Screenshot mode uses a temporary profile and never contacts the calculator.
+            controller.core.set_app_setting("last_calculator_check", with_check)
+            controller.requestInstall()
         if name in NOTICES:
             controller.notice.emit(*NOTICES[name])
         QTimer.singleShot(700, lambda: run(index + 1))

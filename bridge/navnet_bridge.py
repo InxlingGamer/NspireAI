@@ -945,13 +945,26 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: Optional[list[str]] = None, *, api_key: Optional[str] = None) -> int:
     args = parse_args(argv or sys.argv[1:])
-    from .hostlock import InstanceLock
+    from .hostlock import InstanceLock, USB_BUSY, UsbMutex
     home = default_home()
     try:
         lock = InstanceLock(home / "bridge.lock")
-    except BlockingIOError as exc:
-        print(str(exc), file=sys.stderr)
+    except BlockingIOError:
+        print(USB_BUSY, file=sys.stderr)
         return 75
+    try:
+        try:
+            usb = UsbMutex()
+        except BlockingIOError:
+            print(USB_BUSY, file=sys.stderr)
+            return 75
+        with usb:
+            return _run_locked(args, home, api_key)
+    finally:
+        lock.close()
+
+
+def _run_locked(args, home: Path, api_key: Optional[str]) -> int:
     bridge = None
     previous = {}
     try:
@@ -977,7 +990,6 @@ def main(argv: Optional[list[str]] = None, *, api_key: Optional[str] = None) -> 
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
-            lock.close()
 
 
 if __name__ == "__main__":

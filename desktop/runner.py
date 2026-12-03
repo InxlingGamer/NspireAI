@@ -9,7 +9,8 @@ Cancelling a start: while the bridge waits for USB, the app may write
 <home>/.cancel-start-<pid>. run_bridge.py imports bridge.navnet_bridge (the
 module that takes the USB lock and opens the TI helper) only after the USB
 wait. An import hook on that module and the cancel watcher share one lock:
-either the watcher exits first (nothing has been opened, no lock is held),
+either the watcher exits first (no TI helper has opened and Windows releases
+the USB mutex),
 or the import has passed the hook and the watcher never exits. There is no
 moment where both can happen.
 """

@@ -10,7 +10,11 @@ import com.ti.et.navnetcommproxy.NavNetCommProxy;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -22,8 +26,8 @@ import java.util.concurrent.TimeoutException;
 public final class NspireRemoteControl {
     private static final String DOCUMENTS = "/";
     private static final String NDLESS = "ndless";
-    private static final String NDLESS_RESOURCES = "ndless_resources.tns";
     private static final String NSPIREAI_PAGE = "nspire_ai.tns";
+    private static final String TNS = ".tns";
     private static final int WAIT_MS = positiveEnv("NSPIRE_NODE_WAIT_MS", 30000);
     private static final int POLL_MS = 250;
     private static final int KEY_TIMEOUT_MS = positiveEnv("NSPIRE_KEY_TIMEOUT_MS", 10000);
@@ -45,8 +49,8 @@ public final class NspireRemoteControl {
     private static INodeID waitForNode(NavNetCommProxy proxy) throws Exception {
         long deadline = System.currentTimeMillis() + WAIT_MS;
         while (System.currentTimeMillis() < deadline) {
-            INodeID[] nodes = proxy.getConnectedNodes();
-            if (nodes != null && nodes.length > 0) return nodes[0];
+            INodeID node = CalculatorInstall.onlyNode(proxy.getConnectedNodes());
+            if (node != null) return node;
             Thread.sleep(POLL_MS);
         }
         throw new IllegalStateException("no connected TI-Nspire node within " + WAIT_MS + " ms");
@@ -84,17 +88,38 @@ public final class NspireRemoteControl {
         return name;
     }
 
-    private static Boolean hasEntry(Iterable<FileAttributesProxy> entries, String name, boolean directory) {
-        if (entries == null) return null;
+    private static FileAttributesProxy findEntry(Iterable<FileAttributesProxy> entries, String name,
+                                                 boolean directory) {
         for (FileAttributesProxy entry : entries) {
-            if (name.equals(entryName(entry)) && entry.isDirectory() == directory) return true;
+            if (name.equalsIgnoreCase(entryName(entry)) && entry.isDirectory() == directory) return entry;
         }
-        return false;
+        return null;
+    }
+
+    private static Set<String> ndlessFiles(Iterable<FileAttributesProxy> entries) {
+        if (entries == null) return null;
+        Set<String> files = new LinkedHashSet<>();
+        for (FileAttributesProxy entry : entries) {
+            String name = entryName(entry);
+            if (name == null || name.isBlank()) return null;
+            if (!entry.isDirectory() && name.toLowerCase(java.util.Locale.ROOT).endsWith(TNS)) files.add(name);
+        }
+        return files;
+    }
+
+    private static String stableId(INodeInfo info) {
+        String serial = orNull(() -> info.getSerialNumber());
+        if (serial != null && !serial.isBlank()) return "serial:" + serial.strip();
+        String electronic = orNull(() -> info.getElectronicId());
+        return electronic != null && !electronic.isBlank() ? "electronic:" + electronic.strip() : null;
     }
 
     private static String jsonValue(Object value) {
         if (value == null || value instanceof Number || value instanceof Boolean) {
             return String.valueOf(value);
+        }
+        if (value instanceof Set<?> values) {
+            return "[" + String.join(",", values.stream().map(NspireRemoteControl::jsonValue).toList()) + "]";
         }
         StringBuilder quoted = new StringBuilder("\"");
         for (char ch : value.toString().toCharArray()) {
@@ -105,27 +130,95 @@ public final class NspireRemoteControl {
         return quoted.append('"').toString();
     }
 
-    private static void check(NavNetCommProxy proxy, INodeID node) {
+    private record Check(String id, String os, String folderName, Set<String> files,
+                         Boolean page, String pageName, Long pageSize, String json) { }
+
+    private static Check check(NavNetCommProxy proxy, INodeID node) {
         INodeInfo info = orNull(() -> proxy.getNodeInfo(node));
         var software = orNull(() -> info.getNodeSWVersionsInfo());
         var platform = orNull(() -> info.getPlatformInfo());
         var documents = orNull(() -> proxy.enumDirectory(node, DOCUMENTS));
-        Boolean folder = orNull(() -> hasEntry(documents, NDLESS, true));
-        Boolean resources = folder;
-        if (Boolean.TRUE.equals(folder)) {
-            resources = orNull(() -> hasEntry(proxy.enumDirectory(node, DOCUMENTS + NDLESS),
-                                              NDLESS_RESOURCES, false));
+        if (documents != null && documents.stream().anyMatch(entry -> {
+            String name = entryName(entry);
+            return name == null || name.isBlank();
+        })) documents = null;
+        var folderEntry = documents == null ? null : findEntry(documents, NDLESS, true);
+        Boolean folder = documents == null ? null : folderEntry != null;
+        String folderName = folderEntry == null ? null : entryName(folderEntry);
+        Set<String> files = folder == null ? null : Set.of();
+        if (folderName != null) {
+            files = orNull(() -> ndlessFiles(proxy.enumDirectory(node, DOCUMENTS + folderName)));
         }
-        System.out.println("CHECK {\"name\":" + jsonValue(orNull(() -> info.getName()))
+        var pageEntry = documents == null ? null : findEntry(documents, NSPIREAI_PAGE, false);
+        Boolean page = documents == null ? null : pageEntry != null;
+        String pageName = pageEntry == null ? NSPIREAI_PAGE : entryName(pageEntry);
+        Long pageSize = pageEntry != null && pageEntry.getSize() > 0 ? pageEntry.getSize() : null;
+        String id = stableId(info);
+        String os = orNull(() -> version(software.getVersion()));
+        String json = "{\"name\":" + jsonValue(orNull(() -> info.getName()))
+                + ",\"id\":" + jsonValue(id)
                 + ",\"nodeType\":" + jsonValue(orNull(() -> info.getNodeTypeCode()))
                 + ",\"hardwareVersion\":" + jsonValue(orNull(() -> info.getHardwareVersion()))
-                + ",\"os\":" + jsonValue(orNull(() -> version(software.getVersion())))
+                + ",\"os\":" + jsonValue(os)
                 + ",\"boot2\":" + jsonValue(orNull(() -> version(software.getBoot2Version())))
                 + ",\"platformName\":" + jsonValue(orNull(() -> platform.getName()))
                 + ",\"platformVersion\":" + jsonValue(orNull(() -> version(platform.getVersion())))
                 + ",\"ndlessFolder\":" + jsonValue(folder)
-                + ",\"ndlessResources\":" + jsonValue(resources)
-                + ",\"page\":" + jsonValue(orNull(() -> hasEntry(documents, NSPIREAI_PAGE, false))) + "}");
+                + ",\"ndlessFiles\":" + jsonValue(files)
+                + ",\"page\":" + jsonValue(page)
+                + ",\"pageSize\":" + jsonValue(pageSize) + "}";
+        return new Check(id, os, folderName, files, page, pageName, pageSize, json);
+    }
+
+    private static void printCheck(Check check) {
+        System.out.println("CHECK " + check.json());
+    }
+
+    private static void verifyConnectedCalculator(NavNetCommProxy proxy, String expectedId) throws Exception {
+        INodeID connected = CalculatorInstall.onlyNode(proxy.getConnectedNodes());
+        INodeInfo info = connected == null ? null : proxy.getNodeInfo(connected);
+        CalculatorInstall.verifyIdentity(expectedId, stableId(info));
+    }
+
+    private static void install(NavNetCommProxy proxy, INodeID node, String[] args) throws Exception {
+        String expectedId = args[1];
+        String expectedOs = args[2];
+        File page = new File(args[3]);
+        boolean replaceUnknown = Boolean.parseBoolean(args[4]);
+        if (!page.isFile() || !NSPIREAI_PAGE.equals(page.getName()))
+            throw new IllegalArgumentException("install requires a bundled " + NSPIREAI_PAGE);
+        List<File> files = new ArrayList<>();
+        for (int i = 5; i < args.length; i++) {
+            File source = new File(args[i]);
+            if (!source.isFile() || !source.getName().endsWith(TNS))
+                throw new IllegalArgumentException("install requires bundled Ndless .tns files");
+            files.add(source);
+        }
+
+        Check before = check(proxy, node);
+        CalculatorInstall.verifyDevice(expectedId, before.id(), expectedOs, before.os());
+        printCheck(before);
+        if (before.files() == null)
+            throw new IllegalStateException("Could not list the calculator files. Run Check calculator.");
+        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSize(), page.length(), replaceUnknown);
+        boolean createNdless = before.folderName() == null;
+        String folderName = createNdless ? NDLESS : before.folderName();
+        Set<String> existing = new LinkedHashSet<>(before.files());
+        for (File source : files) {
+            String name = source.getName();
+            if (!CalculatorInstall.needsNdlessFile(existing, name)) continue;
+            verifyConnectedCalculator(proxy, expectedId);
+            put(proxy, node, source.getPath(), folderName + "/" + name, createNdless);
+            createNdless = false;
+            existing.add(name);
+        }
+        if (copyPage) {
+            verifyConnectedCalculator(proxy, expectedId);
+            put(proxy, node, page.getPath(), before.pageName(), false);
+        }
+        Check after = check(proxy, node);
+        CalculatorInstall.verifyDevice(expectedId, after.id(), expectedOs, after.os());
+        printCheck(after);
     }
 
     private static void saveScreen(NavNetCommProxy proxy, INodeID node, String path) throws Exception {
@@ -235,7 +328,8 @@ public final class NspireRemoteControl {
     private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
                             boolean createNdless) throws Exception {
         File source = new File(local);
-        if (!source.isFile() || !source.getName().endsWith(".tns") || !remote.endsWith(".tns"))
+        if (!source.isFile() || !source.getName().endsWith(TNS)
+                || !remote.toLowerCase(java.util.Locale.ROOT).endsWith(TNS))
             throw new IllegalArgumentException("put requires an existing .tns and a .tns destination");
         byte[] bytes = java.nio.file.Files.readAllBytes(source.toPath());
         String want = sha256(bytes);
@@ -262,6 +356,7 @@ public final class NspireRemoteControl {
 
     private static void usage() {
         System.err.println("usage: NspireRemoteControl info|check|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put [--create-ndless] <local.tns> <remote.tns> [...]");
+        System.err.println("install: install <expected-id> <expected-os> <nspire_ai.tns> <replace-unknown:true|false> <ndless.tns> [...]");
         System.err.println("key names use TI tokens such as ~home~, ~menu~, ~down~, ~enter~");
         System.err.println("diagnostics: download <remote> <absolute-new-local-path>|verify-program <local.tns>|delete-legacy <approved-path>...|remove-failed-program");
     }
@@ -279,7 +374,12 @@ public final class NspireRemoteControl {
             INodeID node = waitForNode(proxy);
             String command = args[0];
             if (command.equals("check") && args.length == 1) {
-                check(proxy, node);
+                printCheck(check(proxy, node));
+                return;
+            }
+            if (command.equals("install") && args.length >= 6
+                    && (args[4].equals("true") || args[4].equals("false"))) {
+                install(proxy, node, args);
                 return;
             }
             if (command.equals("put") && args.length >= 3) {
@@ -549,6 +649,7 @@ public final class NspireRemoteControl {
             System.exit(2);
         } catch (Exception error) {
             exitCode = 1;
+            System.out.println("ERROR " + error.getMessage());
             throw error;
         } finally {
             /* A timed-out native event call may leave TI's RMI worker blocked

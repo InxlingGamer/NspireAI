@@ -27,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,8 +36,9 @@ BUILD_LOCK_NAME = "build.lock"
 SCRIPTS = ["scripts/win/run_bridge.py", "scripts/probe-nspire-usb.py", "scripts/chatgpt.py",
            "scripts/pagectl.py", "scripts/contextpacks.py"]
 HELPER_CLASSES = ("NspireNavnetHelper.class", "NspireNavnetHelper$1.class",
-                  "NspireNavnetHelper$2.class", "NspireRemoteControl.class")
-HELPER_SOURCES = ("NspireNavnetHelper.java", "NspireRemoteControl.java")
+                  "NspireNavnetHelper$2.class", "NspireRemoteControl.class",
+                  "NspireRemoteControl$Check.class", "CalculatorInstall.class")
+HELPER_SOURCES = ("NspireNavnetHelper.java", "NspireRemoteControl.java", "CalculatorInstall.java")
 QML_FILES = ("ContextPage.qml", "Glyph.qml", "HomePage.qml", "InfoBar.qml", "LogPage.qml",
              "Main.qml", "NavItem.qml", "PageHeader.qml", "qmldir", "SectionLabel.qml",
              "SettingsCard.qml", "SettingsPage.qml", "SetupChecklist.qml", "StateText.qml", "Theme.qml")
@@ -448,21 +450,31 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
     if args.dev:
         return
 
-    # The release zip: the app folder (including the calculator files) + README.
-    readme = ROOT / "packaging" / "app" / "README-FIRST.txt"
-    top = f"NspireAI-{version}/"
-    zip_path.parent.mkdir(exist_ok=True)
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for path in sorted(folder.rglob("*")):
-            if path.is_file():
-                archive.write(path, top + path.relative_to(folder).as_posix())
-        archive.write(readme, top + "README-FIRST.txt")
-        archive.writestr(top + "VERSION.txt", json.dumps(info, indent=2) + "\n")
+    write_release_zip(zip_path, folder, ROOT / "packaging/app/README-FIRST.txt", version, info)
     if not subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}"], cwd=ROOT,
                           capture_output=True).stdout.strip():
         subprocess.run(["git", "tag", f"v{version}", sha], cwd=ROOT, check=True)
         print(f"Tagged {sha[:8]} as v{version} (local only, not pushed).")
     print("ZIP:", zip_path, f"{zip_path.stat().st_size / 1e6:.0f} MB")
+
+
+def write_release_zip(zip_path, folder, readme, version, info):
+    top = f"NspireAI-{version}/"
+    zip_path.parent.mkdir(exist_ok=True)
+    temporary = tempfile.NamedTemporaryFile(dir=zip_path.parent, prefix=zip_path.name + ".",
+                                            suffix=".tmp", delete=False)
+    temp_path = Path(temporary.name)
+    try:
+        with temporary, zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED,
+                                        compresslevel=9) as archive:
+            for path in sorted(folder.rglob("*")):
+                if path.is_file():
+                    archive.write(path, top + path.relative_to(folder).as_posix())
+            archive.write(readme, top + "README-FIRST.txt")
+            archive.writestr(top + "VERSION.txt", json.dumps(info, indent=2) + "\n")
+        os.replace(temp_path, zip_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":

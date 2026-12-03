@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from bridge.bridge import DEFAULT_OPENAI_MODEL, env_file_path, read_env_file
 from bridge.hostconfig import default_home
-from bridge.hostlock import InstanceLock
+from bridge.hostlock import InstanceLock, USB_BUSY, UsbMutex
 from bridge.control import call
 
 OPENAI_API_URL = "https://api.openai.com/v1"
@@ -18,20 +18,19 @@ OPENAI_API_URL = "https://api.openai.com/v1"
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     desktop = argv[:1] == ["--desktop"]
-    api_key = None
     model = DEFAULT_OPENAI_MODEL
     values = read_env_file(env_file_path())
     if desktop:
         argv = argv[1:]
-        api_key = os.environ.pop("OPENAI_API_KEY", None)
         if argv == ["openai"]:
             model = os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
-            if not api_key:
-                raise RuntimeError("Save an OpenAI API key in Settings first.")
         # Use only the saved desktop credentials and the OpenAI endpoint.
         values = {key: value for key, value in values.items()
                   if key.upper() not in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_LOG")}
     apply_env(values)
+    api_key = os.environ.pop("OPENAI_API_KEY", None)
+    if desktop and argv == ["openai"] and not api_key:
+        raise RuntimeError("Save an OpenAI API key in Settings first.")
     backend = argv[0] if argv else os.environ.get("NSPIRE_AI_BACKEND", "echo")
     if len(argv) > 1 or backend not in ("echo", "openai", "chatgpt"):
         print("usage: run-bridge.cmd [echo|openai|chatgpt]", file=sys.stderr)
@@ -41,7 +40,7 @@ def main(argv=None):
         lock = InstanceLock(home / "bridge.lock")
     except BlockingIOError:
         if os.environ.get("NSPIREAI_NO_TAKEOVER") == "1":
-            print("another bridge owns the USB session; takeover disabled", file=sys.stderr)
+            print(USB_BUSY + "; takeover disabled", file=sys.stderr)
             return 75
         try:
             request = {"cmd": "stop"}
@@ -71,8 +70,18 @@ def main(argv=None):
         time.sleep(8)
     else:
         lock.close()
-    # main() acquires the lock again before opening any helper; racing starts
-    # safely refuse, rather than sharing USB ownership.
+    try:
+        usb = UsbMutex()
+    except BlockingIOError:
+        print(USB_BUSY, file=sys.stderr)
+        return 75
+    # Keep USB ownership through the gate and the bridge. On Windows the
+    # bridge's direct entry point can acquire the mutex again on this thread.
+    with usb:
+        return run_with_usb(backend, desktop, model, api_key)
+
+
+def run_with_usb(backend, desktop, model, api_key):
     from bridge.winhost import require_student_closed
     require_student_closed()
     if os.environ.get("NSPIRE_SKIP_USB_GATE") != "1":
@@ -97,7 +106,7 @@ def main(argv=None):
     from bridge.navnet_bridge import main as run
     if desktop and backend == "openai":
         return run(["--backend", backend, "--model", model, "--base-url", OPENAI_API_URL], api_key=api_key)
-    return run(["--backend", backend])
+    return run(["--backend", backend], api_key=api_key)
 
 
 def apply_env(values):

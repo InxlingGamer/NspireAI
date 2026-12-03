@@ -34,7 +34,10 @@ ApplicationWindow {
     Connections {
         target: app
         function onNotice(severity, title, message) { window.addNotice(severity, title, message) }
-        function onConfirmInstall() { installNotice.open() }
+        function onConfirmInstall(replacePage) {
+            installNotice.replacePage = replacePage
+            installNotice.open()
+        }
         function onStateChanged() {
             if (app.state.planNoticePending && !planNotice.opened) planNotice.open()
             else if (!app.state.planNoticePending && planNotice.opened) planNotice.close()
@@ -48,14 +51,15 @@ ApplicationWindow {
         popupType: Popup.Item
         width: Math.min(460, window.width - 48)
         modal: true
-        title: "Copy NspireAI to the calculator?"
+        property bool replacePage: false
+        title: replacePage ? "Replace NspireAI on the calculator?" : "Copy NspireAI to the calculator?"
         contentItem: Label {
             text: "Close NspireAI on the calculator first."
             wrapMode: Text.Wrap
         }
         footer: DialogButtonBox {
             Button {
-                text: "Copy"
+                text: installNotice.replacePage ? "Replace" : "Copy"
                 highlighted: true
                 DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
             }
@@ -66,7 +70,7 @@ ApplicationWindow {
             onAccepted: installNotice.accept()
             onRejected: installNotice.reject()
         }
-        onAccepted: app.installCalculator()
+        onAccepted: app.installCalculator(replacePage)
     }
 
     Dialog {

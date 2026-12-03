@@ -16,8 +16,9 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .core import (AppCore, CREATE_NO_WINDOW, DEFAULT_OPENAI_MODEL, ROOT, SETUP_HELP_URL, UserError,
-                   bridge_restart_pending, is_problem, license_file, script_command, setup_steps)
+from .core import (AppCore, COPYING_CALCULATOR_FILES, CREATE_NO_WINDOW, DEFAULT_OPENAI_MODEL, ROOT, SETUP_HELP_URL,
+                   STOP_BRIDGE_FIRST, UserError, bridge_restart_pending, confirm_page_replacement,
+                   is_problem, license_file, require_install_check, script_command, setup_steps)
 from bridge.winhost import CLOSE_STUDENT
 
 HERE = Path(__file__).resolve().parent
@@ -66,7 +67,7 @@ class Controller(QObject):
     showWindow = Signal()
     windowHidden = Signal()               # the window was closed (QML onClosing)
     quitRequested = Signal()
-    confirmInstall = Signal()
+    confirmInstall = Signal(bool)
     _result = Signal(object)
 
     def __init__(self, core: AppCore):
@@ -328,19 +329,26 @@ class Controller(QObject):
         if self._state["busy"]:
             return
         if self._state["bridge"] != "stopped":
-            self.notice.emit("warning", "Stop the bridge first", "")
+            self.notice.emit("warning", STOP_BRIDGE_FIRST, "")
         elif self._state["studentRunning"]:
             self.notice.emit("warning", CLOSE_STUDENT, "")
         else:
-            self.confirmInstall.emit()
+            check = self.core.last_calculator_check()
+            try:
+                require_install_check(check)
+            except UserError as exc:
+                self.notice.emit("warning", str(exc), "")
+                return
+            self.confirmInstall.emit(confirm_page_replacement(check))
 
-    @Slot()
-    def installCalculator(self):
+    @Slot(bool)
+    def installCalculator(self, replace_page=False):
         def progress(message):
             self._result.emit(lambda: self._set(calculatorProgress=message))
 
-        self._calculator_task(lambda: self.core.install_calculator(progress), busy="install-calculator",
-                              message="Checking the calculator…", success="Files copied and verified.")
+        self._calculator_task(lambda: self.core.install_calculator(progress, replace_page=replace_page),
+                              busy="install-calculator", message=COPYING_CALCULATOR_FILES,
+                              success="Calculator files are ready.")
 
     @Slot()
     def showSetupChecklist(self):

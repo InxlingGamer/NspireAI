@@ -12,8 +12,8 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch, Mock
-from bridge import winhost
+from unittest.mock import patch, Mock, MagicMock
+from bridge import hostlock, winhost
 from bridge.hostlock import InstanceLock
 from bridge.navnet_bridge import NavNetBridge
 from bridge.control import call
@@ -44,8 +44,8 @@ class WindowsHostTests(unittest.TestCase):
 
     def prebuilt(self, source):
         (source / 'build').mkdir()
-        for name in ('NspireNavnetHelper', 'NspireRemoteControl'):
-            (source / 'build' / (name + '.class')).touch()
+        for name in ("NspireNavnetHelper.class", *winhost.REMOTE_CLASSES):
+            (source / "build" / name).touch()
 
     def test_override_and_invalid_override(self):
         self.assertEqual(winhost.locate_ti_home(), self.ti.resolve())
@@ -146,6 +146,19 @@ class WindowsHostTests(unittest.TestCase):
             process.kill.assert_called_once()
             self.assertEqual(process.wait.call_args_list, [unittest.mock.call(timeout=60), unittest.mock.call()])
             owner.return_value.cleanup.assert_called_once_with(77)
+
+    def test_remote_preserves_refusal_for_desktop_to_display(self):
+        command = ["java", "NspireRemoteControl", "check"]
+        refusal = b"ERROR More than one calculator is connected; unplug the others\n"
+        process = Mock(pid=77, wait=Mock(return_value=1))
+        with patch.object(winhost, "helper_command", return_value=(command, self.ti / "lib")), \
+                patch.object(winhost, "ServerOwner"), \
+                patch.object(winhost.tempfile, "TemporaryFile", return_value=io.BytesIO(refusal)), \
+                patch.object(winhost.subprocess, "Popen") as launch:
+            launch.return_value.__enter__.return_value = process
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                winhost.run_remote(("check",), timeout=60)
+        self.assertEqual(error.exception.output, refusal.decode("ascii"))
 
     def test_missing_and_stale_classes(self):
         source = self.helper_tree()
@@ -307,15 +320,18 @@ class WindowsEntrypointTests(unittest.TestCase):
         self.environment = patch.dict(os.environ, {'NSPIRE_SKIP_USB_GATE': '1'}, clear=True)
         self.environment.start()
         self.addCleanup(self.environment.stop)
-        self.env = patch.object(self.launcher, 'read_env_file', return_value={})
-        self.env.start()
-        self.addCleanup(self.env.stop)
+        env_file = patch.object(self.launcher, 'read_env_file', return_value={})
+        self.env = env_file.start()
+        self.addCleanup(env_file.stop)
         self.path = patch.object(self.launcher, 'env_file_path', return_value=Path('unused'))
         self.path.start()
         self.addCleanup(self.path.stop)
         self.home = patch.object(self.launcher, 'default_home', return_value=Path('unused'))
         self.home.start()
         self.addCleanup(self.home.stop)
+        mutex = patch.object(self.launcher, "UsbMutex")
+        self.mutex = mutex.start()
+        self.addCleanup(mutex.stop)
 
     def test_takeover_disabled_never_contacts_or_starts_helper(self):
         os.environ['NSPIREAI_NO_TAKEOVER'] = '1'
@@ -346,7 +362,7 @@ class WindowsEntrypointTests(unittest.TestCase):
             self.assertEqual(call_control.call_args.args[0], {'cmd': 'stop'})
             sleep.assert_any_call(8)
             lock.close.assert_called_once()
-            run.assert_called_once_with(['--backend', 'echo'])
+            run.assert_called_once_with(['--backend', 'echo'], api_key=None)
             self.assertEqual(os.environ['NSPIRE_CLIENT_SERVICE_ID'], '0x5001')
             self.assertEqual(os.environ['NSPIRE_NAVNET_INITIAL_READ_DELAY_MS'], '0')
 
@@ -380,6 +396,72 @@ class WindowsEntrypointTests(unittest.TestCase):
                 self.launcher.main(['echo'])
             run.assert_not_called()
 
+    def test_launcher_refuses_busy_machine_mutex_before_usb_probe(self):
+        os.environ.pop("NSPIRE_SKIP_USB_GATE")
+        self.mutex.side_effect = BlockingIOError
+        with patch.object(self.launcher, "InstanceLock"), \
+                patch.object(winhost, "require_student_closed") as student, \
+                patch.object(self.launcher.subprocess, "run") as probe, \
+                patch("bridge.navnet_bridge.main") as bridge, \
+                patch("sys.stderr", new_callable=io.StringIO) as error:
+            self.assertEqual(self.launcher.main(["echo"]), 75)
+        self.assertIn(hostlock.USB_BUSY, error.getvalue())
+        self.mutex.assert_called_once_with()
+        student.assert_not_called()
+        probe.assert_not_called()
+        bridge.assert_not_called()
+
+    def test_cli_key_reaches_backend_argument_but_no_child(self):
+        from bridge import webtools
+
+        os.environ.pop("NSPIRE_SKIP_USB_GATE")
+        guard = self.mutex.return_value
+
+        def check_child_environment():
+            self.assertNotIn("OPENAI_API_KEY", os.environ)
+            guard.__enter__.assert_called_once_with()
+            guard.__exit__.assert_not_called()
+
+        def discover():
+            check_child_environment()
+
+        def probe(*args, **kwargs):
+            check_child_environment()
+            self.assertEqual(Path(args[0][1]).name, "probe-nspire-usb.py")
+            return Mock(returncode=0, stdout='{"handhelds":[{"product":57378}]}')
+
+        def worker(command, **kwargs):
+            check_child_environment()
+            self.assertEqual(command[-1], webtools.DDGS_WORKER_FLAG)
+            return MagicMock(stdin=io.BytesIO(), stdout=io.BytesIO(b'{"results":[]}'),
+                             wait=Mock(return_value=0), poll=Mock(return_value=0))
+
+        for backend, values, key in (("openai", {"OPENAI_API_KEY": "file-key"}, "file-key"),
+                                     ("chatgpt", {}, "inherited-key")):
+            with self.subTest(backend=backend):
+                os.environ["OPENAI_API_KEY"] = "inherited-key"
+                self.env.return_value = values
+                guard.reset_mock()
+
+                def run(argv, *, api_key):
+                    check_child_environment()
+                    self.assertEqual(argv, ["--backend", backend])
+                    self.assertEqual(api_key, key)
+                    self.assertEqual(webtools._search_ddgs_isolated("query", 1, 1), [])
+                    return 0
+
+                with patch.object(self.launcher, "InstanceLock"), \
+                        patch.object(winhost, "require_student_closed", side_effect=discover) as student, \
+                        patch.object(self.launcher.subprocess, "run", side_effect=probe) as usb_probe, \
+                        patch.object(webtools.subprocess, "Popen", side_effect=worker) as ddgs, \
+                        patch.object(webtools, "run_with_timeout", side_effect=lambda work, *_: work()), \
+                        patch("bridge.navnet_bridge.main", side_effect=run):
+                    self.assertEqual(self.launcher.main([backend]), 0)
+                self.assertEqual(student.call_count, 2)
+                usb_probe.assert_called_once()
+                ddgs.assert_called_once()
+                guard.__exit__.assert_called_once_with(None, None, None)
+
     def test_probe_windows_descriptors_and_running_app_report(self):
         probe = self.load_script('probe_usb_win_test', 'scripts/probe-nspire-usb.py')
         rows = [{'Name': 'CX II', 'PNPDeviceID': r'USB\VID_0451&PID_E022\123'},
@@ -394,6 +476,50 @@ class WindowsEntrypointTests(unittest.TestCase):
             self.assertTrue(report['student_software_running'])
             self.assertEqual([d['product'] for d in report['handhelds']], [0xE022])
             self.assertEqual([d['product'] for d in report['other_ti_devices']], [0xACE1])
+
+
+class UsbMutexTests(unittest.TestCase):
+    def test_named_mutex_releases_owned_or_abandoned_handle_and_closes_busy_handle(self):
+        kernel = Mock()
+        kernel.CreateMutexW.return_value = 20
+        for result in (hostlock.WAIT_OBJECT_0, hostlock.WAIT_ABANDONED, hostlock.WAIT_TIMEOUT):
+            with self.subTest(result=result):
+                kernel.reset_mock()
+                kernel.WaitForSingleObject.return_value = result
+                if result == hostlock.WAIT_TIMEOUT:
+                    with self.assertRaisesRegex(BlockingIOError, hostlock.USB_BUSY):
+                        hostlock.UsbMutex(kernel)
+                    kernel.ReleaseMutex.assert_not_called()
+                else:
+                    with hostlock.UsbMutex(kernel):
+                        kernel.ReleaseMutex.assert_not_called()
+                    kernel.ReleaseMutex.assert_called_once_with(20)
+                kernel.CreateMutexW.assert_called_once_with(None, False, hostlock.USB_MUTEX_NAME)
+                kernel.WaitForSingleObject.assert_called_once_with(20, 0)
+                kernel.CloseHandle.assert_called_once_with(20)
+
+    def test_direct_bridge_holds_mutex_through_cleanup(self):
+        from bridge.navnet_bridge import main
+
+        mutex, bridge = MagicMock(), Mock()
+
+        def held():
+            mutex.__enter__.assert_called_once_with()
+            mutex.__exit__.assert_not_called()
+            return 0
+
+        bridge.run.side_effect = bridge.close.side_effect = held
+        with patch.object(hostlock, "InstanceLock") as lock, \
+                patch.object(hostlock, "UsbMutex", return_value=mutex), \
+                patch("bridge.navnet_bridge.NavNetBridge", return_value=bridge), \
+                patch("bridge.navnet_bridge.threading.Thread"), \
+                patch("bridge.navnet_bridge.signal.signal"), \
+                patch.object(winhost, "require_student_closed", side_effect=held):
+            self.assertEqual(main(["--helper", "fake"]), 0)
+        bridge.run.assert_called_once_with()
+        bridge.close.assert_called_once_with()
+        mutex.__exit__.assert_called_once_with(None, None, None)
+        lock.return_value.close.assert_called_once_with()
 
 
 class ServerWatchTests(unittest.TestCase):

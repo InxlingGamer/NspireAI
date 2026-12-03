@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -47,6 +48,10 @@ class BuildRequirementsTests(unittest.TestCase):
         checked = []
         archived = {}
         lock = mock.MagicMock()
+        temporary = self.enterContext(mock.patch.object(build.tempfile, "NamedTemporaryFile"))
+        temporary.return_value.name = str(build.WORK / "staging.zip.tmp")
+        self.enterContext(mock.patch.object(Path, "unlink"))
+        self.enterContext(mock.patch.object(build.os, "replace"))
 
         def copy(source, destination):
             if source in files:
@@ -113,6 +118,40 @@ class BuildRequirementsTests(unittest.TestCase):
         page_sha = hashlib.sha256(page_bytes).hexdigest()
         self.assertEqual(archived[top + "calculator/nspire_ai.tns.sha256"], f"{page_sha}  nspire_ai.tns\n")
         self.assertEqual(json.loads(archived[top + "VERSION.txt"])["page_sha256"], page_sha)
+
+    def test_release_zip_publishes_after_close_and_cleans_temp_on_failure(self):
+        build = self.load_build_script("build-app")
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "app"
+            folder.mkdir()
+            readme = Path(directory) / "readme.txt"
+            readme.write_text("read me", encoding="utf-8")
+            final = Path(directory) / "NspireAI-2.1.zip"
+            for error_at in ("write", "close"):
+                with self.subTest(error_at=error_at), mock.patch.object(build.zipfile, "ZipFile") as zip_file:
+                    if error_at == "write":
+                        zip_file.return_value.__enter__.return_value.write.side_effect = OSError("disk full")
+                    else:
+                        zip_file.return_value.__exit__.side_effect = OSError("disk full")
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        build.write_release_zip(final, folder, readme, "2.1", {})
+                    self.assertFalse(final.exists())
+                    self.assertEqual(list(final.parent.glob(final.name + ".*")), [])
+
+            replace = build.os.replace
+
+            def publish(source, destination):
+                self.assertEqual(source.parent, final.parent)
+                self.assertFalse(final.exists())
+                with build.zipfile.ZipFile(source) as archive:
+                    self.assertEqual(archive.read("NspireAI-2.1/README-FIRST.txt"), b"read me")
+                replace(source, destination)
+
+            with mock.patch.object(build.os, "replace", side_effect=publish) as publish_zip:
+                build.write_release_zip(final, folder, readme, "2.1", {})
+            publish_zip.assert_called_once()
+            self.assertTrue(final.is_file())
+            self.assertEqual(list(final.parent.glob(final.name + ".*")), [])
 
     def test_second_build_fails_before_any_shared_work(self):
         build = self.load_build_script("build-app")

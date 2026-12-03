@@ -21,6 +21,7 @@ STUDENT_EDITIONS = ("TI-Nspire CX CAS Student Software", "TI-Nspire CX Student S
 CLOSE_STUDENT = "Close TI-Nspire Student Software first"
 HELPER_MAIN = "NspireNavnetHelper"
 REMOTE_MAIN = "NspireRemoteControl"
+REMOTE_CLASSES = (REMOTE_MAIN + ".class", REMOTE_MAIN + "$Check.class", "CalculatorInstall.class")
 
 
 def is_student(name: str) -> bool:
@@ -114,7 +115,7 @@ def helper_command(repo: Path = None, *, remote_args=None):
     build = source / "build"
     if not frozen:
         build = Path(os.environ.get("NSPIRE_NAVNET_JAVA_HELPER", str(build))).resolve()
-    usable = all((build / (main + ".class")).is_file() for main in (HELPER_MAIN, REMOTE_MAIN))
+    usable = all((build / name).is_file() for name in (HELPER_MAIN + ".class", *REMOTE_CLASSES))
     if frozen:
         if not usable:
             raise RuntimeError("Bundled Java helper files are missing. Extract the app again.")
@@ -152,10 +153,11 @@ def run_remote(args, *, timeout):
                 raise
             finally:
                 owner.cleanup(process.pid)
-        if exit_code:
-            raise subprocess.CalledProcessError(exit_code, command)
         output.seek(0)
-        return output.read().decode("utf-8", errors="replace")
+        text = output.read().decode("utf-8", errors="replace")
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, command, output=text)
+        return text
 
 
 def powershell_json(script):

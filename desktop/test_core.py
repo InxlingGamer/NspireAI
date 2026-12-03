@@ -232,11 +232,20 @@ class DiagnosticsTests(Base):
 
 
 class CalculatorSetupTests(Base):
-    @staticmethod
-    def record(**updates):
+    INSTALLER_NAME = "ndless_installer.tns"
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(core, "UsbMutex")
+        self.usb = patch.start()
+        self.addCleanup(patch.stop)
+
+    @classmethod
+    def record(cls, **updates):
         return dict(dict(name="My calculator", platformName="TI-Nspire CX II CAS", os="6.4.0.74",
-                         nodeType=77, hardwareVersion=8, ndlessFolder=True, ndlessResources=True,
-                         page=True), **updates)
+                         id="serial:fake", nodeType=77, hardwareVersion=8, ndlessFolder=True,
+                         ndlessFiles=["ndless.cfg.tns", cls.INSTALLER_NAME, core.NDLESS_RESOURCES],
+                         page=True, pageSize=8), **updates)
 
     def test_support_verdicts_and_unverified_ids(self):
         from desktop.support import compatibility
@@ -259,16 +268,20 @@ class CalculatorSetupTests(Base):
                 self.assertIn(phrase, result["message"])
 
     def test_check_persists_summary_and_logs_raw_record(self):
-        record = self.record(name='Test "calc" ✓', ndlessResources=None)
+        record = self.record(name='Test "calc" ✓', ndlessFiles=None)
         self.core.remote = mock.Mock(return_value="Java output\nCHECK " + json.dumps(record) + "\n")
         result = self.core.check_calculator()
         self.assertEqual(result, self.core.last_calculator_check())
         self.assertEqual(result["model"], "CX II CAS")
         self.assertEqual(result["os"], "6.4.0.74")
         self.assertTrue(result["time"])
-        self.assertIsNone(result["ndlessResources"])
+        self.assertIsNone(result["ndlessFiles"])
+        self.assertEqual(result["id"], record["id"])
+        self.assertEqual(result["pageSize"], 8)
         self.assertNotIn("hardwareVersion", result)
-        self.assertEqual(json.loads(self.core.log_lines()[-1][6:]), record)
+        logged = json.loads(self.core.log_lines()[-1][6:])
+        self.assertNotIn("id", logged)
+        self.assertEqual(logged, {key: value for key, value in record.items() if key != "id"})
         self.core.remote.assert_called_once_with(("check",), timeout=60)
 
     def test_check_and_install_guard_active_bridge_student_and_lock(self):
@@ -297,67 +310,106 @@ class CalculatorSetupTests(Base):
         self.assertEqual(self.core.last_calculator_check(), last)
 
     def test_checklist_unknown_missing_and_done(self):
-        def states(**changes):
+        self.stage_calculator_files()
+
+        def steps(**changes):
             values = dict(ti_found=True, student_running=False, connected=None,
                           check={}, signed_in=None, api_key_saved=False)
             values.update(changes)
-            return [step["state"] for step in core.setup_steps(**values)]
+            return core.setup_steps(**values)
+
+        def states(**changes):
+            return [step["state"] for step in steps(**changes)]
 
         self.assertEqual(states(), ["done", "unknown", "unknown", "unknown", "unknown"])
         self.assertEqual(states(student_running=True, connected=True, signed_in=False,
-                                check=self.record(ndlessResources=False, page=False)),
+                                check=self.record(ndlessFiles=["ndless.cfg.tns", core.NDLESS_RESOURCES], page=False)),
                          ["to do", "done", "to do", "to do", "to do"])
         self.assertEqual(states(ti_found=False, connected=False, api_key_saved=True),
                          ["to do", "to do", "unknown", "unknown", "done"])
         self.assertEqual(states(check=self.record(), api_key_saved=True), ["done"] * 5)
-        self.assertEqual(states(check=self.record(ndlessResources=None), signed_in=True),
+        self.assertEqual(states(check=self.record(ndlessFiles=None), signed_in=True),
                          ["done", "done", "unknown", "done", "done"])
+        self.assertEqual(steps()[2]["title"], "Ndless files on the calculator")
+        self.assertEqual(steps()[2]["help"], "After a reset, open ndless_installer on the calculator.")
 
-    def test_install_batches_verified_put_and_checks_again(self):
-        self.stage_calculator_files()
-        for folder, resources in ((True, True), (False, False), (True, False)):
-            with self.subTest(folder=folder, resources=resources):
-                before = self.record(ndlessFolder=folder, ndlessResources=resources, page=False)
-                self.core.remote = mock.Mock(side_effect=["CHECK " + json.dumps(before), "",
-                                                          "CHECK " + json.dumps(self.record())])
-                progress = mock.Mock()
-                result = self.core.install_calculator(progress)
-                args = self.core.remote.call_args_list[1].args[0]
-                expected = ["put"]
-                if not resources:
-                    if not folder:
-                        expected.append("--create-ndless")
-                    expected += [str(self.ndless / "ndless.cfg.tns"), "ndless/ndless.cfg.tns",
-                                 str(self.ndless / core.NDLESS_RESOURCES), "ndless/" + core.NDLESS_RESOURCES]
-                expected += [str(self.page), "nspire_ai.tns"]
-                self.assertEqual(args, tuple(expected))
-                self.assertEqual(self.core.remote.call_args_list[0].args[0], ("check",))
-                self.core.remote.assert_called_with(("check",), timeout=60)
-                self.assertEqual(result, self.core.last_calculator_check())
-                self.assertTrue(result["page"])
-                self.assertEqual(progress.call_count, 3)
+    def save_check(self, **updates):
+        return self.core._save_calculator_check(self.record(**updates))
 
-    def test_install_rechecks_after_partial_failure(self):
+    def test_install_uses_one_invocation_bound_to_the_last_check(self):
         self.stage_calculator_files()
-        check = "CHECK " + json.dumps(self.record(page=False))
-        self.core.remote = mock.Mock(side_effect=[check, subprocess.CalledProcessError(1, "put"), check])
-        with self.assertRaisesRegex(UserError, "Could not copy all the files"):
-            self.core.install_calculator(mock.Mock())
-        self.assertEqual(self.core.remote.call_count, 3)
-        self.assertFalse(self.core.last_calculator_check()["page"])
+        self.save_check(page=False)
+        before = self.record(ndlessFiles=["ndless.cfg.tns"], page=False)
+        self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(self.record())}")
+        result = self.core.install_calculator(mock.Mock())
+        self.core.remote.assert_called_once_with(
+            ("install", before["id"], before["os"], str(self.page), "false", str(self.ndless / "ndless.cfg.tns"),
+             str(self.ndless / self.INSTALLER_NAME),
+             str(self.ndless / core.NDLESS_RESOURCES)), timeout=core.INSTALL_TIMEOUT)
+        self.assertEqual(result, self.core.last_calculator_check())
+        self.assertEqual(result["ndlessFiles"], self.record()["ndlessFiles"])
+        self.assertTrue(result["page"])
 
-    def test_install_refuses_to_guess_when_ndless_presence_is_unknown(self):
+    def test_install_refuses_unsupported_unknown_and_unchecked_devices(self):
+        self.core.remote = mock.Mock()
+        for check, message in (({}, core.CHECK_FIRST),
+                               (self.save_check(os="6.5.0.1"), "Not supported yet"),
+                               (self.save_check(os=None), "Could not identify"),
+                               (self.save_check(id=None), core.CHECK_FIRST)):
+            with self.subTest(check=check):
+                self.core.set_app_setting("last_calculator_check", check)
+                with self.assertRaisesRegex(UserError, message):
+                    self.core.install_calculator(mock.Mock())
+        self.core.remote.assert_not_called()
+
+    def test_install_reports_helper_refusals_without_opening_a_second_session(self):
         self.stage_calculator_files()
-        self.core.remote = mock.Mock(return_value="CHECK " + json.dumps(self.record(ndlessResources=None)))
-        with self.assertRaisesRegex(UserError, "Could not check for Ndless"):
-            self.core.install_calculator(mock.Mock())
-        self.core.remote.assert_called_once_with(("check",), timeout=60)
+        last = self.save_check(page=False)
+        for message in (*core.CALCULATOR_REFUSALS, "Could not copy all the files"):
+            with self.subTest(message=message):
+                self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(
+                    1, "install", output="ERROR " + message))
+                with self.assertRaisesRegex(UserError, message):
+                    self.core.install_calculator(mock.Mock())
+                self.core.remote.assert_called_once()
+                self.assertEqual(self.core.last_calculator_check(), last)
+        message = core.CALCULATOR_REFUSALS[0]
+        self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(1, "check", output="ERROR " + message))
+        with self.assertRaisesRegex(UserError, message):
+            self.core.check_calculator()
+        self.core.remote.assert_called_once()
+
+    def test_page_replacement_flag_requires_confirmation_and_missing_size(self):
+        self.stage_calculator_files()
+        after = self.record()
+        for page, size, confirm, expected in ((True, None, True, "true"), (True, None, False, "false"),
+                                              (True, 8, True, "false"), (False, None, True, "false")):
+            with self.subTest(page=page, size=size, confirm=confirm):
+                self.save_check(page=page, pageSize=size)
+                before = self.record(page=page, pageSize=size)
+                self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
+                self.core.install_calculator(mock.Mock(), replace_page=confirm)
+                self.assertEqual(self.core.remote.call_args.args[0][4], expected)
+
+    def test_usb_mutex_busy_blocks_check_and_install_across_profiles(self):
+        self.core.remote = mock.Mock()
+        self.usb.side_effect = BlockingIOError
+        for profile in (self.home, self.home / "other"):
+            with mock.patch.object(self.core, "home", profile), mock.patch.object(self.core, "control_status"):
+                self.core.control_status.return_value = {}
+                with self.assertRaisesRegex(UserError, core.STOP_BRIDGE_FIRST):
+                    self.core.check_calculator()
+                with self.assertRaisesRegex(UserError, core.STOP_BRIDGE_FIRST):
+                    self.core.install_calculator(mock.Mock())
+        self.assertEqual(self.usb.call_args_list, [mock.call()] * 4)
+        self.core.remote.assert_not_called()
 
     def stage_calculator_files(self):
         bundle = self.home / "App folder with spaces" / "calculator"
         self.page, self.ndless = bundle / core.PAGE_NAME, bundle / "ndless"
         self.ndless.mkdir(parents=True)
-        for path in (self.page, self.ndless / core.NDLESS_RESOURCES, self.ndless / "ndless.cfg.tns"):
+        for path in (self.page, self.ndless / core.NDLESS_RESOURCES,
+                     self.ndless / "ndless.cfg.tns", self.ndless / self.INSTALLER_NAME):
             path.write_bytes(b"fake TNS")
         fake_files = mock.patch.object(core, "calculator_files", return_value=(self.page, self.ndless))
         fake_files.start()
@@ -521,13 +573,23 @@ class AccountControllerTests(Base):
 
     def test_install_confirmation_requests_confirmation_before_copy(self):
         confirmations = []
-        self.controller.confirmInstall.connect(lambda: confirmations.append(True))
+        notices = []
+        self.controller.confirmInstall.connect(confirmations.append)
+        self.controller.notice.connect(lambda *args: notices.append(args))
+        self.controller.requestInstall()
+        self.assertEqual(notices[-1], ("warning", core.CHECK_FIRST, ""))
+        check = CalculatorSetupTests.record(os="6.5.0.1")
+        rejected = self.core._save_calculator_check(check)
+        self.controller.requestInstall()
+        self.assertEqual(notices[-1], ("warning", rejected["message"], ""))
+        self.assertEqual(confirmations, [])
+        self.core._save_calculator_check(CalculatorSetupTests.record(pageSize=None))
         with mock.patch.object(self.core, "install_calculator", return_value={}) as install:
             self.controller.requestInstall()
             self.assertEqual(confirmations, [True])
             install.assert_not_called()
-            self.controller.installCalculator()
-            install.assert_called_once()
+            self.controller.installCalculator(True)
+            install.assert_called_once_with(mock.ANY, replace_page=True)
 
 
 class StartTests(Base):
@@ -903,6 +965,7 @@ class RunnerTests(unittest.TestCase):
                 mock.patch.object(run_bridge, "env_file_path", return_value=core.ROOT / "unused"), \
                 mock.patch.object(run_bridge, "default_home", return_value=core.ROOT), \
                 mock.patch.object(run_bridge, "InstanceLock"), \
+                mock.patch.object(run_bridge, "UsbMutex"), \
                 mock.patch("bridge.winhost.require_student_closed") as student, \
                 mock.patch("bridge.navnet_bridge.main", side_effect=fake_bridge) as bridge:
             self.assertEqual(run_bridge.main(["--desktop", "openai"]), 0)

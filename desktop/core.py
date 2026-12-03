@@ -41,7 +41,7 @@ from bridge.control import call as control_call, read_port  # noqa: E402
 from bridge.bridge import DEFAULT_OPENAI_MODEL  # noqa: E402
 from bridge.chatgpt_auth import API_KEY_FILE, ChatGPTError, CredentialStore  # noqa: E402
 from bridge.hostconfig import default_home  # noqa: E402
-from bridge.hostlock import InstanceLock  # noqa: E402
+from bridge.hostlock import InstanceLock, UsbMutex  # noqa: E402
 from bridge.localfiles import (BAD_FILE_ERRORS, MAX_ENV_BYTES, MAX_SETTINGS_BYTES,  # noqa: E402
                                read_bytes, read_object, read_web_settings, warn_bad_file)
 from bridge.winhost import CLOSE_STUDENT, is_student, run_remote  # noqa: E402
@@ -60,13 +60,23 @@ SETUP_HELP_URL = "https://github.com/InxlingGamer/NspireAI/blob/main/docs/INSTAL
 SETUP_STEPS = (
     ("TI-Nspire Student Software installed and closed", "install-ti-student-software"),
     ("Calculator connected", "connect-the-calculator"),
-    ("Ndless installed", "install-ndless"),
+    ("Ndless files on the calculator", "install-ndless"),
     ("NspireAI on the calculator", "copy-nspireai-to-the-calculator"),
     ("Signed in to ChatGPT or API key saved", "sign-in"),
 )
 PAGE_NAME = "nspire_ai.tns"
 NDLESS_RESOURCES = "ndless_resources.tns"
-CHECK_FILE_FIELDS = ("ndlessFolder", "ndlessResources", "page")
+NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
+CHECK_FIRST = "Run Check calculator before installing."
+DIFFERENT_CALCULATOR = "A different calculator is connected; check it again"
+STOP_BRIDGE_FIRST = "Stop the bridge first"
+COPYING_CALCULATOR_FILES = "Copying files to the calculator…"
+CALCULATOR_REFUSALS = (
+    "More than one calculator is connected; unplug the others",
+    DIFFERENT_CALCULATOR,
+    "The calculator OS changed; check it again",
+    "Could not list the calculator files. Run Check calculator.",
+)
 API_MODEL_FORMAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 PROBLEM = re.compile(r"SEVERE|Traceback|ERR |ERROR|DISCONNECTED|Exception|refus|failed", re.I)
 ENV_KEYS = ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT")
@@ -168,19 +178,43 @@ def calculator_files() -> tuple[Path, Path]:
     return ROOT / "src" / "page" / PAGE_NAME, ROOT / "third_party" / "ndless-r2022"
 
 
-def ndless_present(check: dict) -> Optional[bool]:
-    folder, resources = check.get("ndlessFolder"), check.get("ndlessResources")
-    if folder is False or resources is False:
+def bundled_ndless_files(folder: Path) -> list[Path]:
+    # Keep resources last so an interrupted copy can be retried.
+    return sorted((path for path in folder.glob("*.tns") if path.is_file()),
+                  key=lambda path: (path.name == NDLESS_RESOURCES, path.name))
+
+
+def ndless_present(check: dict, files: list[Path]) -> Optional[bool]:
+    if check.get("ndlessFolder") is False:
         return False
-    return True if folder is True and resources is True else None
+    names = check.get("ndlessFiles")
+    if not files or not isinstance(names, list):
+        return None
+    present = {name.casefold() for name in names if isinstance(name, str)}
+    return all(path.name.casefold() in present for path in files)
+
+
+def require_install_check(check: dict) -> None:
+    verdict = check.get("verdict")
+    if verdict in ("unsupported", "unknown"):
+        raise UserError(check.get("message") or CHECK_FIRST)
+    if verdict not in ("supported", "untested") or not all(
+            isinstance(value, str) and value.strip() for value in (check.get("id"), check.get("os"))):
+        raise UserError(CHECK_FIRST)
+
+
+def confirm_page_replacement(check: dict) -> bool:
+    return check.get("page") is True and check.get("pageSize") is None
 
 
 def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: Optional[bool],
                 check: dict, signed_in: Optional[bool], api_key_saved: bool) -> list[dict]:
     software = False if not ti_found else None if student_running is None else not student_running
-    values = (software, True if check else connected, ndless_present(check), check.get("page"),
+    ndless = ndless_present(check, bundled_ndless_files(calculator_files()[1])) if check else None
+    values = (software, True if check else connected, ndless, check.get("page"),
               True if api_key_saved else signed_in)
-    return [dict(title=title, anchor=anchor, state="done" if value is True else
+    return [dict(title=title, anchor=anchor, help=NDLESS_HELP if anchor == "install-ndless" else "",
+                 state="done" if value is True else
                  "to do" if value is False else "unknown")
             for (title, anchor), value in zip(SETUP_STEPS, values)]
 
@@ -261,15 +295,20 @@ class AppCore:
     def _calculator_access(self):
         with self._lock:
             if self.control_status().get("ok") or self.tracked_child():
-                raise UserError("Stop the bridge first")
-            if self.student_running():
-                raise UserError(CLOSE_STUDENT)
+                raise UserError(STOP_BRIDGE_FIRST)
             try:
                 lock = InstanceLock(self.home / "bridge.lock")
             except BlockingIOError:
-                raise UserError("Stop the bridge first") from None
+                raise UserError(STOP_BRIDGE_FIRST) from None
             with lock:
-                yield
+                try:
+                    usb = UsbMutex()
+                except BlockingIOError:
+                    raise UserError(STOP_BRIDGE_FIRST) from None
+                with usb:
+                    if self.student_running():
+                        raise UserError(CLOSE_STUDENT)
+                    yield
 
     def _calculator_command(self, *args, timeout):
         if self.student_running():
@@ -278,28 +317,41 @@ class AppCore:
             return self.remote(args, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise UserError("The calculator did not answer in time. Check the USB cable and try again.") from None
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as exc:
+            for line in (exc.output or "").splitlines():
+                if line.startswith("ERROR ") and line[6:] in CALCULATOR_REFUSALS:
+                    raise UserError(line[6:]) from None
             if args[0] == "check":
                 raise UserError("Could not check the calculator. Check the USB cable and try again.") from None
             raise UserError("Could not copy all the files. Check the USB cable and try again.") from None
         except (OSError, RuntimeError) as exc:
             raise UserError(str(exc)) from None
 
-    def _check_calculator(self) -> dict:
-        output = self._calculator_command("check", timeout=CHECK_TIMEOUT)
+    @staticmethod
+    def _check_record(output: str, *, count: int = 1) -> dict:
         try:
-            line, = (line[6:] for line in output.splitlines() if line.startswith("CHECK "))
-            record = json.loads(line)
+            lines = [line[6:] for line in output.splitlines() if line.startswith("CHECK ")]
+            if len(lines) != count:
+                raise ValueError("missing CHECK record")
+            record = json.loads(lines[-1])
             if not isinstance(record, dict):
                 raise ValueError("invalid CHECK record")
         except (ValueError, RecursionError):
             raise UserError("The calculator check returned no result. Try again.") from None
+        return record
+
+    def _save_calculator_check(self, record: dict) -> dict:
         self.home.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as stream:
-            stream.write("CHECK " + json.dumps(record, ensure_ascii=True) + "\n")
+            logged = {key: value for key, value in record.items() if key != "id"}
+            stream.write("CHECK " + json.dumps(logged, ensure_ascii=True) + "\n")
         result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
         result.update({field: record[field] if type(record.get(field)) is bool else None
-                       for field in CHECK_FILE_FIELDS})
+                       for field in ("ndlessFolder", "page")})
+        identity, names, size = (record.get(field) for field in ("id", "ndlessFiles", "pageSize"))
+        result.update(id=identity if isinstance(identity, str) and identity.strip() else None,
+                      ndlessFiles=names if isinstance(names, list) and all(isinstance(name, str) for name in names) else None,
+                      pageSize=size if type(size) is int and size > 0 else None)
         self.set_app_setting("last_calculator_check", result)
         return result
 
@@ -309,48 +361,33 @@ class AppCore:
 
     def check_calculator(self) -> dict:
         with self._calculator_access():
-            return self._check_calculator()
+            output = self._calculator_command("check", timeout=CHECK_TIMEOUT)
+            return self._save_calculator_check(self._check_record(output))
 
-    def install_calculator(self, progress: Callable[[str], None]) -> dict:
+    def install_calculator(self, progress: Callable[[str], None], *, replace_page: bool = False) -> dict:
         with self._calculator_access():
+            check = self.last_calculator_check()
+            require_install_check(check)
             page, ndless = calculator_files()
             if not page.is_file():
                 raise UserError("The NspireAI calculator file is missing.")
-            progress("Checking the calculator…")
-            check = self._check_calculator()
-            installed = ndless_present(check)
-            if installed is None:
-                raise UserError("Could not check for Ndless. Check the USB cable and try again.")
-            args = ["put"]
-            if not installed:
-                files = sorted(path for path in ndless.glob("*.tns") if path.is_file())
-                resources = ndless / NDLESS_RESOURCES
-                if resources not in files:
-                    raise UserError("The bundled Ndless files are missing.")
-                if check["ndlessFolder"] is False:
-                    args.append("--create-ndless")
-                # Upload resources last so an interrupted copy can be retried.
-                files.remove(resources)
-                for path in [*files, resources]:
-                    args.extend((str(path), f"ndless/{path.name}"))
-            args.extend((str(page), PAGE_NAME))
-            progress("Copying files to the calculator…")
+            files = bundled_ndless_files(ndless)
+            if ndless / NDLESS_RESOURCES not in files:
+                raise UserError("The bundled Ndless files are missing.")
+            replace_unknown = replace_page and confirm_page_replacement(check)
+            progress(COPYING_CALCULATOR_FILES)
+            output = self._calculator_command("install", check["id"], check["os"], str(page),
+                                              "true" if replace_unknown else "false", *map(str, files),
+                                              timeout=INSTALL_TIMEOUT)
             try:
-                self._calculator_command(*args, timeout=INSTALL_TIMEOUT)
-            except UserError:
-                progress("Checking what was copied…")
-                try:
-                    self._check_calculator()
-                except UserError:
-                    pass
-                raise
-            progress("Checking the copied files…")
-            try:
-                result = self._check_calculator()
+                record = self._check_record(output, count=2)
             except UserError:
                 raise UserError("The files were copied, but the final check failed. Run Check calculator.") from None
-            if result["page"] is False or ndless_present(result) is False:
-                raise UserError("Some files are missing after the copy. Run Check calculator.")
+            if record.get("id") != check["id"]:
+                raise UserError(DIFFERENT_CALCULATOR)
+            result = self._save_calculator_check(record)
+            if result["page"] is not True or ndless_present(result, files) is not True:
+                raise UserError("Could not confirm all the files after the copy. Run Check calculator.")
             return result
 
     # ----- the launcher we started (kept across app restarts) ---------------

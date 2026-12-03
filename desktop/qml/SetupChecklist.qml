@@ -73,6 +73,16 @@ Rectangle {
                         onClicked: app.openSetupHelp(row.modelData.anchor)
                     }
                 }
+                Text {
+                    Layout.fillWidth: true
+                    visible: !!row.modelData.help
+                    text: row.modelData.help
+                    wrapMode: Text.Wrap
+                    textFormat: Text.PlainText
+                    font.family: uiFont
+                    font.pixelSize: Theme.body
+                    color: Theme.textSecondary
+                }
             }
         }
 

@@ -19,6 +19,7 @@ from bridge.pagehost import (
     ACT_SEND,
     ACT_SEND_STAY,
     HELP_PAGES,
+    MAX_USER_LABEL_CHARS,
     MENU_HEIGHT,
     MENU_WIDTH,
     PREVIEW_MAX_H,
@@ -44,6 +45,7 @@ from bridge.protocol import (
     OP_RESPONSE,
     OP_SCREEN,
     OP_STATE,
+    PAGE_REQUEST_BYTES,
 )
 
 
@@ -369,6 +371,22 @@ class PageHostTests(unittest.TestCase):
                 self.assertIn(OP_SCREEN, self.opcodes())
                 self.assertIn(OP_CLEAR, self.opcodes())
                 self.assertTrue(all(frame[2] == 7 for frame in self.sent))
+
+    def test_history_caps_saved_user_text_before_math_without_rewriting_transcript(self):
+        session = self.host.store.active()
+        prefix = "x" * PAGE_REQUEST_BYTES
+        content = prefix + " tail after the display cap"
+        label = "y" * MAX_USER_LABEL_CHARS
+        self.host.store.append(session.id, "user", content, cmd=label + " long label")
+        transcript = self.host.store.directory / f"{session.id}.json"
+        before = transcript.read_bytes()
+        with patch("bridge.pagehost.auto_math", return_value="processed") as math, \
+                patch.object(self.host.render, "render_user_turn") as render, \
+                patch.object(self.host, "send_image"):
+            self.host.send_history()
+        math.assert_called_once_with(prefix)
+        render.assert_called_once_with(f"[{label}] processed\n" + self.host.render.TRUNCATED_NOTE, self.host.cfg)
+        self.assertEqual(transcript.read_bytes(), before)
 
     def test_answer_for_a_chat_the_user_left_is_not_shown(self):
         self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
