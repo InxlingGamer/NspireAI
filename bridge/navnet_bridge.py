@@ -51,7 +51,8 @@ ES_DISPLAY_REQUIRED = 0x00000002
 OP_REQUEST, OP_RESPONSE, OP_ERROR = 3, 4, 5
 OP_CANCEL, OP_NEW = 6, 7
 OP_FRAGMENT = 8
-# Must match MAX_RESPONSE in src/program/main.c (UTF-8 bytes, not characters).
+# Host cap for legacy text replies (UTF-8 bytes, not characters).
+# src/page/page.c has no separate response limit: RX_CAP allows 96 KiB messages.
 MAX_RESPONSE_BYTES = 16384
 
 
@@ -678,8 +679,8 @@ class NavNetBridge:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Persistent Ndless NavNet AI bridge")
-    parser.add_argument("--helper", default=os.environ.get("NSPIRE_USB_HELPER", ("java" if os.name == "nt" else "bridge/nspire-helper/target/debug/nspireai-usb-helper")))
-    parser.add_argument("--backend", choices=("echo", "openai", "deepseek", "chatgpt"), default="echo")
+    parser.add_argument("--helper", default=os.environ.get("NSPIRE_USB_HELPER", "java"))
+    parser.add_argument("--backend", choices=("echo", "openai", "chatgpt"), default="echo")
     parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5"))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
     parser.add_argument("--api-timeout", type=float, default=float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "180")))

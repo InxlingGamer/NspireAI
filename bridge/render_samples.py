@@ -125,7 +125,7 @@ $$f(x) = a_0 + a_1 x + a_2 x^2 + a_3 x^3 + a_4 x^4 + a_5 x^5 + a_6 x^6 + a_7 x^7
 
 USER_TURN = "[factorize] x^2 - 5x + 6，并解释每一步 $\\frac{a}{b}$ why does it work?"
 
-INFO = "Session 3 · deepseek-v4-pro · thinking: high · 已切换到新会话"
+INFO = "Session 3 · gpt-5 · thinking: high · 已切换到新会话"
 
 MENU_TITLE = "Math 数学"
 MENU_ITEMS = [

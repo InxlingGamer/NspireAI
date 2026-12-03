@@ -6,12 +6,16 @@ dirty working tree. No commit or branch change. The archive includes concurrent
 ChatGPT backend changes present in the working tree; those were not authored
 as part of this packaging task.
 
+This report describes the retired script-based package, available in Git
+history. Current releases use `scripts/win/build-app.py` and NspireAI.exe; the
+old setup/venv checks below do not validate the desktop release.
+
 ## Sources
 
-Created `packaging/laptop/Setup.cmd`, `README-FIRST.txt` (three-line placeholder),
-`setup.ps1`, `common.ps1`, `self-check.py`, `local-check.py`, `start.ps1`,
+Created the retired Setup wrapper, `README-FIRST.txt` (three-line placeholder),
+`setup.ps1`, `common.ps1`, the self-check and local-check tools, `start.ps1`,
 `stop.ps1`, `status.ps1`, and the three CMD shortcut wrappers. Created
-`scripts/win/make-laptop-package.py` and this report.
+the retired laptop archive builder and this report.
 
 The only bridge source change made for packaging is in `winhost.registry_installs`:
 try both the registered InstallLocation and InstallLocation/DisplayName. This
@@ -45,7 +49,6 @@ bridge/pagehost.py
 bridge/protocol.py
 bridge/render.py
 bridge/sessions.py
-bridge/transport.py
 bridge/webtools.py
 bridge/winhost.py
 scripts/chatgpt.py
@@ -79,7 +82,7 @@ NspireAI-laptop/
     scripts/                        Python files listed above
       win/run-bridge.cmd
     packaging/
-      setup.ps1, common.ps1, self-check.py, local-check.py
+      setup, common helpers, self-check and local-check tools
       start.ps1, stop.ps1, status.ps1
       Start NspireAI.cmd, Stop NspireAI.cmd, NspireAI Status.cmd
       runtime-files.txt
@@ -117,7 +120,7 @@ TI Java here takes precedence: all setup tests used the extra test-only
 `-SkipJavaVersionCheck` switch. Build metadata reads jre/release instead of
 executing Java: TI DisplayVersion 6.3.0.119, bundled Java 22.0.2.
 
-Build command: `py -3 scripts/win/make-laptop-package.py`. Trimmed actual output:
+The retired laptop builder produced the following output at the time:
 
 ```text
 PASS: ...\src\page\nspire_ai.tns: Zehn header well formed
@@ -230,9 +233,9 @@ inaccessible temporary directories (one observed path was
 ## Shortcut readback (actual output from final extracted package)
 
 ```text
-TargetPath: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Start NspireAI.cmd; Arguments: ; WorkingDirectory: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
-TargetPath: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Stop NspireAI.cmd; Arguments: ; WorkingDirectory: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
-TargetPath: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\NspireAI Status.cmd; Arguments: ; WorkingDirectory: C:\Users\<you>\Desktop\Claude Projects\Nspire AI Chat\NspireAI\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
+TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Start NspireAI.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
+TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Stop NspireAI.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
+TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\NspireAI Status.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
 ```
 
 ## Reviewer rerun outside the sandbox (Claude, 2026-10-23 11:42)

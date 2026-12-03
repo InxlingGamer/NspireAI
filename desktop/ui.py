@@ -64,7 +64,7 @@ class Controller(QObject):
                        "helperRestarts": 0, "pageMayBeOpen": False, "busy": "", "signedIn": False,
                        "email": "", "planUsage": False, "chatError": "", "signingIn": False,
                        "model": "", "reasoning": "high", "keepAwake": "display", "web": True,
-                       "autoStart": False, "restartPending": False, "tiFound": True, "tiError": ""}
+                       "extraPrompt": "", "autoStart": False, "restartPending": False, "tiFound": True, "tiError": ""}
         self._log: list[str] = []
         self._log_size = -1
         self._context_packs: list = []
@@ -193,12 +193,13 @@ class Controller(QObject):
             ti = (False, str(exc))
         self._set(model=env.get("CHATGPT_MODEL", ""), reasoning=env.get("CHATGPT_REASONING", "high").lower(),
                   keepAwake=env.get("NSPIREAI_KEEP_AWAKE", "display").lower(), web=self.core.web_enabled(),
+                  extraPrompt=env.get("NSPIREAI_EXTRA_PROMPT", ""),
                   autoStart=bool(self.core.app_settings().get("start_bridge_on_open", False)),
                   tiFound=ti[0], tiError=ti[1])
 
     def _env_snapshot(self):
         env = self.core.env_values()
-        return tuple(env.get(key, "") for key in ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE"))
+        return tuple(env.get(key, "") for key in ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT"))
 
     def _update_restart_pending(self):
         pending = (self._state["bridge"] == "running" and self._applied_env is not None

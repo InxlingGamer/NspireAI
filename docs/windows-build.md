@@ -35,7 +35,7 @@ spaces. Every built `.tns` is printed with its sha256 and size.
 | Symlinks in Ndless | real symlinks | copied files (Git for Windows checks them out as text) |
 
 Page allocation: 50,385 bytes (upstream Debian build: about 50,224), budget
-60,000. Check with `py -3 scripts/check-ngc-memory-budget.py src/page/nspire_ai.tns`
+60,000. Check with `py -3 scripts/check-page-memory-budget.py src/page/nspire_ai.tns`
 and `py -3 scripts/check-page-syscalls.py`.
 
 ## Running the bridge on Windows

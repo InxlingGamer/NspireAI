@@ -214,13 +214,5 @@ class ContextPackTests(unittest.TestCase):
                 main(["show", "Pack"])
             self.assertEqual(output.getvalue(), "=== a ===\nreference\n")
 
-    def test_package_runtime_includes_cli_and_contextpacks(self):
-        import runpy
-        root = Path(__file__).resolve().parents[1]
-        package = runpy.run_path(str(root / "scripts" / "win" / "make-laptop-package.py"))
-        paths = {path.relative_to(root).as_posix() for path in package["runtime_files"]()}
-        self.assertTrue({"scripts/contextpacks.py", "bridge/contextpacks.py", "bridge/wordcomplete.py"} <= paths)
-
-
 if __name__ == "__main__":
     unittest.main()

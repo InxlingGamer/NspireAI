@@ -9,8 +9,8 @@ call in the given C files must be in the map of every supported OS
 Also check the callback's direct Read/Write/interrupt entry addresses against
 those maps; the runtime instruction-word checks remain mandatory.
 
-The maps come from the Ndless checkout: $NDLESS_ROOT, else .deps/ndless,
-else %LOCALAPPDATA%/NspireAI/ndless (where scripts/win/build-calc.sh puts it).
+The maps come from the Ndless checkout: $NDLESS_ROOT, else
+%LOCALAPPDATA%/NspireAI/ndless (where scripts/win/build-calc.sh puts it).
 """
 import os
 import re
@@ -39,7 +39,7 @@ CALLBACK_TARGETS = {"read_addr": "TI_NN_Read", "write_addr": "TI_NN_Write",
 
 
 def ndless_root() -> Path:
-    candidates = [os.environ.get("NDLESS_ROOT"), ROOT / ".deps/ndless"]
+    candidates = [os.environ.get("NDLESS_ROOT")]
     if os.environ.get("LOCALAPPDATA"):
         candidates.append(Path(os.environ["LOCALAPPDATA"]) / "NspireAI/ndless")
     for c in candidates:

@@ -9,110 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from bridge.bridge import Bridge, EchoBackend
-from bridge.transport import DirectoryTransport
-
-
-class BridgeEchoTests(unittest.TestCase):
-    def test_echo_and_idempotence(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = DirectoryTransport(Path(tmp))
-            bridge = Bridge(transport, EchoBackend())
-            transport.write("request.tns", "Hello\n第二行".encode("utf-8"))
-            transport.write("request.id.tns", b"42")
-            self.assertEqual(bridge.step(), "42")
-            self.assertEqual(transport.read("response.id.tns"), b"42")
-            self.assertEqual(transport.read("response.tns"), "Mac received: Hello\n第二行".encode("utf-8"))
-            self.assertIsNone(bridge.step())
-
-    def test_long_text_and_repeated_ids(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = DirectoryTransport(Path(tmp))
-            bridge = Bridge(transport, EchoBackend())
-            prompt = "x" * 10000
-            transport.write("request.tns", prompt.encode())
-            transport.write("request.id.tns", b"1")
-            self.assertEqual(bridge.step(), "1")
-            transport.write("request.tns", b"new")
-            transport.write("request.id.tns", b"2")
-            self.assertEqual(bridge.step(), "2")
-            self.assertEqual(transport.read("response.tns"), b"Mac received: new")
-
-    def test_oversized_response_is_rejected_before_calculator_limit(self):
-        class HugeBackend:
-            def reset(self):
-                pass
-
-            def answer(self, prompt):
-                return "x" * (256 * 1024 + 1)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = DirectoryTransport(Path(tmp))
-            bridge = Bridge(transport, HugeBackend())
-            transport.write("request.tns", b"short")
-            transport.write("request.id.tns", b"1-1")
-            self.assertEqual(bridge.step(), "1-1")
-            self.assertLess(len(transport.read("response.tns")), 256 * 1024)
-
-    def test_incomplete_request_does_not_publish_response(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = DirectoryTransport(Path(tmp))
-            bridge = Bridge(transport, EchoBackend())
-            transport.write("request.id.tns", b"7")
-            self.assertIsNone(bridge.step())
-            self.assertIsNone(transport.read("response.id.tns"))
-
-    def test_conversation_namespace_resets_backend(self):
-        class RecordingBackend(EchoBackend):
-            def __init__(self):
-                self.reset_count = 0
-
-            def reset(self):
-                self.reset_count += 1
-
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = DirectoryTransport(Path(tmp))
-            backend = RecordingBackend()
-            bridge = Bridge(transport, backend)
-            for request_id in (b"1-1", b"1-2", b"2-1"):
-                transport.write("request.tns", b"hello")
-                transport.write("request.id.tns", request_id)
-                self.assertIsNotNone(bridge.step())
-            self.assertEqual(backend.reset_count, 2)
-
-    def test_failed_ready_marker_upload_does_not_repeat_backend(self):
-        class FlakyTransport(DirectoryTransport):
-            def __init__(self, root):
-                super().__init__(root)
-                self.fail_ready_once = True
-
-            def write(self, name, data):
-                if name == "response.id.tns" and self.fail_ready_once:
-                    self.fail_ready_once = False
-                    raise OSError("simulated USB disconnect")
-                return super().write(name, data)
-
-        class CountingBackend(EchoBackend):
-            def __init__(self):
-                self.calls = 0
-
-            def answer(self, prompt):
-                self.calls += 1
-                return super().answer(prompt)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            transport = FlakyTransport(Path(tmp))
-            backend = CountingBackend()
-            bridge = Bridge(transport, backend)
-            transport.write("request.tns", b"once")
-            transport.write("request.id.tns", b"1-1")
-            with self.assertRaises(OSError):
-                bridge.step()
-            self.assertEqual(backend.calls, 1)
-            self.assertEqual(bridge.step(), "1-1")
-            self.assertEqual(backend.calls, 1)
-
-
+from bridge.bridge import EchoBackend
 
 
 class FakeCall:
@@ -235,21 +132,32 @@ class ToolLoopTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
-    def test_a_missing_deepseek_key_is_explained_not_fatal(self):
-        import os
-        from unittest import mock
-        from bridge.bridge import SetupNeededBackend, make_backend
+    def test_openai_api_backend_keeps_configuration_and_responses_path(self):
+        from unittest.mock import Mock, patch
+        from bridge.bridge import OpenAIBackend, make_backend
 
-        with mock.patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}):
-            backend = make_backend("deepseek", "m", None, None, 5.0)
-        self.assertIsInstance(backend, SetupNeededBackend)
-        from bridge.bridge import SetupNeeded
-        with self.assertRaises(SetupNeeded) as raised:
-            backend.complete([{"role": "user", "content": "hi"}], effort="low")
-        self.assertIn("DEEPSEEK_API_KEY", str(raised.exception))
-        from bridge.bridge import env_file_path
-        expected = str(env_file_path()) if os.name == "nt" else "~/.config/nspireai/env"
-        self.assertIn(expected, str(raised.exception))
+        with patch("openai.OpenAI") as sdk:
+            sdk.return_value.responses.create.return_value = Mock(output_text="API answer")
+            backend = make_backend("openai", "api-model", "test-key", "https://api.invalid/v1", 17)
+            self.assertIsInstance(backend, OpenAIBackend)
+            sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17)
+            self.assertEqual(backend.answer("Question"), "API answer")
+            sdk.return_value.responses.create.assert_called_once_with(
+                model="api-model", input=backend.messages)
+            backend.reset()
+            self.assertEqual(backend.messages, [])
+
+    def test_backend_choices_and_windows_default_helper(self):
+        import contextlib
+        import io
+        from bridge.navnet_bridge import parse_args
+
+        for name in ("echo", "openai", "chatgpt"):
+            self.assertEqual(parse_args(["--backend", name]).backend, name)
+        self.assertEqual(parse_args([]).helper, "java")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parse_args(["--backend", "unsupported"])
 
     def test_the_key_is_picked_up_without_a_restart(self):
         import os, tempfile
@@ -259,7 +167,7 @@ class SetupTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             env = Path(directory) / "env"
-            env.write_text("DEEPSEEK_API_KEY=abc -p ~/x && printf y\n")   # a pasted command
+            env.write_text("TEST_API_KEY=abc -p ~/x && printf y\n")   # a pasted command
             built = []
 
             class Real:
@@ -268,15 +176,15 @@ class SetupTests(unittest.TestCase):
                 def complete(self, messages, effort=None):
                     return "real answer"
 
-            with mock.patch.dict(os.environ, {"NSPIREAI_ENV": str(env), "DEEPSEEK_API_KEY": ""}):
-                backend = SetupNeededBackend("missing", "DEEPSEEK_API_KEY",
+            with mock.patch.dict(os.environ, {"NSPIREAI_ENV": str(env), "TEST_API_KEY": ""}):
+                backend = SetupNeededBackend("missing", "TEST_API_KEY",
                                              lambda: built.append(1) or Real())
                 with self.assertRaises(SetupNeeded):
                     backend.complete([{"role": "user", "content": "hi"}])
                 self.assertFalse(backend.supports_tools)
-                env.write_text("# comment\nexport DEEPSEEK_API_KEY='sk-good'\n")
+                env.write_text("# comment\nexport TEST_API_KEY='sk-good'\n")
                 self.assertEqual(backend.complete([{"role": "user", "content": "hi"}]), "real answer")
-                self.assertEqual(os.environ["DEEPSEEK_API_KEY"], "sk-good")
+                self.assertEqual(os.environ["TEST_API_KEY"], "sk-good")
                 self.assertTrue(backend.supports_tools)
                 backend.complete([{"role": "user", "content": "again"}])
                 self.assertEqual(built, [1])

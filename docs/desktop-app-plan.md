@@ -16,8 +16,7 @@ professional, and the .exe should have an icon."
 So:
 - One Windows program, `NspireAI.exe`, with its own icon, replaces the
   desktop shortcuts **NspireAI Start**, **NspireAI Stop** and **NspireAI
-  Status** (`packaging/laptop/start.ps1`, `stop.ps1`, `status.ps1`,
-  `common.ps1`, `local-check.py`).
+  Status** (the retired PowerShell launcher package, retained in Git history).
 - **The calculator side does not change.** No page rebuild, no upload, no
   protocol change. The bridge (`bridge/*.py`, the Java helper, the env file,
   `%APPDATA%\NspireAI\*`) runs exactly as `run-bridge.cmd chatgpt` runs it
@@ -230,8 +229,8 @@ large and small sizes before building with it.
 - Unsigned exe: Windows SmartScreen will say "Windows protected your PC" the
   first time (More info -> Run anyway). Say so in the README. Check that
   Windows Defender does not flag the PyInstaller build (scan the folder).
-- `make-laptop-package.py` either builds this new layout or stays for the
-  old one until the app is accepted (D3).
+- `scripts/win/build-app.py` builds the desktop layout; the previous
+  script-based package has been retired.
 
 ### Version numbers (user, 2026-12-01)
 
@@ -252,14 +251,13 @@ etc. in the zip file, not all of these random characters."
   pushing needs the user's OK).
 - Numbering so far (proposal, confirm in D5): October laptop package = 1.0,
   word suggestions (413395b7) = 1.1, context packs (4b5fd085, on this PC now)
-  = 1.2. Do this first: switch `make-laptop-package.py` to the new name and
-  rebuild 1.2 from `4b5fd08` so the user's laptop gets `NspireAI-laptop-1.2.zip`.
+  = 1.2. These were the historical script-package versions; current desktop
+  releases are built by `scripts/win/build-app.py`.
 
 ## 8. Steps (in order)
 
-0. Versioned zip names (above): `VERSION` = 1.2, `make-laptop-package.py`
-   names the zip from it, tag `v1.2` locally, rebuild, give the user
-   `NspireAI-laptop-1.2.zip` (same contents as the 4b5fd085 zip).
+0. Versioned zip names (above): `scripts/win/build-app.py` names the
+   desktop zip from `VERSION` and records its build metadata.
 1. Settle decisions D1-D5 with the user (one AskUserQuestion).
 2. Generate the icon (Codex, §6), show it, fix small sizes, make the .ico.
 3. Build venv for the app (`app-build\.venv`: PySide6, PyInstaller + the

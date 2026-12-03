@@ -52,6 +52,7 @@ QtObject {
     readonly property string iconBridge: ""
     readonly property string iconModel: ""
     readonly property string iconReasoning: ""
+    readonly property string iconInstructions: ""
     readonly property string iconWeb: ""
     readonly property string iconAwake: ""
     readonly property string iconStart: ""

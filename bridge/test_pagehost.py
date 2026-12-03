@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import struct
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,6 +24,8 @@ from bridge.pagehost import (
     SCREEN_PACKS,
     SCREEN_ROOT,
     SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT,
+    effective_system_prompt,
     PageHost,
     ascii_label,
     auto_math,
@@ -43,6 +46,36 @@ from bridge.protocol import (
 
 
 class HelperTests(unittest.TestCase):
+    def test_default_system_prompt_has_only_generic_instructions(self):
+        self.assertEqual(DEFAULT_SYSTEM_PROMPT, (
+            "You are answering on a TI-Nspire calculator with a tiny 320x240 screen. "
+            "Be minimal but absolutely correct: no filler, no repetition. "
+            "For math problems, show the work as short steps, then the final answer. "
+            "Write math in LaTeX ($...$ inline, \\[...\\] on its own line) and keep each "
+            "formula short enough for a narrow screen; no tables or wide layouts. "
+            "If you are not sure of something, say so instead of guessing."
+        ))
+
+    def test_extra_instructions_follow_default_or_override(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(effective_system_prompt(), DEFAULT_SYSTEM_PROMPT)
+            os.environ["NSPIREAI_EXTRA_PROMPT"] = "Use SI units.\nKeep labels."
+            self.assertEqual(effective_system_prompt(),
+                             DEFAULT_SYSTEM_PROMPT + "\n\nUse SI units.\nKeep labels.")
+            os.environ["NSPIREAI_SYSTEM_PROMPT"] = " Custom instructions "
+            self.assertEqual(effective_system_prompt(),
+                             "Custom instructions\n\nUse SI units.\nKeep labels.")
+
+    def test_disabled_prompt_suppresses_extra_and_blank_extra_is_ignored(self):
+        with patch.dict(os.environ, {"NSPIREAI_EXTRA_PROMPT": "Extra"}, clear=True):
+            for disabled in ("none", " NONE ", "off", "", "  "):
+                os.environ["NSPIREAI_SYSTEM_PROMPT"] = disabled
+                self.assertEqual(effective_system_prompt(), "")
+            del os.environ["NSPIREAI_SYSTEM_PROMPT"]
+            for blank in ("", " \n\t"):
+                os.environ["NSPIREAI_EXTRA_PROMPT"] = blank
+                self.assertEqual(effective_system_prompt(), DEFAULT_SYSTEM_PROMPT)
+
     def test_parse_tags(self):
         self.assertEqual(parse_tags("#think:high #cmd:solve x^2=4"),
                          ({"think": "high", "cmd": "solve"}, "x^2=4"))

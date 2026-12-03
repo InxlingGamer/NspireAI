@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep the standalone NGC image below the CX II loader memory budget."""
+"""Keep the calculator page image below the CX II loader memory budget."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def main() -> int:
         raise SystemExit(
             f"FAIL: {args.package} needs {alloc_size} bytes; budget is {args.max_alloc}"
         )
-    print(f"PASS: NGC loader allocation {alloc_size} bytes <= budget {args.max_alloc} (file={file_size})")
+    print(f"PASS: Page loader allocation {alloc_size} bytes <= budget {args.max_alloc} (file={file_size})")
     return 0
 
 

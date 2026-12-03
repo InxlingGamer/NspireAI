@@ -2,29 +2,12 @@ from __future__ import annotations
 
 from .hostconfig import default_home
 
-import argparse
 import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
-from typing import Optional, Protocol
-
-
-MAX_BODY_BYTES = 256 * 1024
-
-# The CX II N-Link file service accepts TI document extensions.  It silently
-# rejects arbitrary .txt/.id names, so the exchange files use .tns suffixes.
-REQUEST_ID = "request.id.tns"
-REQUEST_BODY = "request.tns"
-RESPONSE_ID = "response.id.tns"
-RESPONSE_BODY = "response.tns"
-
-
-class Transport(Protocol):
-    def read(self, name: str) -> Optional[bytes]: ...
-    def write(self, name: str, data: bytes) -> None: ...
+from typing import Optional
 
 
 ECHO_DEMO = """\
@@ -129,7 +112,7 @@ CALCULATOR_SYSTEM_PROMPT = (
 
 
 class ChatCompletionsBackend:
-    """OpenAI-compatible chat.completions backend (DeepSeek and others)."""
+    """OpenAI-compatible chat-completions backend."""
 
     supports_effort = True
     supports_tools = True
@@ -215,8 +198,7 @@ class ChatCompletionsBackend:
                                          "arguments": call.function.arguments or "{}"}}
                            for call in calls],
         }
-        # DeepSeek's thinking mode rejects a tool round whose reasoning is
-        # not returned with it.
+        # Preserve optional reasoning returned by compatible providers in tool rounds.
         reasoning = getattr(message, "reasoning_content", None)
         if reasoning is not None:
             turn["reasoning_content"] = reasoning
@@ -241,76 +223,6 @@ class ChatCompletionsBackend:
         return answer
 
 
-class Bridge:
-    """One request at a time; the response ID is uploaded last as a ready marker."""
-
-    def __init__(self, transport: Transport, backend, encoding: str = "utf-8"):
-        self.transport = transport
-        self.backend = backend
-        self.encoding = encoding
-        self.processed: set[str] = set()
-        self.conversation_key: Optional[str] = None
-        self.pending_response: Optional[tuple[str, bytes]] = None
-
-    @staticmethod
-    def _conversation_key(request_id: str) -> str:
-        # Lua IDs are `session-conversation-counter`; accepting an opaque ID here keeps
-        # the transport usable with simple external test producers too.
-        return request_id.rsplit("-", 1)[0]
-
-    def step(self) -> Optional[str]:
-        if self.pending_response is not None:
-            return self._publish_pending()
-        request_id_raw = self.transport.read(REQUEST_ID)
-        if not request_id_raw:
-            return None
-        request_id = request_id_raw.decode("ascii", errors="strict").strip()
-        if not request_id or len(request_id) > 95 or request_id in self.processed:
-            return None
-
-        body_raw = self.transport.read(REQUEST_BODY)
-        if body_raw is None:
-            return None
-        conversation_key = self._conversation_key(request_id)
-        if conversation_key != self.conversation_key:
-            reset = getattr(self.backend, "reset", None)
-            if reset is not None:
-                reset()
-            self.conversation_key = conversation_key
-        try:
-            prompt = body_raw.decode(self.encoding)
-        except UnicodeDecodeError as exc:
-            answer = f"[bridge error] request is not valid UTF-8: {exc}"
-        else:
-            try:
-                answer = self.backend.answer(prompt)
-            except Exception as exc:  # never expose API keys or full request headers
-                answer = f"[bridge error] {type(exc).__name__}: {exc}"
-
-        answer_bytes = answer.encode(self.encoding, errors="replace")
-        if len(answer_bytes) > MAX_BODY_BYTES:
-            answer_bytes = (
-                f"[bridge error] response exceeds {MAX_BODY_BYTES} bytes; shorten the request."
-            ).encode(self.encoding)
-        self.pending_response = (request_id, answer_bytes)
-        return self._publish_pending()
-
-    def _publish_pending(self) -> str:
-        assert self.pending_response is not None
-        request_id, answer_bytes = self.pending_response
-        self.transport.write(RESPONSE_BODY, answer_bytes)
-        # The Lua extension reads response.id.tns as the ready marker. Uploading
-        # it after response.tns prevents a new ID from pointing at incomplete text.
-        self.transport.write(RESPONSE_ID, request_id.encode("ascii"))
-        self.processed.add(request_id)
-        self.pending_response = None
-        return request_id
-
-
-DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_DEFAULT_MODEL = "deepseek-v4-pro"
-
-
 class SetupNeeded(RuntimeError):
     """The backend cannot answer until the user fixes the configuration;
     the message (Markdown) says how.  It is shown, never stored as an answer."""
@@ -320,8 +232,11 @@ ENV_LINE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
 
 
 def read_env_file(path: Path) -> dict[str, str]:
-    """KEY=VALUE lines, parsed like scripts/run-navnet-bridge.sh does: never
-    executed; quoted values keep their spaces, other values must have none."""
+    """Parse KEY=VALUE data without executing it. Quoted values keep spaces.
+
+    Extra instructions use a JSON string to preserve newlines in one env line.
+    Other values retain the existing literal quote/whitespace rules.
+    """
     values: dict[str, str] = {}
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -333,6 +248,15 @@ def read_env_file(path: Path) -> dict[str, str]:
         if not match or line.startswith("#"):
             continue
         key, value = match.group(1), match.group(2)
+        if key == "NSPIREAI_EXTRA_PROMPT" and value.startswith('"'):
+            try:
+                decoded = json.loads(value)
+            except ValueError:
+                pass  # also accept ordinary quoted values, like the other settings
+            else:
+                if isinstance(decoded, str):
+                    values[key] = decoded
+                    continue
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
             value = value[1:-1]
         elif any(char.isspace() for char in value):
@@ -391,96 +315,10 @@ class SetupNeededBackend:
             self.real.reset()
 
 
-DEEPSEEK_KEY_MISSING = (
-    "**DeepSeek is not set up on the computer.** `DEEPSEEK_API_KEY` is missing "
-    "from `~/.config/nspireai/env` (or that line is malformed). Run this in a "
-    "terminal, then ask again (no restart needed):\n\n"
-    "```\nprintf 'DEEPSEEK_API_KEY=%s\\n' 'YOUR-KEY' > ~/.config/nspireai/env\n```"
-)
-
-if os.name == "nt":
-    DEEPSEEK_KEY_MISSING = (
-        "**DeepSeek is not set up on the computer.** Add a line "
-        "`DEEPSEEK_API_KEY=YOUR-KEY` to `" + str(env_file_path()) +
-        "` using a text editor, then ask again (no restart needed)."
-    )
-
-
 def make_backend(name: str, model: str, api_key: Optional[str], base_url: Optional[str], timeout: float):
     if name == "chatgpt":
         from .chatgpt_backend import ChatGPTPlanBackend
         return ChatGPTPlanBackend(timeout=timeout)
     if name == "echo":
         return EchoBackend()
-    if name == "deepseek" and not os.environ.get("DEEPSEEK_API_KEY", "").strip():
-        return SetupNeededBackend(DEEPSEEK_KEY_MISSING, "DEEPSEEK_API_KEY",
-                                  lambda: make_backend(name, model, api_key, base_url, timeout))
-    if name == "deepseek":
-        return ChatCompletionsBackend(
-            model=os.environ.get("DEEPSEEK_MODEL", DEEPSEEK_DEFAULT_MODEL),
-            api_key=os.environ.get("DEEPSEEK_API_KEY"),
-            base_url=os.environ.get("DEEPSEEK_BASE_URL", DEEPSEEK_BASE_URL),
-            timeout=timeout,
-        )
     return OpenAIBackend(model=model, api_key=api_key, base_url=base_url, timeout=timeout)
-
-
-def make_transport(args: argparse.Namespace) -> Transport:
-    if args.transport == "dir":
-        if not args.transport_dir:
-            raise SystemExit("--transport-dir is required with --transport dir")
-        from .transport import DirectoryTransport
-
-        return DirectoryTransport(Path(args.transport_dir))
-    from .transport import NLinkTransport
-
-    return NLinkTransport(binary=args.n_link_bin, remote_dir=args.remote_dir, timeout=args.n_link_timeout)
-
-
-def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="TI-Nspire AI file exchange bridge")
-    parser.add_argument("--transport", choices=("nlink", "dir"), default="nlink")
-    parser.add_argument("--transport-dir", help="local calculator-directory simulator")
-    parser.add_argument("--n-link-bin", default=os.environ.get("N_LINK_BIN", "n-link"))
-    parser.add_argument("--remote-dir", default="/nspireai")
-    parser.add_argument("--n-link-timeout", type=float, default=15.0)
-    parser.add_argument("--backend", choices=("echo", "openai", "deepseek", "chatgpt"), default="echo")
-    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5"))
-    parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
-    parser.add_argument("--api-timeout", type=float, default=float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "45")))
-    parser.add_argument("--poll-seconds", type=float, default=0.50)
-    parser.add_argument("--once", action="store_true", help="process at most one request and exit")
-    return parser.parse_args(argv)
-
-
-def main(argv: Optional[list[str]] = None) -> int:
-    args = parse_args(argv or sys.argv[1:])
-    try:
-        transport = make_transport(args)
-        backend = make_backend(args.backend, args.model, os.environ.get("OPENAI_API_KEY"), args.base_url, args.api_timeout)
-    except (RuntimeError, SystemExit) as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-
-    bridge = Bridge(transport, backend)
-    print(f"bridge ready: transport={args.transport} backend={args.backend}", flush=True)
-    while True:
-        try:
-            processed = bridge.step()
-        except Exception as exc:
-            print(f"bridge transport error: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            if args.once:
-                return 1
-            time.sleep(args.poll_seconds)
-            continue
-        if processed:
-            print(f"processed request {processed}", flush=True)
-            if args.once:
-                return 0
-        if args.once:
-            return 0
-        time.sleep(args.poll_seconds)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

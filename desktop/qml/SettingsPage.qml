@@ -105,6 +105,33 @@ ScrollView {
             }
         }
 
+        SettingsCard {
+            glyph: Theme.iconInstructions
+            glyphAtTop: true
+            title: "Extra instructions for the model"
+            description: "Added to NspireAI's built-in instructions, e.g. how you like answers or how you type. Applies to new questions after the bridge restarts."
+            extra: ColumnLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 8
+                ScrollView {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 112
+                    TextArea {
+                        id: extraInstructions
+                        text: s.extraPrompt
+                        wrapMode: TextEdit.Wrap
+                        selectByMouse: true
+                        Accessible.name: "Extra instructions for the model"
+                    }
+                }
+                Button {
+                    text: "Save"
+                    enabled: extraInstructions.text !== s.extraPrompt
+                    onClicked: app.setEnv("NSPIREAI_EXTRA_PROMPT", extraInstructions.text)
+                }
+            }
+        }
+
         SectionLabel { text: "Bridge" }
 
         SettingsCard {

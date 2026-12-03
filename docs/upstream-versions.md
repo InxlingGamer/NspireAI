@@ -1,8 +1,9 @@
 # Upstream inputs
 
 These are the source revisions inspected for the first implementation. They are
-not vendored into this repository; `scripts/bootstrap-upstreams.sh` fetches the
-same repositories into `.deps/` and verifies the recorded revisions.
+historical inputs, not instructions for fetching the Windows runtime. The
+Windows SDK builder pins stock Ndless in `scripts/win/build-calc.sh`; the
+stock install files are documented in `third_party/ndless-r2022/README.md`.
 
 | Component | Repository | Revision inspected | License | Use |
 | --- | --- | --- | --- | --- |
@@ -14,9 +15,7 @@ same repositories into `.deps/` and verifies the recorded revisions.
 
 The N-Link and libnspire-rs licenses are copyleft licenses. Do not copy their
 implementation into a differently licensed binary without preserving the
-corresponding license and source obligations. This project invokes N-Link as a
-separate transport process by default, so the bridge itself remains a small
-Python program.
+corresponding license and source obligations. The Windows fork uses TI's Java NavNet API rather than these legacy file-transfer transports.
 
 ## Local environment inspected on 2026-09-15
 

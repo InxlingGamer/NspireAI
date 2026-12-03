@@ -15,7 +15,7 @@ a brain lives on the host.
 
 ## What you get
 
-- **Chat implementation** for DeepSeek, OpenAI, or a built-in echo backend for host-side testing.
+- **Chat implementation** for ChatGPT plan usage, OpenAI API keys, or a built-in echo backend for host-side testing.
   A key on the calculator (Var) switches the thinking effort: off, low, high, max.
 - **Answer rendering.** The host can render math, code and Chinese into image blocks; physical calculator receipt still requires the page-open round trip.
   as a wall of `\frac{...}`.
@@ -27,10 +27,10 @@ a brain lives on the host.
   abbreviations (`zg` → 中国) and half-typed syllables work, and it learns what
   you pick. Toggle with Ctrl+Space.
 - **Web access.** The bridge can offer search and page-reading tools to the model, and can show what it looked up. Menu → 7 turns it off (or set `NSPIREAI_WEB=0`).
-- **Persistent sessions** in the host bridge, stored in `~/.config/nspireai/sessions/`.
+- **Persistent sessions** in the host bridge, stored in `%APPDATA%\NspireAI\sessions/`.
   Switch with the Cat key.
 - **Quick commands** in a two-level menu. Edit `bridge/commands.default.json`
-  or drop your own in `~/.config/nspireai/commands.json`.
+  or drop your own in `%APPDATA%\NspireAI\commands.json`.
 - The bridge includes USB discovery and retry logic for a calculator connected through a port, hub or dock. Successful discovery is not proof that the page has an application channel.
 
 ## How it fits together
@@ -42,7 +42,7 @@ calculator (Ndless program)  <--USB / NavNet service 0x5001-->  host helper (Jav
                                             (LLM, renderer, IME, sessions, web tools)
 ```
 
-A few things that took longer to get right than I'd like to admit:
+Implementation details:
 
 - The program in `src/page/page.c` runs from `main()` with interrupts back on
   and the OS UI task paced by hand, so USB keeps working while the stock
@@ -63,32 +63,32 @@ The implementation has been developed and exercised against a **CX II CAS runnin
 
 The commands below describe the intended development route. A successful build, upload, `READY`, or USB descriptor does not prove a working page-open transport. Check [`docs/test-status.md`](docs/test-status.md) before treating a physical run as complete.
 
-You need a Mac or Linux machine, Java, Python 3 and a CX II with
-[Ndless](https://ndless.me) installed.
+This Windows fork needs Windows 10/11, TI-Nspire CX CAS Student Software
+(for its USB driver and Java runtime), and a CX II with stock
+[Ndless](https://ndless.me) installed. The desktop release is `NspireAI.exe`;
+see [README-FIRST](packaging/app/README-FIRST.txt) for installation and use.
 
-```sh
-# one-time setup
-./scripts/bootstrap-upstreams.sh
-./scripts/build-n-link.sh
-./scripts/setup-bridge-python.sh
+For development, install `bridge/requirements.txt` in `bridge/.venv`, then use:
 
-# API key (never goes on the calculator)
-mkdir -p ~/.config/nspireai
-echo 'DEEPSEEK_API_KEY=sk-...' > ~/.config/nspireai/env
-
-# build and deploy the calculator program
-make program-docker
-./scripts/build-nspire-navnet-helper.sh
-./scripts/deploy-program-nspire.sh      # page must be closed
-
-# start the bridge, then open nspire_ai on the calculator
-./scripts/run-navnet-bridge.sh deepseek   # or: openai, echo
+```bat
+bridge\.venv\Scripts\python.exe scripts\chatgpt.py signin
+scripts\win\run-bridge.cmd chatgpt
 ```
 
-Starting the bridge again replaces one that's already running (set
-`NSPIREAI_NO_TAKEOVER=1` to make it refuse instead). The model gets no system
-prompt by default; set `NSPIREAI_SYSTEM_PROMPT` in the env file to add one.
-For OpenAI use `OPENAI_API_KEY` and `OPENAI_MODEL`.
+Close Student Software before starting the bridge, then open `nspire_ai` on
+the calculator. Backends are `echo`, `openai`, and `chatgpt`. For OpenAI API
+billing, set `OPENAI_API_KEY` and optionally `OPENAI_MODEL` / `OPENAI_BASE_URL`
+in `%APPDATA%\NspireAI\env` and select `openai`.
+
+The built-in system prompt asks for minimal, correct answers for a tiny screen.
+`NSPIREAI_SYSTEM_PROMPT` replaces it; `none` or `off` disables it.
+`NSPIREAI_EXTRA_PROMPT` appends extra instructions to either the default or
+replacement prompt, unless prompts are disabled. Settings -> Extra instructions
+for the model edits this value, including multiple lines. Restart the bridge
+to apply changes to new questions.
+
+See [Windows build instructions](docs/windows-build.md) for the page, osdump,
+and host setup. The desktop package builder is `scripts/win/build-app.py`.
 
 ### Keys
 
@@ -107,15 +107,15 @@ For OpenAI use `OPENAI_API_KEY` and `OPENAI_MODEL`.
 
 ### If the calculator resets
 
-It comes back without Ndless. `scripts/ndless-activate.sh` reinstalls it using
-remote keys (no page may be open), then open `nspire_ai` again.
+Reinstall stock Ndless after a reset, then open `nspire_ai` again. Follow
+[README-FIRST](packaging/app/README-FIRST.txt) for the recovery steps.
 
 ## Hacking on it
 
-- Host tests: `scripts/test-bridge.sh`
-- Redeploy and reopen the page unattended: `scripts/page-cycle.sh [echo|deepseek]`
-- Drive and inspect a live page: `scripts/pagectl.py` (`type`, `dump`, `status`)
-- Check the USB state before touching the hardware: `scripts/check-nspire-usb-state.sh`
+- Host tests: `bridge\.venv\Scripts\python.exe -m unittest discover -s bridge -p "test_*.py"`
+- Desktop tests: `app-build\.venv\Scripts\python.exe -m unittest desktop.test_core`
+- Inspect/control a live page: `scripts/pagectl.py` (`type`, `dump`, `status`).
+- Standalone USB enumeration: `scripts/probe-nspire-usb.py --json`.
 
 More detail lives in `docs/`:
 
@@ -134,8 +134,7 @@ More detail lives in `docs/`:
 - Frames are capped at 224 bytes (NavNet's service limit is 254, minus our
   header). Longer messages are split and reassembled, up to 64 KiB.
 - One calculator at a time; there's no device picker.
-- The USB interface is exclusive. Don't run the bridge, N-Link and the helper
-  scripts at the same time.
+- The USB interface is exclusive. Close Student Software before running the bridge or diagnostic helpers.
 - A calculator USB descriptor or host `READY` state is not a `CONNECTED` application channel. The latest physical test has no trusted calculator-originated `RX` or same-page response.
 - Do not describe the model as having completed a calculator round trip until the echo path succeeds on the open page; model API checks and host tests are separate evidence.
 

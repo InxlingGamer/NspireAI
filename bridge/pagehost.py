@@ -60,27 +60,35 @@ WORDS_FLAG = 0x80           # in OP_IME_REQ's page byte: English word suggestion
 WORD_CANDIDATES = 9         # as many as fit one bar are shown
 MAX_TOOL_NOTES = 8          # progress notes shown for one question
 
-# Fork (user, 2026-10-23): a short prompt for the tiny screen.  The page
-# renders the Markdown and LaTeX the model writes, and the web tools describe
-# themselves.  NSPIREAI_SYSTEM_PROMPT replaces it; "none" sends no prompt.
+# A short prompt for the tiny screen.  The page renders the Markdown and LaTeX
+# the model writes, and the web tools describe themselves.
+# NSPIREAI_SYSTEM_PROMPT replaces it ("none" sends no prompt);
+# NSPIREAI_EXTRA_PROMPT is appended to it.
 DEFAULT_SYSTEM_PROMPT = (
     "You are answering on a TI-Nspire calculator with a tiny 320x240 screen. "
     "Be minimal but absolutely correct: no filler, no repetition. "
     "For math problems, show the work as short steps, then the final answer. "
     "Write math in LaTeX ($...$ inline, \\[...\\] on its own line) and keep each "
     "formula short enough for a narrow screen; no tables or wide layouts. "
-    "If you are not sure of something, say so instead of guessing. "
-    "The user types on a calculator keypad, so questions arrive as terse "
-    "lowercase shorthand without punctuation (e.g. 'fspl 2.4ghz 100m db'); "
-    "read them generously and ask only when a question is truly ambiguous."
+    "If you are not sure of something, say so instead of guessing."
 )
-_configured_prompt = os.environ.get("NSPIREAI_SYSTEM_PROMPT")
-if _configured_prompt is None:
-    SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
-elif _configured_prompt.strip().lower() in ("", "none", "off"):
-    SYSTEM_PROMPT = ""
-else:
-    SYSTEM_PROMPT = _configured_prompt.strip()
+
+
+def effective_system_prompt() -> str:
+    configured = os.environ.get("NSPIREAI_SYSTEM_PROMPT")
+    if configured is None:
+        prompt = DEFAULT_SYSTEM_PROMPT
+    elif configured.strip().lower() in ("", "none", "off"):
+        return ""
+    else:
+        prompt = configured.strip()
+    extra = os.environ.get("NSPIREAI_EXTRA_PROMPT", "")
+    return prompt + "\n\n" + extra if extra.strip() else prompt
+
+
+# The Windows launcher loads the env file before importing the page host.
+SYSTEM_PROMPT = effective_system_prompt()
+
 
 HELP_PAGES = [
     """\

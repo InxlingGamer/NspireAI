@@ -9,7 +9,7 @@ You need:
   - this folder (NspireAI-<version>), on the PC
   - TI-Nspire CX CAS Student Software installed (for its USB driver)
   - an internet connection, the calculator and its USB cable
-  - your ChatGPT Plus login
+  - a ChatGPT account on an eligible plan (Plus verified)
 No Python and no Setup are needed any more.
 
 
@@ -112,7 +112,7 @@ PROBLEMS
       about 20 seconds; NspireAI reconnects by itself.
 
   Anything else
-      NspireAI -> Log -> Copy diagnostics, and paste it to Claude.
+      NspireAI -> Log -> Copy diagnostics, and open an issue on the project's GitHub page and paste the diagnostics.
 
 
 REMOVING IT

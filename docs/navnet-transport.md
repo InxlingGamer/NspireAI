@@ -14,10 +14,10 @@ artifact evidence below.
 The deployment wrapper also bounds `n-link upload` to 45 seconds by default,
 so a stale USB session exits and can release its process instead of hanging.
 
-The current runtime path is the standalone Ndless program
+The historical upstream runtime path was the standalone Ndless program
 `dist/nspire_ai.tns`. It keeps one SDL page open and communicates with the
 Mac bridge over project-private NavNet service `0x5001`. The Lua document and file
-exchange path below is legacy compatibility only.
+exchange paths described below have been removed from the Windows fork.
 
 The previously tested standalone package is quarantined after repeated CX II
 post-launch stalls. The new Ndless candidate is allowed through the build and
@@ -30,9 +30,8 @@ fallback. The remaining physical gate is the standalone Ndless scheduler/USB
 ownership boundary; host tests and a successful upload do not count as that
 round trip.
 
-The file exchange bridge is retained only as a fallback. It cannot provide the
-requested UX because every response upload is a TI document transfer and may
-show an “accept new file” prompt.
+The file exchange bridge has been removed from the Windows fork. It required
+a TI document transfer for each response, which could interrupt the page.
 
 The default host path uses TI's Java NavNet helper and `startService(0x5001)`.
 The helper consumes TI's node notification callback and also performs a
@@ -49,7 +48,7 @@ shutdown watchdog and its shell wrapper removes only a server created by that
 invocation. Earlier runs crashed in TI's Intel connector, so stability remains
 unverified.
 
-Before deployment, `scripts/check-nspire-usb-state.sh` performs a read-only
+Before startup, `scripts/probe-nspire-usb.py --json` performs a read-only
 USB gate. The current USB topology shows `TPS DMC Family` as a child of a
 CalDigit TS4 hub; the checker classifies it as a non-Nspire dock controller and
 does not permit that state to be mistaken for a usable CX II NavNet device.
@@ -127,8 +126,7 @@ offline v4 candidate defers its bootstrap `Read/Write` out of the service
 callback into the NGC main loop; it is not yet physically tested.
 The remaining physical gate is still explicit: opening the page, sending a
 request, receiving the response, and keeping the page visible throughout. The
-file transport is retained only as legacy compatibility code and is not used
-by the standalone `nspire_ai.tns` program.
+file transport has been removed from the Windows fork.
 
 ## Verification log
 
@@ -165,12 +163,12 @@ by the standalone `nspire_ai.tns` program.
   interface did not reappear; every sample was the TS4 `0xACE1` DMC controller.
   The bridge was stopped cleanly, so this host-ready observation is not counted
   as a calculator connection or an application round trip.
-* 2026-09-21 19:08: The full Python-to-Java `run-navnet-bridge.sh echo`
+* 2026-09-21 19:08: The full Python-to-Java `historical macOS launcher (Git history) echo`
   entrypoint reached `READY service=0x5001` and shut down through Ctrl-C with
   `STOPPED`; no helper or detached RMI process remained. The USB gate was still
   `0xACE1` only, so this is host lifecycle evidence and not a page-open round
   trip.
-* 2026-09-21: `scripts/test-navnet-bridge-lifecycle.sh` now automates that
+* 2026-09-21: `historical macOS launcher (Git history)` now automates that
   host-only gate with an open FIFO, `READY` assertion, SIGTERM, `STOPPED`
   assertion, and PID-scoped child/RMI leak check. It passed with the expected
   outer status `143`; it does not substitute for a calculator page test.

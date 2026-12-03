@@ -99,7 +99,7 @@ def main():
     sources = sorted(helper.glob("*.java"))
     if not classes or min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
         raise SystemExit("Java helper classes are missing or older than the sources; "
-                         "run scripts/win/make-laptop-package.py's compile step or javac first.")
+                         "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
     page = ROOT / "src" / "page" / "nspire_ai.tns"
     subprocess.run([sys.executable, str(ROOT / "scripts" / "check-zehn.py"), str(page)], check=True)
     page_sha = hashlib.sha256(page.read_bytes()).hexdigest()

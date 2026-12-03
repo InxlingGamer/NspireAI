@@ -8,6 +8,8 @@ Rectangle {
     property string title
     property string description
     property color descriptionColor: Theme.textSecondary
+    // Tall cards (an editor below the text) keep the icon level with the title.
+    property bool glyphAtTop: false
     default property alias trailing: trailingRow.data
     property alias extra: extraColumn.data
 
@@ -34,7 +36,8 @@ Rectangle {
             visible: root.glyph !== ""
             Layout.preferredWidth: 20
             font.pixelSize: 18
-            Layout.alignment: Qt.AlignVCenter
+            Layout.alignment: root.glyphAtTop ? Qt.AlignTop : Qt.AlignVCenter
+            Layout.topMargin: root.glyphAtTop ? 1 : 0
         }
 
         ColumnLayout {

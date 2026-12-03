@@ -1,7 +1,6 @@
 """NspireAI desktop app core: no Qt here, so every rule is unit-tested.
 
-Start, Stop and Status do what packaging/laptop/start.ps1, stop.ps1 and
-status.ps1 did, rule for rule:
+Start, Stop and Status preserve the Windows launcher behaviour:
   - the bridge is the same code (scripts/win/run_bridge.py, run as
     "<bridge runner> --bridge chatgpt"), with the same environment
     (PYTHONUNBUFFERED=1, NSPIREAI_NO_TAKEOVER=1, NSPIREAI_FORCE_TAKEOVER=0,
@@ -43,7 +42,7 @@ STOP_TIMEOUT = 30.0
 WAIT_LINE = "waiting for a TI-Nspire CX II on USB"
 STUDENT_PATTERN = "ti-nspire*student software.exe"
 PROBLEM = re.compile(r"SEVERE|Traceback|ERR |ERROR|DISCONNECTED|Exception|refus|failed", re.I)
-ENV_KEYS = ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE")
+ENV_KEYS = ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT")
 CREATE_NO_WINDOW = 0x08000000
 CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NEW_PROCESS_GROUP = 0x00000200
@@ -153,7 +152,7 @@ class AppCore:
     # ----- status ----------------------------------------------------------
 
     def control_status(self) -> dict:
-        """Like local-check.py: any failure means "not running"."""
+        """Any control-endpoint failure means "not running"."""
         try:
             reply = self.control({"cmd": "status"}, timeout=5, home=self.home, tcp=True)
             return reply if isinstance(reply, dict) else {"ok": False}
@@ -356,7 +355,12 @@ class AppCore:
         """Set or (None) remove KEY in the env file; other lines stay as they are."""
         if key not in ENV_KEYS:
             raise ValueError(key)
-        if value is not None and not re.fullmatch(r"[A-Za-z0-9._:-]+", value):
+        if key == "NSPIREAI_EXTRA_PROMPT" and value is not None:
+            if any(ord(char) < 32 and char not in "\n\r\t" for char in value):
+                raise ValueError("extra instructions contain a control character")
+            # One physical env line prevents instructions from becoming env keys.
+            value = json.dumps(value.replace("\r\n", "\n").replace("\r", "\n"), ensure_ascii=False)
+        elif value is not None and not re.fullmatch(r"[A-Za-z0-9._:-]+", value):
             raise ValueError(f"unexpected value for {key}: {value!r}")
         path = self.env_path
         try:
@@ -369,7 +373,7 @@ class AppCore:
             kept.append(f"{key}={value}")
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+        temporary.write_text("".join(line + "\n" for line in kept), encoding="utf-8", newline="\n")
         os.replace(temporary, path)
 
     # ----- bridge settings.json (menu 7 on the calculator writes the same key) ----

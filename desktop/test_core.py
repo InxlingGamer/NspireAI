@@ -1,4 +1,4 @@
-"""AppCore keeps start.ps1 / stop.ps1 / status.ps1 behaviour (no USB, no real bridge)."""
+"""AppCore tests Windows start / stop / status behaviour (no USB, no real bridge)."""
 from pathlib import Path
 import json
 import os
@@ -283,6 +283,57 @@ class StopTests(Base):
 
 
 class SettingsTests(Base):
+    def test_extra_instructions_round_trip_without_changing_other_settings(self):
+        path = self.home / "env"
+        path.write_text("# settings\nCHATGPT_MODEL=old\nNSPIREAI_EXTRA_PROMPT='old text'\n")
+        instructions = 'Use "SI" units and \\LaTeX.\r\nCHATGPT_MODEL=instructions, not a setting\nUnicode: \u00e9'
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", instructions)
+        self.assertEqual(self.core.env_values(), {
+            "CHATGPT_MODEL": "old",
+            "NSPIREAI_EXTRA_PROMPT": instructions.replace("\r\n", "\n"),
+        })
+        from bridge.pagehost import DEFAULT_SYSTEM_PROMPT, effective_system_prompt
+        with mock.patch.dict(os.environ, self.core.env_values(), clear=True):
+            self.assertEqual(effective_system_prompt(),
+                             DEFAULT_SYSTEM_PROMPT + "\n\n" + instructions.replace("\r\n", "\n"))
+        self.assertEqual(len(path.read_text().splitlines()), 3)
+        self.assertNotIn(b"\r", path.read_bytes())
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", "updated\ntext")
+        self.assertEqual(self.core.env_values()["NSPIREAI_EXTRA_PROMPT"], "updated\ntext")
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", None)
+        self.assertEqual(path.read_text(), "# settings\nCHATGPT_MODEL=old\n")
+
+    def test_extra_instructions_refuse_control_characters_and_preserve_env(self):
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", "Keep this")
+        before = (self.home / "env").read_bytes()
+        for bad in ("bad\0text", "bad\x1btext"):
+            with self.assertRaises(ValueError):
+                self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", bad)
+            self.assertEqual((self.home / "env").read_bytes(), before)
+        with self.assertRaises(ValueError):
+            self.core.set_env_value("NSPIREAI_SYSTEM_PROMPT", "not an editable setting")
+
+    def test_settings_controller_loads_saves_and_marks_extra_instructions_for_restart(self):
+        from PySide6.QtCore import QCoreApplication
+        from desktop.ui import Controller
+
+        application = QCoreApplication.instance() or QCoreApplication([])
+        self.core.set_env_value("NSPIREAI_EXTRA_PROMPT", "Saved instructions")
+        with mock.patch("bridge.winhost.locate_ti_home"):
+            controller = Controller(self.core)
+            self.assertEqual(controller.state["extraPrompt"], "Saved instructions")
+            controller._state["bridge"] = "running"
+            controller._applied_env = controller._env_snapshot()
+            controller.setEnv("NSPIREAI_EXTRA_PROMPT", "New\ninstructions")
+            self.assertEqual(self.core.env_values()["NSPIREAI_EXTRA_PROMPT"], "New\ninstructions")
+            self.assertEqual(controller.state["extraPrompt"], "New\ninstructions")
+            self.assertTrue(controller.state["restartPending"])
+            controller.setEnv("NSPIREAI_EXTRA_PROMPT", "")
+            self.assertNotIn("NSPIREAI_EXTRA_PROMPT", self.core.env_values())
+            self.assertEqual(controller.state["extraPrompt"], "")
+        controller.deleteLater()
+        application.processEvents()
+
     def test_env_file_keeps_other_lines(self):
         (self.home / "env").write_text("# mine\nOPENAI_API_KEY=abc\nCHATGPT_MODEL=old\n")
         self.core.set_env_value("CHATGPT_MODEL", "gpt-6.1-sol")
@@ -405,13 +456,20 @@ class RunnerTests(unittest.TestCase):
 
     def test_script_mode_only_runs_bundled_scripts(self):
         self.assertFalse(runner.script_mode(["--something"]))
-        with tempfile.NamedTemporaryFile(suffix=".py", delete=False) as outside:
-            pass
-        try:
-            with self.assertRaises(SystemExit):
-                runner.script_mode([outside.name])
-        finally:
-            os.unlink(outside.name)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bundle"
+            root.mkdir()
+            bundled = root / "script.py"
+            bundled.write_text("# bundled script\n")
+            outside = Path(tmp) / "outside.py"
+            outside.write_text("# outside the bundle\n")
+            with mock.patch.object(runner, "ROOT", root), mock.patch.object(runner, "run_script") as run:
+                self.assertTrue(runner.script_mode([str(bundled), "argument"]))
+                run.assert_called_once_with(bundled.resolve(), ["argument"])
+                run.reset_mock()
+                with self.assertRaises(SystemExit):
+                    runner.script_mode([str(outside)])
+                run.assert_not_called()
 
 
 if __name__ == "__main__":
