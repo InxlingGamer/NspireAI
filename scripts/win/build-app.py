@@ -30,7 +30,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "app-build"
 SCRIPTS = ["scripts/win/run_bridge.py", "scripts/probe-nspire-usb.py", "scripts/chatgpt.py",
-           "scripts/pagectl.py", "scripts/coursepacks.py"]
+           "scripts/pagectl.py", "scripts/contextpacks.py"]
 
 
 def git(*args):

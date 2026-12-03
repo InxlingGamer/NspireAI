@@ -1,4 +1,4 @@
-"""Cached course text sent with every question in a bound chat."""
+"""Cached context pack text sent with every question in a bound chat."""
 from __future__ import annotations
 
 import json
@@ -16,7 +16,7 @@ from . import wordcomplete
 log = logging.getLogger(__name__)
 CACHE_VERSION = 1
 DEFAULT_MAX_CHARS = 240_000
-CUT_NOTE = ("\n[The course material was cut here: the pack is larger than the "
+CUT_NOTE = ("\n[The context pack material was cut here: the pack is larger than the "
             "NSPIREAI_PACK_MAX_CHARS limit.]")
 
 
@@ -33,21 +33,22 @@ class Pack:
         return math.ceil(self.chars / 3.3)
 
 
-def course_instructions(name: str, text: str) -> str:
+def context_instructions(name: str, text: str) -> str:
     """Describe the limits and conventions of the extracted material."""
     return (
-        f"Course material for this chat: {name}. Below is the text extracted from the "
-        "course files (lecture slides, notes, cheat sheets). Figures and diagrams are "
-        "missing; only the text around them remains. Treat it as the main reference for "
-        "this chat: use its definitions, notation, formulas, units and conventions, even "
-        "where other textbooks differ. When an answer relies on it, cite the file and page "
-        "briefly, e.g. (Lect 7 p.12). If the material does not cover a question, answer "
-        "from general knowledge and say that it is not from the course files.\n\n"
-        f"<course_material>\n{text}\n</course_material>"
+        f"Reference material for this chat: {name}. Below is text extracted from files "
+        "the user provided (notes, documents, slides, references). Figures and images "
+        "are not included; only the text around them remains. Treat it as the main "
+        "reference for this chat: use its definitions, notation, formulas, units and "
+        "conventions, even where other references differ. When an answer relies on it, "
+        "cite the file and page briefly, e.g. (notes p.12). If the material does not cover a "
+        "question, answer from general knowledge and say that it is not from the "
+        "provided material.\n\n"
+        f"<context_material>\n{text}\n</context_material>"
     )
 
 
-class CoursePacks:
+class ContextPacks:
     def __init__(self, home: Path, max_chars: Optional[int] = None):
         self.context_dir = Path(home) / "context"
         self.cache_path = Path(home) / "cache" / "context-text.json"
@@ -66,12 +67,12 @@ class CoursePacks:
         self._warned: set[tuple[str, int]] = set()
 
     def list(self) -> list[Pack]:
-        """The direct course folders, with current text sizes."""
+        """The direct context pack folders, with current text sizes."""
         with self._lock:
             return [pack for pack, _ in self._scan()]
 
     def text(self, name: str) -> Optional[str]:
-        """Formatted text only for an exact, currently listed course name."""
+        """Formatted text only for an exact, currently listed context pack name."""
         with self._lock:
             for pack, text in self._scan():
                 if pack.name == name:
@@ -121,7 +122,7 @@ class CoursePacks:
                 try:
                     stat = path.stat()
                 except OSError as exc:
-                    log.warning("cannot read course file %s: %s", key, exc)
+                    log.warning("cannot read context pack file %s: %s", key, exc)
                     continue
                 entry = self._files.get(key)
                 if not (isinstance(entry, dict) and entry.get("m") == stat.st_mtime_ns
@@ -130,8 +131,8 @@ class CoursePacks:
                         and all(isinstance(p, str) for p in entry["pages"])):
                     try:
                         pages = wordcomplete.extract_pages(path)
-                    except Exception as exc:  # one damaged file must not hide the course
-                        log.warning("cannot read course file %s: %s: %s",
+                    except Exception as exc:  # one damaged file must not hide the context pack
+                        log.warning("cannot read context pack file %s: %s: %s",
                                     key, type(exc).__name__, exc)
                         pages = []
                     entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "pages": pages}
@@ -179,6 +180,6 @@ class CoursePacks:
             end = text.rfind("\n", 0, self.max_chars)
             text = text[:max(0, end)].rstrip() + CUT_NOTE
             if (name, size) not in self._warned:
-                log.warning("course %s has %d characters; cut to limit %d", name, size, self.max_chars)
+                log.warning("context pack %s has %d characters; cut to limit %d", name, size, self.max_chars)
                 self._warned.add((name, size))
         return text, truncated

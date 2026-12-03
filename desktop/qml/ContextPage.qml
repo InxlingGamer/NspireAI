@@ -9,7 +9,7 @@ ScrollView {
     property bool active: false
     contentWidth: availableWidth
     clip: true
-    onActiveChanged: if (active) app.refreshCourses()
+    onActiveChanged: if (active) app.refreshContextPacks()
 
     property string addFilesTo: ""
 
@@ -20,8 +20,8 @@ ScrollView {
 
         Text {
             Layout.fillWidth: true
-            text: "A course chat sends the course's text with every question, so answers follow your lectures. "
-                  + "On the calculator: cat, then c, then pick the course."
+            text: "A context pack is a folder of your files (PDF, text, Markdown). Its text is sent with every "
+                  + "question in a chat started with it on the calculator: cat, then c, then pick the pack."
             font.family: uiFont
             font.pixelSize: Theme.body
             color: Theme.textSecondary
@@ -33,19 +33,19 @@ ScrollView {
             Layout.bottomMargin: 8
             spacing: 8
             Button {
-                text: "Add course…"
+                text: "Add context pack…"
                 highlighted: true
-                onClicked: newCourse.open()
+                onClicked: newPack.open()
             }
             Button {
-                text: "Open courses folder"
-                onClicked: app.openCoursesFolder()
+                text: "Open context packs folder"
+                onClicked: app.openContextFolder()
             }
         }
 
         // Empty state: left-aligned, says what to do.
         Rectangle {
-            visible: app.courses.length === 0 && app.state.busy !== "courses"
+            visible: app.contextPacks.length === 0 && app.state.busy !== "context"
             Layout.fillWidth: true
             implicitHeight: emptyColumn.implicitHeight + 40
             radius: 4
@@ -59,7 +59,7 @@ ScrollView {
                 anchors.margins: 20
                 spacing: 4
                 Text {
-                    text: "No courses yet"
+                    text: "No context packs yet"
                     font.family: uiFont
                     font.pixelSize: Theme.body
                     font.weight: Font.DemiBold
@@ -67,7 +67,7 @@ ScrollView {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: "Add a course and choose its lecture PDFs, notes or cheat sheets (PDF, txt or md)."
+                    text: "Add a context pack and choose your notes, documents or references (PDF, text or Markdown)."
                     font.family: uiFont
                     font.pixelSize: Theme.body
                     color: Theme.textSecondary
@@ -77,10 +77,10 @@ ScrollView {
         }
 
         Repeater {
-            model: app.courses
+            model: app.contextPacks
             delegate: SettingsCard {
                 required property var modelData
-                glyph: Theme.iconCourse
+                glyph: Theme.iconContextPack
                 title: modelData.name
                 description: modelData.files.length === 0 ? "No files yet: add PDFs, txt or md files"
                     : modelData.files.length + (modelData.files.length === 1 ? " file" : " files")
@@ -107,7 +107,7 @@ ScrollView {
                         y: parent.height
                         MenuItem {
                             text: "Remove…"
-                            onTriggered: { removeDialog.course = modelData.name; removeDialog.open() }
+                            onTriggered: { removeDialog.packName = modelData.name; removeDialog.open() }
                         }
                     }
                 }
@@ -117,8 +117,8 @@ ScrollView {
         Text {
             Layout.topMargin: 12
             Layout.fillWidth: true
-            visible: app.courses.length > 0
-            text: "Courses live in " + app.dataPath + "\\context. Changes show on the calculator the next time you open its course list."
+            visible: app.contextPacks.length > 0
+            text: "Context packs live in " + app.dataPath + "\\context. Changes show on the calculator the next time you open its context pack list."
             font.family: uiFont
             font.pixelSize: Theme.caption
             color: Theme.textTertiary
@@ -129,19 +129,19 @@ ScrollView {
 
     FileDialog {
         id: filePicker
-        title: page.addFilesTo ? "Add files to " + page.addFilesTo : "Choose course files"
+        title: page.addFilesTo ? "Add files to " + page.addFilesTo : "Choose context pack files"
         fileMode: FileDialog.OpenFiles
-        nameFilters: ["Course files (*.pdf *.txt *.md)"]
+        nameFilters: ["Context pack files (*.pdf *.txt *.md)"]
         onAccepted: {
             if (page.addFilesTo) app.addFiles(page.addFilesTo, selectedFiles)
-            else newCourse.files = selectedFiles
+            else newPack.files = selectedFiles
         }
     }
 
     Dialog {
-        id: newCourse
+        id: newPack
         property var files: []
-        title: "New course"
+        title: "New context pack"
         modal: true
         anchors.centerIn: Overlay.overlay
         width: 440
@@ -156,8 +156,8 @@ ScrollView {
             TextField {
                 id: nameField
                 Layout.fillWidth: true
-                placeholderText: "e.g. Physics"
-                Accessible.name: "Course name"
+                placeholderText: "e.g. Physics notes"
+                Accessible.name: "Context pack name"
                 onTextChanged: error.text = ""
             }
             RowLayout {
@@ -169,8 +169,8 @@ ScrollView {
                 }
                 Label {
                     Layout.fillWidth: true
-                    text: newCourse.files.length === 0 ? "No files chosen (you can add them later)"
-                        : newCourse.files.length + (newCourse.files.length === 1 ? " file chosen" : " files chosen")
+                    text: newPack.files.length === 0 ? "No files chosen (you can add them later)"
+                        : newPack.files.length + (newPack.files.length === 1 ? " file chosen" : " files chosen")
                     color: Theme.textSecondary
                     elide: Text.ElideRight
                 }
@@ -195,24 +195,24 @@ ScrollView {
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
             onAccepted: {
-                const problem = app.addCourse(nameField.text, newCourse.files)
+                const problem = app.addContextPack(nameField.text, newPack.files)
                 if (problem) error.text = problem
-                else newCourse.close()
+                else newPack.close()
             }
-            onRejected: newCourse.close()
+            onRejected: newPack.close()
         }
     }
 
     Dialog {
         id: removeDialog
-        property string course
-        title: "Remove " + course + "?"
+        property string packName
+        title: "Remove " + packName + "?"
         modal: true
         anchors.centerIn: Overlay.overlay
         width: 440
         Label {
             width: parent.width
-            text: "The folder and its files go to the Recycle Bin. Chats on the calculator that use this course keep their messages but no longer get its text."
+            text: "The folder and its files go to the Recycle Bin. Chats on the calculator that use this context pack keep their messages but no longer get its text."
             wrapMode: Text.Wrap
         }
         footer: DialogButtonBox {
@@ -225,7 +225,7 @@ ScrollView {
                 text: "Cancel"
                 DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
             }
-            onAccepted: { app.removeCourse(removeDialog.course); removeDialog.close() }
+            onAccepted: { app.removeContextPack(removeDialog.packName); removeDialog.close() }
             onRejected: removeDialog.close()
         }
     }

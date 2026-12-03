@@ -433,14 +433,14 @@ class BackendTests(unittest.TestCase):
         self.backend = ChatGPTPlanBackend(auth=self.auth, http=self.http, sleep=self.sleeps.append)
         self.messages = [dict(role="system", content="system text"), dict(role="user", content="hello")]
 
-    def test_course_system_message_is_joined_into_instructions(self):
-        course = "<course_material>\nreference\n</course_material>"
-        messages = [self.messages[0], dict(role="system", content=course),
+    def test_pack_system_message_is_joined_into_instructions(self):
+        pack = "<context_material>\nreference\n</context_material>"
+        messages = [self.messages[0], dict(role="system", content=pack),
                     dict(role="user", content="first"), dict(role="assistant", content="answer"),
                     dict(role="user", content="next")]
         self.backend.complete(messages)
         body = self.http.bodies[0]
-        self.assertEqual(body["instructions"], "system text\n\n" + course)
+        self.assertEqual(body["instructions"], "system text\n\n" + pack)
         self.assertEqual(body["input"], messages[2:])
 
     def test_request_body_and_history(self):

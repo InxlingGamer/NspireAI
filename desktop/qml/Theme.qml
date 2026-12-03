@@ -44,7 +44,7 @@ QtObject {
 
     // Segoe Fluent Icons / Segoe MDL2 Assets code points
     readonly property string iconHome: ""
-    readonly property string iconCourses: ""
+    readonly property string iconContext: ""
     readonly property string iconSettings: ""
     readonly property string iconLog: ""
     readonly property string iconCalculator: ""
@@ -58,7 +58,7 @@ QtObject {
     readonly property string iconAccount: ""
     // Windows 10's MDL2 font draws E8B7 as a page; F12B is its folder.
     readonly property string iconFolder: iconFont === "Segoe MDL2 Assets" ? "" : ""
-    readonly property string iconCourse: ""
+    readonly property string iconContextPack: ""
     readonly property string iconOpen: ""
     readonly property string iconAdd: ""
     readonly property string iconDelete: ""

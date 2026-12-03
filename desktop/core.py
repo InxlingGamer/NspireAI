@@ -418,13 +418,13 @@ class AppCore:
         temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
         os.replace(temporary, self.app_settings_path)
 
-    # ----- courses ---------------------------------------------------------------
+    # ----- context packs ---------------------------------------------------------------
 
-    def courses(self) -> list[dict]:
-        """Every course folder, with the bridge's own view of its text (CoursePacks)."""
-        from bridge.coursepacks import CoursePacks
+    def context_packs(self) -> list[dict]:
+        """Every context pack folder, with the bridge's own view of its text (ContextPacks)."""
+        from bridge.contextpacks import ContextPacks
         from bridge.wordcomplete import CONTEXT_SUFFIXES
-        packs = {pack.name: pack for pack in CoursePacks(self.home).list()}
+        packs = {pack.name: pack for pack in ContextPacks(self.home).list()}
         result = []
         if self.context_dir.is_dir():
             for folder in sorted((p for p in self.context_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
@@ -438,12 +438,12 @@ class AppCore:
         return result
 
     @staticmethod
-    def check_course_name(name: str) -> str:
+    def check_pack_name(name: str) -> str:
         name = name.strip()
         if not name:
-            raise UserError("Type a name for the course.")
+            raise UserError("Type a name for the context pack.")
         if name.startswith(".") or name.endswith(".") or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
-            raise UserError('A course name cannot contain < > : " / \\ | ? * or start or end with a dot.')
+            raise UserError('A context pack name cannot contain < > : " / \\ | ? * or start or end with a dot.')
         if name.upper().split(".")[0] in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
                                           *(f"LPT{i}" for i in range(1, 10))}:
             raise UserError("Windows does not allow that name; choose another.")
@@ -451,20 +451,20 @@ class AppCore:
             raise UserError("Use a shorter name (60 characters at most).")
         return name
 
-    def add_course(self, name: str, files: list[str]) -> Path:
-        name = self.check_course_name(name)
+    def add_context_pack(self, name: str, files: list[str]) -> Path:
+        name = self.check_pack_name(name)
         folder = self.context_dir / name
         if folder.exists():
-            raise UserError(f"A course named {name} already exists. Add files to it instead.")
+            raise UserError(f"A context pack named {name} already exists. Add files to it instead.")
         folder.mkdir(parents=True)
         self.add_files(name, files)
         return folder
 
     def add_files(self, name: str, files: list[str]) -> int:
         from bridge.wordcomplete import CONTEXT_SUFFIXES
-        folder = self.context_dir / self.check_course_name(name)
+        folder = self.context_dir / self.check_pack_name(name)
         if not folder.is_dir():
-            raise UserError(f"The course {name} no longer exists.")
+            raise UserError(f"The context pack {name} no longer exists.")
         copied = 0
         for source in map(Path, files):
             if source.suffix.lower() not in CONTEXT_SUFFIXES or not source.is_file():
@@ -478,10 +478,10 @@ class AppCore:
             copied += 1
         return copied
 
-    def remove_course(self, name: str) -> None:
-        folder = self.context_dir / self.check_course_name(name)
+    def remove_context_pack(self, name: str) -> None:
+        folder = self.context_dir / self.check_pack_name(name)
         if folder.resolve().parent != self.context_dir.resolve() or not folder.is_dir():
-            raise UserError(f"The course {name} no longer exists.")
+            raise UserError(f"The context pack {name} no longer exists.")
         if not self.winapi.recycle(str(folder)):
             raise UserError(f"Could not move {name} to the Recycle Bin. Is a file in it open?")
 

@@ -7,6 +7,6 @@ StateText 1.0 StateText.qml
 SectionLabel 1.0 SectionLabel.qml
 PageHeader 1.0 PageHeader.qml
 HomePage 1.0 HomePage.qml
-CoursesPage 1.0 CoursesPage.qml
+ContextPage 1.0 ContextPage.qml
 SettingsPage 1.0 SettingsPage.qml
 LogPage 1.0 LogPage.qml

@@ -16,7 +16,7 @@ ApplicationWindow {
     font.pixelSize: Theme.body
 
     property int currentPage: 0
-    readonly property var pageTitles: ["Home", "Courses", "Settings", "Log"]
+    readonly property var pageTitles: ["Home", "Context", "Settings", "Log"]
 
     function goTo(index) { currentPage = index }
 
@@ -42,7 +42,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+4"; onActivated: window.goTo(3) }
 
     onClosing: app.windowClosed()
-    onActiveChanged: if (active) { app.poll(); if (currentPage === 1) app.refreshCourses() }
+    onActiveChanged: if (active) { app.poll(); if (currentPage === 1) app.refreshContextPacks() }
 
     RowLayout {
         anchors.fill: parent
@@ -60,7 +60,7 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { text: "Home", glyph: Theme.iconHome },
-                    { text: "Courses", glyph: Theme.iconCourses },
+                    { text: "Context", glyph: Theme.iconContext },
                     { text: "Settings", glyph: Theme.iconSettings },
                     { text: "Log", glyph: Theme.iconLog }
                 ]
@@ -141,7 +141,7 @@ ApplicationWindow {
                 Layout.topMargin: 12
                 currentIndex: window.currentPage
                 HomePage { onOpenPage: (index) => window.goTo(index) }
-                CoursesPage { active: window.currentPage === 1 }
+                ContextPage { active: window.currentPage === 1 }
                 SettingsPage { active: window.currentPage === 2 }
                 LogPage { active: window.currentPage === 3 }
             }

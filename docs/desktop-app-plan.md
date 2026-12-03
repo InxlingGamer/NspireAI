@@ -1,6 +1,8 @@
 # Plan: NspireAI desktop app (`NspireAI.exe`)
 
-Written 2026-12-01 at the end of the "Nspire course context packs" chat.
+Courses were renamed Context packs on 2026-12-03.
+
+Written 2026-12-01 at the end of the context packs chat.
 Status: **2.0 released and installed on this PC; laptop pending** (see HANDOFF.md §0). Read HANDOFF.md §0 and §6 first.
 
 ## 1. Goal (user's words, 2026-12-01)
@@ -101,7 +103,7 @@ before installing.
 
 ### Windows and flow
 - **Single main window** (~880 x 600, resizable, min ~720 x 520), left
-  navigation rail with 4 pages: **Home**, **Courses**, **Settings**, **Log**.
+  navigation rail with 4 pages: **Home**, **Context**, **Settings**, **Log**.
   Mica backdrop on Windows 11 (plain on Windows 10). Title bar shows the
   icon and "NspireAI".
 - **Tray icon** (same icon; small colored state dot is optional): left click
@@ -133,16 +135,16 @@ before installing.
 - Poll the control endpoint every 1-2 s while the window is visible (no
   polling faster than the scripts' own checks; the bridge is not changed).
 
-### Courses
-- List of packs from `bridge/coursepacks.py` (`CoursePacks.list()`): name,
+### Context
+- List of packs from `bridge/contextpacks.py` (`ContextPacks.list()`): name,
   files, ~tokens, "cut" badge when over the limit. Empty state explains:
-  "Make a folder for each course and put its PDFs in it."
-- Buttons: **Add course...** (asks for a name, creates the folder, file picker
-  for PDFs/txt/md, copies them), **Open courses folder** (Explorer at
-  `%APPDATA%\NspireAI\context`), per-course **Open folder** and **Remove**
+  "A context pack is a folder of your files (PDF, text, Markdown). Its text is sent with every question in a chat started with it on the calculator (cat, then c)."
+- Buttons: **Add context pack...** (asks for a name, creates the folder, file picker
+  for PDFs/txt/md, copies them), **Open context packs folder** (Explorer at
+  `%APPDATA%\NspireAI\context`), per-pack **Open folder** and **Remove**
   (moves the folder to the Recycle Bin after a confirm). Refresh on focus.
-- Same note as the calculator: each question in a course chat sends the
-  course text (~16k tokens for Physics).
+- Same note as the calculator: each question in a context pack chat sends the
+  pack text (text only; figures and images are not sent).
 
 ### Settings (each maps to an existing setting; nothing new in the bridge)
 - Model: from `/v1/models` (`chatgpt.py models`), stored as `CHATGPT_MODEL`
@@ -177,7 +179,7 @@ before installing.
   card-inside-card, or centered hero text. Left-aligned content, generous
   but consistent spacing.
 - Copy: short, sentence case, plain verbs ("Start", "Stop", "Open log"),
-  errors say what to do next. Same words as the calculator ("course",
+  errors say what to do next. Same words as the calculator ("context pack",
   "chat").
 - Keyboard: Tab order, Enter on the primary button, Ctrl+L log; accessible
   names on every control; text contrast >= 4.5:1 in both themes.
@@ -224,7 +226,7 @@ large and small sizes before building with it.
   compiled helper classes, `en_words.txt.gz`, fonts used by render).
 - Output: `dist/NspireAI-<date>-<sha>/NspireAI.exe` + `_internal/`, zipped for
   the laptop together with `calculator/` (page + Ndless files) and a short
-  README-FIRST.txt (extract, run NspireAI.exe, sign in, courses).
+  README-FIRST.txt (extract, run NspireAI.exe, sign in, context packs).
 - Unsigned exe: Windows SmartScreen will say "Windows protected your PC" the
   first time (More info -> Run anyway). Say so in the README. Check that
   Windows Defender does not flag the PyInstaller build (scan the folder).
@@ -249,7 +251,7 @@ etc. in the zip file, not all of these random characters."
 - Local git tag `v1.2` on the commit a package was built from (local only;
   pushing needs the user's OK).
 - Numbering so far (proposal, confirm in D5): October laptop package = 1.0,
-  word suggestions (413395b7) = 1.1, course packs (4b5fd085, on this PC now)
+  word suggestions (413395b7) = 1.1, context packs (4b5fd085, on this PC now)
   = 1.2. Do this first: switch `make-laptop-package.py` to the new name and
   rebuild 1.2 from `4b5fd08` so the user's laptop gets `NspireAI-laptop-1.2.zip`.
 
@@ -264,19 +266,19 @@ etc. in the zip file, not all of these random characters."
    bridge requirements). Ask before installing.
 4. App core without UI: `AppBackend` = status (control endpoint, chatgpt
    status, USB wait detection), start (exact §2 behaviour), stop (exact §2
-   behaviour, never kill), log tail, courses, settings read/write. Unit
+   behaviour, never kill), log tail, context packs, settings read/write. Unit
    tests with a fake control server and temp homes (port the scripts'
    behaviour into tests first, then code).
 5. `--bridge` mode in the same exe: runs `run_bridge.main(["chatgpt"])`
    with output to `bridge.log`; check `bridge.lock`, takeover rules and env
    flags are identical to the script launch.
-6. UI (QML, FluentWinUI3): Home, Courses, Settings, Log, tray, single
+6. UI (QML, FluentWinUI3): Home, Context, Settings, Log, tray, single
    instance. Codex implements from a precise brief; Claude reviews every
    diff and drives it with screenshots (light/dark, 100/150%).
 7. Freeze with PyInstaller; run the frozen app on this PC from a folder
    outside the repo; Defender scan; startup time; size.
 8. Hardware regression on this PC (user's OK; reset steps first; no upload
-   needed): Start from the app, open nspire_ai, normal question, course chat
+   needed): Start from the app, open nspire_ai, normal question, context pack chat
    (cat -> c -> 1), word suggestions, menu 7 web toggle, Stop refused while
    the page is open, Esc then Stop works, cable pull and replug recovery,
    app closed to tray with the page open, Quit refused while open. Compare
@@ -284,7 +286,7 @@ etc. in the zip file, not all of these random characters."
 9. Replace on this PC: user's OK, then install the zip in a new folder,
    remove the old shortcuts (or keep Setup for the fallback), pin the app.
 10. Commit (user's OK), update HANDOFF, then walk the user through the laptop
-    (new folder, run NspireAI.exe, SmartScreen, sign in, courses).
+    (new folder, run NspireAI.exe, SmartScreen, sign in, context packs).
 
 ## 9. Decisions for the user (ask once, at the start)
 
@@ -303,7 +305,7 @@ etc. in the zip file, not all of these random characters."
 ## 10. Done means
 
 - `NspireAI.exe` with the icon starts, stops and shows status exactly as the
-  scripts did (same log lines, same refusals), plus Courses, Settings, Log.
+  scripts did (same log lines, same refusals), plus Context, Settings, Log.
 - All host tests pass (510 today) plus the app's own tests.
 - Hardware regression list (§8 step 8) passed on this PC with screenshots;
   calculator behaviour unchanged (page `574a0a9f…` still on the handheld).
@@ -316,7 +318,7 @@ etc. in the zip file, not all of these random characters."
 - **D2:** closing the window keeps the bridge running in the tray.
 - **D4:** "Start the bridge when NspireAI opens" toggle in Settings (off by
   default). **No** start-with-Windows option.
-- **D5:** past packages 1.0 (October), 1.1 (word suggestions), 1.2 (course
+- **D5:** past packages 1.0 (October), 1.1 (word suggestions), 1.2 (context
   packs, `NspireAI-laptop-1.2.zip`, tag `v1.2` on ece80d3). First app
   release = **2.0** (`NspireAI-2.0.zip`).
 - Laptop: still has the October package (1.0) as of this answer.

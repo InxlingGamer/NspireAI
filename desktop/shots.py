@@ -28,7 +28,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps = []
     for name, state in STATES.items():
         steps.append((f"home-{name}", 0, state))
-    steps.append(("courses", 1, STATES["stopped"]))
+    steps.append(("context", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
     steps.append(("log", 3, STATES["stopped"]))
@@ -53,7 +53,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
 def capture_live(app, window, folder: Path, scheme: str):
     """Every page as it really is (status polled from the running bridge)."""
     folder.mkdir(parents=True, exist_ok=True)
-    pages = ["home", "courses", "settings", "log"]
+    pages = ["home", "context", "settings", "log"]
 
     def run(index=0):
         if index > 0:

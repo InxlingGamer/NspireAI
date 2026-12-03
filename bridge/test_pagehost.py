@@ -255,7 +255,7 @@ class PageHostTests(unittest.TestCase):
     def test_unknown_action_does_not_raise(self):
         self.host.on_action(b"no.such.action 1")
 
-    def course(self, name="Physics", text="Course reference"):
+    def pack(self, name="Physics", text="Pack reference"):
         path = Path(self.home.name) / "context" / name / "Lect 7.txt"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -263,17 +263,17 @@ class PageHostTests(unittest.TestCase):
 
     def test_pack_screen_pages_keys_and_labels(self):
         for number in range(10):
-            self.course(f"Course{number}")
+            self.pack(f"Pack{number}")
         with patch.object(self.host, "_screen", wraps=self.host._screen) as screen:
             self.host.on_action(b"pack.list")
             args = screen.call_args.args
-            self.assertEqual(args[:2], (SCREEN_PACKS, "New chat with course"))
+            self.assertEqual(args[:2], (SCREEN_PACKS, "New chat with context"))
             items = args[2]
             self.assertEqual([item[0] for item in items], list("1234567890"))
-            self.assertEqual(items[0], ("1", "Course0 · 1k tokens", ACT_SEND, b"pack.new 0"))
+            self.assertEqual(items[0], ("1", "Pack0 · 1k tokens", ACT_SEND, b"pack.new 0"))
             self.assertEqual(items[-2], ("9", "more…", ACT_SEND_STAY, b"pack.list 1"))
             self.assertEqual(items[-1], ("0", "back", ACT_SEND_STAY, b"session.list"))
-            self.assertEqual(args[3], "course text goes with each question · esc = close")
+            self.assertEqual(args[3], "pack text goes with each question · esc = close")
             self.assertTrue(screen.call_args.kwargs["show"])
             self.host.on_action(b"pack.list 1")
             items = screen.call_args.args[2]
@@ -282,12 +282,12 @@ class PageHostTests(unittest.TestCase):
         decoded = imagecodec.decode_screen(self.sent[-1][3])
         self.assertEqual(decoded[0], SCREEN_PACKS)
         self.assertTrue(decoded[1] & 1)
-        self.assertEqual(self.host._pack_names, [f"Course{n}" for n in range(10)])
+        self.assertEqual(self.host._pack_names, [f"Pack{n}" for n in range(10)])
 
     def test_one_pack_has_no_more_key_and_shows_cut(self):
-        from bridge.coursepacks import CoursePacks
-        self.course(text="line\n" + "x" * 300)
-        self.host.packs = CoursePacks(Path(self.home.name), max_chars=50)
+        from bridge.contextpacks import ContextPacks
+        self.pack(text="line\n" + "x" * 300)
+        self.host.packs = ContextPacks(Path(self.home.name), max_chars=50)
         with patch.object(self.host, "_screen", wraps=self.host._screen) as screen:
             self.host.on_action(b"pack.list")
         items = screen.call_args.args[2]
@@ -299,13 +299,13 @@ class PageHostTests(unittest.TestCase):
                 patch.object(self.host, "send_info") as info:
             self.host.on_action(b"pack.list")
         args = screen.call_args.args
-        self.assertEqual(args[1], "No courses on the PC")
+        self.assertEqual(args[1], "No context packs on the PC")
         self.assertEqual(args[2], [("0", "back", ACT_SEND_STAY, b"session.list")])
-        self.assertEqual(args[3], "put PDFs in NspireAI\\context\\<course>")
-        info.assert_called_once_with(str(Path(self.home.name) / "context" / "<course name>"))
+        self.assertEqual(args[3], "put files in NspireAI\\context\\<pack>")
+        info.assert_called_once_with(str(Path(self.home.name) / "context" / "<pack name>"))
 
     def test_pack_new_state_and_chats_label(self):
-        self.course()
+        self.pack()
         self.host.on_action(b"pack.list")
         self.sent.clear()
         with patch.object(self.host, "send_info") as info:
@@ -314,17 +314,18 @@ class PageHostTests(unittest.TestCase):
         self.assertEqual(session.pack, "Physics")
         self.assertEqual(self.opcodes(), [OP_STATE, OP_CLEAR])
         fields = parse_kv(self.sent[0][3].decode())
-        self.assertEqual(fields["t"], "Physics: New chat")
-        self.assertIn("about 1k tokens", info.call_args.args[0])
-        self.assertIn("more of your ChatGPT plan", info.call_args.args[0])
+        self.assertEqual(fields["t"], "Physics: New cha")
+        info.assert_called_once_with(
+            "Context pack: Physics. Each question also sends its text (about 1k tokens), "
+            "so answers take a little longer and use more of your ChatGPT plan.")
         with patch.object(self.host, "_screen", wraps=self.host._screen) as screen:
             self.host.send_sessions_screen()
         items = screen.call_args.args[2]
         self.assertIn("[Physics] New chat", items[0][1])
-        self.assertIn(("c", "New chat with course", ACT_SEND_STAY, b"pack.list"), items)
+        self.assertIn(("c", "New chat with context", ACT_SEND_STAY, b"pack.list"), items)
 
-    def test_pack_request_has_system_course_then_history(self):
-        self.course(text="reference " * 4000)  # larger than the history cap
+    def test_pack_request_has_system_pack_then_history(self):
+        self.pack(text="reference " * 4000)  # larger than the history cap
         self.host.store.create(pack="Physics")
         calls = []
 
@@ -339,43 +340,43 @@ class PageHostTests(unittest.TestCase):
             self.host.on_request(2, b"follow up")
         self.assertEqual(calls[0][0], {"role": "system", "content": "test prompt"})
         self.assertEqual(calls[0][1]["role"], "system")
-        course = calls[0][1]["content"]
-        self.assertIn("<course_material>", course)
-        self.assertGreater(len(course), 24000)
+        pack = calls[0][1]["content"]
+        self.assertIn("<context_material>", pack)
+        self.assertGreater(len(pack), 24000)
         self.assertEqual([m["role"] for m in calls[0]], ["system", "system", "user"])
         self.assertEqual(calls[1][1], calls[0][1])
-        self.assertIn(f"course {len(course)} chars", self.host.store.active().messages[-1]["content"])
+        self.assertIn(f"context pack {len(pack)} chars", self.host.store.active().messages[-1]["content"])
 
     def test_missing_pack_warns_and_answers_without_it(self):
         self.host.store.create(pack="Physics")
         with patch.object(self.host, "send_info") as info:
             self.host.on_request(1, b"question")
-        info.assert_called_once_with("Course Physics is not on this PC; answering without it.")
+        info.assert_called_once_with("Context pack Physics is not on this PC; answering without it.")
         answer = self.host.store.active().messages[-1]["content"]
         self.assertEqual(answer, "Echo (turn 1, think default): question")
 
     def test_empty_pack_says_it_has_no_text_and_answers_without_it(self):
-        self.course(text="")
+        self.pack(text="")
         self.host.store.create(pack="Physics")
         with patch.object(self.host, "send_info") as info:
             self.host.on_request(1, b"question")
-        info.assert_called_once_with("Course Physics has no readable text; answering without it.")
+        info.assert_called_once_with("Context pack Physics has no readable text; answering without it.")
         self.assertEqual(self.host.store.active().messages[-1]["content"],
                          "Echo (turn 1, think default): question")
 
     def test_invalid_pack_index_and_removed_pack(self):
-        path = self.course()
+        path = self.pack()
         self.host.on_action(b"pack.list")
         before = self.host.store.active().id
         for arg in ("-1", "99", "nonsense", ""):
             with patch.object(self.host, "send_info") as info:
                 self.host.on_action(f"pack.new {arg}".encode())
-            info.assert_called_once_with("That course is no longer on the PC.")
+            info.assert_called_once_with("That context pack is no longer on the PC.")
             self.assertEqual(self.host.store.active().id, before)
         path.unlink()
         with patch.object(self.host, "send_info") as info:
             self.host.on_action(b"pack.new 0")
-        self.assertEqual(info.call_args_list[0].args, ("That course is no longer on the PC.",))
+        self.assertEqual(info.call_args_list[0].args, ("That context pack is no longer on the PC.",))
         self.assertEqual(self.host.store.active().id, before)
 
     def test_hello_refreshes_packs_without_ready_words(self):

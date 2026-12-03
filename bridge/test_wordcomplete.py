@@ -51,10 +51,10 @@ class CompleterTests(unittest.TestCase):
         self.assertEqual(match_case("signal", "SI"), "SIGNAL")
         self.assertEqual(match_case("signal", "si"), "signal")
 
-    def test_course_files_rank_their_terms_higher_and_add_new_ones(self):
-        course = self.home / "context" / "Physics"
-        course.mkdir(parents=True)
-        (course / "lecture.txt").write_text(
+    def test_pack_files_rank_their_terms_higher_and_add_new_ones(self):
+        pack = self.home / "context" / "Physics"
+        pack.mkdir(parents=True)
+        (pack / "lecture.txt").write_text(
             "Modulation and modulation again. Rayleigh fading, rayleigh. OFDM ofdm Multipath multipath "
             + "modulation " * 30, encoding="utf-8")
         found = self.completer()
@@ -63,33 +63,33 @@ class CompleterTests(unittest.TestCase):
         self.assertEqual(found.candidates("of", 1), ["ofdm"])   # not in the base list
         self.assertTrue((self.home / "cache" / "context-words.json").is_file())
 
-    def test_every_course_word_is_offered_even_once_and_short(self):
-        course = self.home / "context"
-        course.mkdir()
-        (course / "notes.md").write_text("qpsk once, snr", encoding="utf-8")
+    def test_every_pack_word_is_offered_even_once_and_short(self):
+        pack = self.home / "context"
+        pack.mkdir()
+        (pack / "notes.md").write_text("qpsk once, snr", encoding="utf-8")
         found = self.completer()
         self.assertEqual(found.candidates("qp"), ["qpsk"])
         self.assertEqual(found.candidates("sn"), ["snr"])
 
-    def test_course_words_rank_above_common_words(self):
-        course = self.home / "context"
-        course.mkdir()
-        (course / "notes.md").write_text("modulator", encoding="utf-8")
+    def test_pack_words_rank_above_common_words(self):
+        pack = self.home / "context"
+        pack.mkdir()
+        (pack / "notes.md").write_text("modulator", encoding="utf-8")
         self.assertEqual(self.completer().candidates("mo", 1), ["modulator"])  # not "more"
 
     def test_ligatures_and_line_break_hyphens_are_whole_words(self):
-        course = self.home / "context"
-        course.mkdir()
-        (course / "notes.md").write_text("diﬀerent synch-\nronization", encoding="utf-8")
+        pack = self.home / "context"
+        pack.mkdir()
+        (pack / "notes.md").write_text("diﬀerent synch-\nronization", encoding="utf-8")
         found = self.completer()
         self.assertIn("different", found._context)
         self.assertIn("synchronization", found._context)
         self.assertNotIn("erent", found._context)
 
     def test_unchanged_files_come_from_the_cache(self):
-        course = self.home / "context"
-        course.mkdir()
-        (course / "a.txt").write_text("multipath multipath", encoding="utf-8")
+        pack = self.home / "context"
+        pack.mkdir()
+        (pack / "a.txt").write_text("multipath multipath", encoding="utf-8")
         self.completer()
         cache = self.home / "cache" / "context-words.json"
         data = json.loads(cache.read_text(encoding="utf-8"))
@@ -106,7 +106,7 @@ class CompleterTests(unittest.TestCase):
         found.refresh()
         self.assertEqual(found.candidates("of", 1), ["ofdm"])
 
-    def test_a_damaged_course_file_is_skipped(self):
+    def test_a_damaged_pack_file_is_skipped(self):
         (self.home / "context").mkdir()
         (self.home / "context" / "broken.pdf").write_bytes(b"not a pdf")
         (self.home / "context" / "ok.txt").write_text("ofdm ofdm", encoding="utf-8")

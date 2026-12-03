@@ -49,7 +49,7 @@ class Controller(QObject):
 
     stateChanged = Signal()
     logChanged = Signal()
-    coursesChanged = Signal()
+    contextPacksChanged = Signal()
     modelsChanged = Signal()
     notice = Signal(str, str, str)        # severity (info|success|warning|error), title, message
     showWindow = Signal()
@@ -67,7 +67,7 @@ class Controller(QObject):
                        "autoStart": False, "restartPending": False, "tiFound": True, "tiError": ""}
         self._log: list[str] = []
         self._log_size = -1
-        self._courses: list = []
+        self._context_packs: list = []
         self._models: list = []
         self._applied_env = None
         self._version = version_info()
@@ -126,9 +126,9 @@ class Controller(QObject):
     def log(self):
         return self._log
 
-    @Property("QVariantList", notify=coursesChanged)
-    def courses(self):
-        return self._courses
+    @Property("QVariantList", notify=contextPacksChanged)
+    def contextPacks(self):
+        return self._context_packs
 
     @Property("QVariantList", notify=modelsChanged)
     def models(self):
@@ -308,43 +308,43 @@ class Controller(QObject):
         self.core.set_app_setting("start_bridge_on_open", bool(enabled))
         self._read_settings()
 
-    # ----- courses -----------------------------------------------------------------
+    # ----- context packs -----------------------------------------------------------------
 
     @Slot()
-    def refreshCourses(self):
-        def done(courses):
-            self._courses = courses
-            self.coursesChanged.emit()
-        self._run(self.core.courses, done, busy="courses" if not self._courses else "")
+    def refreshContextPacks(self):
+        def done(packs):
+            self._context_packs = packs
+            self.contextPacksChanged.emit()
+        self._run(self.core.context_packs, done, busy="context" if not self._context_packs else "")
 
     @Slot(str, "QVariantList", result=str)
-    def addCourse(self, name, urls):
+    def addContextPack(self, name, urls):
         try:
-            self.core.add_course(name, [QUrl(u).toLocalFile() if "://" in str(u) else str(u) for u in urls])
+            self.core.add_context_pack(name, [QUrl(u).toLocalFile() if "://" in str(u) else str(u) for u in urls])
         except UserError as exc:
             return str(exc)
-        self.refreshCourses()
+        self.refreshContextPacks()
         return ""
 
     @Slot(str, result=str)
-    def checkCourseName(self, name):
+    def checkPackName(self, name):
         try:
-            name = self.core.check_course_name(name)
+            name = self.core.check_pack_name(name)
         except UserError as exc:
             return str(exc)
         if (self.core.context_dir / name).exists():
-            return f"A course named {name} already exists."
+            return f"A context pack named {name} already exists."
         return ""
 
     @Slot(str, "QVariantList")
     def addFiles(self, name, urls):
         def work():
             return self.core.add_files(name, [QUrl(u).toLocalFile() if "://" in str(u) else str(u) for u in urls])
-        self._run(work, lambda count: self.refreshCourses())
+        self._run(work, lambda count: self.refreshContextPacks())
 
     @Slot(str)
-    def removeCourse(self, name):
-        self._run(lambda: self.core.remove_course(name),
+    def removeContextPack(self, name):
+        self._run(lambda: self.core.remove_context_pack(name),
                   lambda _: self.notice.emit("info", f"{name} moved to the Recycle Bin", ""))
 
     # ----- log ------------------------------------------------------------------------
@@ -385,7 +385,7 @@ class Controller(QObject):
         os.startfile(path)  # noqa: S606 (Explorer at a folder the app owns)
 
     @Slot()
-    def openCoursesFolder(self):
+    def openContextFolder(self):
         self.openFolder(str(self.core.context_dir))
 
 

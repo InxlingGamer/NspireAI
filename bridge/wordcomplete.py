@@ -6,7 +6,7 @@ answers with whole words that begin with them, best first.  Words come from:
 * ``data/en_words.txt.gz``  ~70,000 common English words with frequencies
                             (scripts/make-en-wordlist.py, from wordfreq)
 * ``DOMAIN_WORDS``          math, engineering and wireless terms, ranked higher
-* ``<home>/context/**``     the user's course files (PDF, .txt, .md): words
+* ``<home>/context/**``     the user's context files (PDF, .txt, .md): words
                             used there rank higher, and new terms (ofdm,
                             multipath) are added.  Text pulled from each file
                             is cached in ``<home>/cache/context-words.json``.
@@ -40,7 +40,7 @@ MIN_GAIN = 1            # one letter more still saves a key: the pick adds the s
 MAX_WORD = 24
 MAX_USER_WORDS = 20000
 CONTEXT_SUFFIXES = (".pdf", ".txt", ".md")
-CONTEXT_MIN_COUNT = 1   # every word of the course files is offered (user request)
+CONTEXT_MIN_COUNT = 1   # every word of the context files is offered (user request)
 CACHE_VERSION = 2       # 2: ligatures, line-break hyphens, 3-letter words
 USER_MIN_COUNT = 2      # a word in no list (maybe a typo) must be sent twice first
 # Names often followed by a number (log2, qam16): no suggestions for exactly
@@ -53,8 +53,8 @@ log ln lg qam
 # Scores are on wordfreq's Zipf scale (about 1 = rare, 7 = "the").
 NEW_WORD_FLOOR = 3.0
 DOMAIN_BOOST = 1.5
-CONTEXT_BOOST = 0.8    # per doubling of the count in the course files, up to 4
-COURSE_TIER = 10.0     # every course word ranks above every word only in the base list
+CONTEXT_BOOST = 0.8    # per doubling of the count in the context files, up to 4
+CONTEXT_TIER = 10.0     # every context word ranks above every word only in the base list
 USER_BOOST = 13.0      # words the user sent rank above everything
 
 DOMAIN_WORDS = tuple("""
@@ -101,7 +101,7 @@ def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
 
 
 def extract_pages(path: Path) -> list[str]:
-    """The text of a course file, one string per page."""
+    """The text of a context file, one string per page."""
     suffix = path.suffix.lower()
     if suffix in (".txt", ".md"):
         return [path.read_text(encoding="utf-8", errors="replace")]
@@ -124,7 +124,7 @@ def extract_pages(path: Path) -> list[str]:
 
 
 def extract_text(path: Path) -> str:
-    """The text of a course file; empty when it cannot be read."""
+    """The text of a context file; empty when it cannot be read."""
     return "\n".join(extract_pages(path))
 
 
@@ -181,12 +181,12 @@ class WordCompleter:
             self._context = self.scan_context()
             self._rebuild()
             self.ready = True
-        log.info("word suggestions: %d words (%d from course files, %d learned)",
+        log.info("word suggestions: %d words (%d from context files, %d learned)",
                  len(self._sorted), len(self._context), len(self._user))
         return True
 
     def refresh(self) -> None:
-        """Pick up course files added or changed since the last scan."""
+        """Pick up context files added or changed since the last scan."""
         context = self.scan_context()
         with self._lock:
             if context != self._context:
@@ -217,7 +217,7 @@ class WordCompleter:
             return Counter()
 
     def scan_context(self) -> Counter:
-        """Word counts over the course files, reusing the cache for unchanged files."""
+        """Word counts over the context files, reusing the cache for unchanged files."""
         try:
             cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
             if cache.get("version") != CACHE_VERSION:
@@ -240,7 +240,7 @@ class WordCompleter:
                 try:
                     counts = Counter(_words_in(extract_text(path)))
                 except Exception as exc:  # a damaged file must not stop the rest
-                    log.warning("cannot read course file %s: %s: %s",
+                    log.warning("cannot read context file %s: %s: %s",
                                 path.name, type(exc).__name__, exc)
                     counts = Counter()
                 entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "w": dict(counts)}
@@ -268,9 +268,9 @@ class WordCompleter:
         if domain:
             score += DOMAIN_BOOST
         if context:
-            # The more a course uses a word, the higher it ranks: modulation
+            # The more a context pack uses a word, the higher it ranks: modulation
             # (dozens of times) passes modern (once).
-            score += COURSE_TIER + CONTEXT_BOOST * min(4.0, math.log2(1 + context))
+            score += CONTEXT_TIER + CONTEXT_BOOST * min(4.0, math.log2(1 + context))
         if user:
             score += USER_BOOST + math.log2(1 + user)
         return score

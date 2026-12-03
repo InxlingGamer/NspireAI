@@ -327,31 +327,32 @@ class ShortcutTests(Base):
         self.assertTrue(self.core.update_shortcuts(Path(self.tmp.name) / "NspireAI-2.1" / "NspireAI.exe", run=run))
 
 
-class CourseTests(Base):
+class ContextPackTests(Base):
     def test_names(self):
         for bad in ("", "  ", "a/b", "x:y", ".hidden", "end.", "CON", "com3", "x" * 61):
             with self.assertRaises(UserError, msg=bad):
-                AppCore.check_course_name(bad)
-        self.assertEqual(AppCore.check_course_name(" Physics "), "Physics")
+                AppCore.check_pack_name(bad)
+        self.assertEqual(AppCore.check_pack_name(" Physics notes "), "Physics notes")
 
     def test_add_list_remove(self):
         source = Path(self.tmp.name) / "src"
         source.mkdir()
         (source / "notes.txt").write_text("Friis transmission equation and path loss.")
         (source / "image.png").write_bytes(b"x")
-        self.core.add_course("Physics", [str(source / "notes.txt"), str(source / "image.png")])
+        self.core.add_context_pack("Physics", [str(source / "notes.txt"), str(source / "image.png")])
         self.assertEqual(self.core.add_files("Physics", [str(source / "notes.txt")]), 1)
-        courses = self.core.courses()
-        self.assertEqual([c["name"] for c in courses], ["Physics"])
-        self.assertEqual(courses[0]["files"], ["notes (2).txt", "notes.txt"])
-        self.assertGreater(courses[0]["tokens"], 0)
+        packs = self.core.context_packs()
+        self.assertEqual([c["name"] for c in packs], ["Physics"])
+        self.assertEqual(packs[0]["files"], ["notes (2).txt", "notes.txt"])
+        self.assertGreater(packs[0]["tokens"], 0)
         with self.assertRaisesRegex(UserError, "already exists"):
-            self.core.add_course("Physics", [])
-        self.core.add_course("Empty", [])
-        self.assertEqual([c["files"] for c in self.core.courses()], [["notes (2).txt", "notes.txt"], []])
-        self.core.remove_course("Empty")
+            self.core.add_context_pack("Physics", [])
+        self.core.add_context_pack("Empty", [])
+        # sorted by name: Empty, Physics
+        self.assertEqual([c["files"] for c in self.core.context_packs()], [[], ["notes (2).txt", "notes.txt"]])
+        self.core.remove_context_pack("Empty")
         self.assertEqual(len(self.win.recycled), 1)
-        self.assertEqual([c["name"] for c in self.core.courses()], ["Physics"])
+        self.assertEqual([c["name"] for c in self.core.context_packs()], ["Physics"])
 
 
 class RunnerTests(unittest.TestCase):

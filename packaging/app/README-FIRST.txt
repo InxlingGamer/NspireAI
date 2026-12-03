@@ -26,7 +26,7 @@ INSTALL (once per version)
    Windows may say "Windows protected your PC" the first time (the app
    is not signed): click "More info", then "Run anyway".
 4. NspireAI adds itself to the Start menu and the desktop, and removes
-   the old NspireAI Start / Stop / Status shortcuts. Your chats, courses
+   the old NspireAI Start / Stop / Status shortcuts. Your chats, context packs
    and ChatGPT sign-in (in %APPDATA%\NspireAI) are kept.
 5. Not signed in yet? Home -> ChatGPT -> Sign in. Your browser opens;
    sign in with your ChatGPT Plus account and allow access.
@@ -50,15 +50,16 @@ EVERY DAY
    first. Leaving it running is fine; it stops when you shut down.
 
 
-COURSES
--------
+CONTEXT PACKS
+-------------
 
-NspireAI -> Courses -> Add course... Give it a name (shown on the
-calculator) and choose its lecture PDFs, notes or cheat sheets.
-On the calculator: cat, then c, then the course number. Each question in
-that chat sends the course text too (about 15k tokens for 5 lectures):
-answers take a few seconds longer and use more of your ChatGPT plan.
-Only text is sent, not figures.
+A context pack is a folder of your reference files (PDF, text, Markdown).
+NspireAI -> Context -> Add context pack... Give it a name (shown on the
+calculator) and choose any notes, documents, slides or references.
+On the calculator: cat, then c, then the pack number. Every question in
+that chat sends the pack's text too: answers take a few seconds longer
+and use more of your ChatGPT plan per question. Only text is sent;
+figures and images are not included.
 
 
 IF THE CALCULATOR IS RESET (Ndless)
@@ -121,4 +122,4 @@ REMOVING IT
   2. Delete the NspireAI folder and the NspireAI shortcuts (desktop and
      Start menu).
   3. Delete %APPDATA%\NspireAI (paste that into the File Explorer
-     address bar). It holds your chats, courses and the ChatGPT sign-in.
+     address bar). It holds your chats, context packs and the ChatGPT sign-in.
