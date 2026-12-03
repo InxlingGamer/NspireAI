@@ -42,15 +42,16 @@ that service for the models available to your account. Requests include:
 service/security records. OpenAI's account and service policies also apply.
 
 The API-key backend in `bridge/bridge.py` uses your `OPENAI_API_KEY` and selected
-model. The Responses backend sends its in-memory user/assistant conversation
-and explicitly sets `store:false`;
-the chat-completions implementation sends the supplied system instructions and
-history, output-token limits, supported reasoning settings, and tool results
-when used by the page host. The generic chat-completions backend leaves the
-provider's `store` default unchanged. These backends can use a custom
+model. Calculator-page requests send the selected chat's prepared history and
+system instructions, including extra instructions and selected context-pack
+text when present. The legacy plain-text path keeps and sends its own in-memory
+conversation without the page host's 24,000-character history cap. The
+Responses backend explicitly sets `store:false`. The chat-completions
+implementation also sends output-token limits, supported reasoning settings,
+and tool results when used by the page host. It uses the provider's `store`
+default. These backends can use a custom
 `OPENAI_BASE_URL`, in which case that provider receives the requests instead
-of the default `api.openai.com`. The legacy plain-text `answer()` routes keep
-in-memory history without the page host's 24,000-character cap. Echo mode does
+of the default `api.openai.com`. Echo mode does
 not send model requests, though its explicit search/open commands can use web
 tools when enabled.
 
@@ -85,6 +86,7 @@ query, your network address and HTTP request metadata. NspireAI tries `ddgs`,
 then DuckDuckGo's HTML search (`html.duckduckgo.com`), then Bing (`www.bing.com`)
 until a provider returns results. `NSPIREAI_SEARCH_PROVIDER` selects one of
 these paths; `NSPIREAI_DDGS_BACKEND` selects ddgs engines.
+The ddgs library contacts the search engines directly.
 
 The inspected ddgs 9.16.1 text-engine registry enables Brave
 (`search.brave.com`), DuckDuckGo (`html.duckduckgo.com`), Grokipedia
@@ -141,6 +143,9 @@ you choose to share them:
 - Local process/control state such as `bridge.port`, `bridge.token`, locks,
   `app-bridge.json` and temporary cancellation flags. The control token
   authorizes the local bridge control endpoint; it is not an OpenAI token.
+
+Context-pack PDFs are parsed locally with PyMuPDF. Only add documents you
+trust, since a crafted PDF page can use a lot of memory or time while it is read.
 
 The desktop's Copy diagnostics command copies status/build information, paths
 and the last 200 log lines to the clipboard. It does not upload them. Opening

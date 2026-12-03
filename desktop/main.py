@@ -15,6 +15,9 @@ if str(ROOT) not in sys.path:
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["--ddgs-worker"]:
+        from bridge.webtools import ddgs_worker
+        return ddgs_worker()
     if argv[:1] == ["--bridge"]:
         from desktop.runner import bridge_mode
         bridge_mode(argv[1:])

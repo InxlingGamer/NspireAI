@@ -42,6 +42,7 @@ Manual check::
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import codecs
 import http.client
@@ -54,6 +55,7 @@ import os
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -61,8 +63,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from html.parser import HTMLParser
+from pathlib import Path
 from typing import Callable, Optional, Union
 
 try:
@@ -95,6 +98,7 @@ ERROR_CHARS = 200
 TRUNCATED_MARK = "\n[truncated]"
 
 PROVIDER_ORDER = ("ddgs", "duckduckgo", "bing")
+DDGS_WORKER_FLAG = "--ddgs-worker"
 DEFAULT_PORTS = {"http": 80, "https": 443}
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 HTML_TYPES = ("text/html", "application/xhtml+xml")
@@ -104,6 +108,7 @@ ALLOWED_CONTENT_TYPES = HTML_TYPES + PLAIN_TYPES + XML_TYPES
 
 ERROR_NOT_ALLOWED = "error: this URL was not in the search results"
 ERROR_BUDGET = "error: tool budget used up, answer with what you have"
+ERROR_WEB_OFF = "error: web access is off"
 
 TOOL_SPECS: list[dict] = [
     {
@@ -1167,6 +1172,65 @@ def search_ddgs(query: str, max_results: int, timeout: float) -> list[SearchResu
     return results
 
 
+_ddgs_children: set[subprocess.Popen] = set()
+_ddgs_lock = threading.Lock()
+_ddgs_stopping = False
+
+
+@atexit.register
+def _stop_ddgs_workers() -> None:
+    global _ddgs_stopping
+    with _ddgs_lock:
+        _ddgs_stopping = True
+        for child in _ddgs_children:
+            child.kill()
+
+
+def _search_ddgs_isolated(query: str, max_results: int, timeout: float) -> list[SearchResult]:
+    # DDGS owns a ThreadPoolExecutor. Even its daemon threads would be joined
+    # by Python at exit if the pool ran inside the bridge process.
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command.append(str(Path(__file__).resolve()))
+    with _ddgs_lock:
+        if _ddgs_stopping:
+            raise WebError("web search is shutting down")
+        child = subprocess.Popen([*command, DDGS_WORKER_FLAG], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _ddgs_children.add(child)
+    try:
+        with child:
+            try:
+                output, _ = child.communicate(json.dumps([query, max_results, timeout]).encode("ascii"),
+                                              timeout=timeout)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        if child.returncode:
+            raise WebError("the ddgs worker failed")
+        result = json.loads(output)
+        if "error" in result:
+            raise WebError(result["error"])
+        return [SearchResult(**entry) for entry in result["results"]]
+    except subprocess.TimeoutExpired:
+        raise WebError("ddgs search timed out") from None
+    finally:
+        with _ddgs_lock:
+            _ddgs_children.discard(child)
+
+
+def ddgs_worker() -> int:
+    """Read one search request from a private pipe and write its result."""
+    try:
+        results = search_ddgs(*json.loads(sys.stdin.buffer.readline()))
+        result = {"results": [asdict(entry) for entry in results]}
+    except Exception as exc:
+        result = {"error": _short_error(exc)}
+    sys.stdout.buffer.write(json.dumps(result).encode("ascii"))
+    return 0
+
+
 def search_duckduckgo(query: str, max_results: int, timeout: float) -> list[SearchResult]:
     """The DuckDuckGo HTML page, read with the standard library."""
     url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
@@ -1228,7 +1292,7 @@ def search_bing(query: str, max_results: int, timeout: float) -> list[SearchResu
 
 # Looked up by name at call time, so a test can replace an entry.
 PROVIDERS: dict[str, Callable[[str, int, float], list[SearchResult]]] = {
-    "ddgs": search_ddgs,
+    "ddgs": _search_ddgs_isolated,
     "duckduckgo": search_duckduckgo,
     "bing": search_bing,
 }
@@ -1473,9 +1537,10 @@ class WebTools:
 
     # -- sessions ----------------------------------------------------------
 
-    def session(self, user_text: str = "", max_calls: int = MAX_TOOL_CALLS) -> "WebSession":
+    def session(self, user_text: str = "", max_calls: int = MAX_TOOL_CALLS, *,
+                permitted: Optional[Callable[[], bool]] = None) -> "WebSession":
         """A fresh session for one question; URLs in ``user_text`` may be opened."""
-        return WebSession(self, user_text, max_calls)
+        return WebSession(self, user_text, max_calls, permitted=permitted)
 
 
 def _env_number(name: str, default, low, high, kind):
@@ -1522,6 +1587,8 @@ def prepare_tool_batch(calls):
 
 def tool_result(tools, name, arguments, error, progress, budget):
     budget.check()
+    if isinstance(tools, WebSession) and not tools.is_permitted():
+        return ERROR_WEB_OFF
     if error:
         return error
     if progress is not None:
@@ -1586,9 +1653,11 @@ def format_page(url: str, text: str) -> str:
 class WebSession:
     """One question. Tracks which URLs may be opened."""
 
-    def __init__(self, tools: WebTools, user_text: str = "", max_calls: int = MAX_TOOL_CALLS) -> None:
+    def __init__(self, tools: WebTools, user_text: str = "", max_calls: int = MAX_TOOL_CALLS, *,
+                 permitted: Optional[Callable[[], bool]] = None) -> None:
         self.tools = tools
         self.max_calls = max(0, int(max_calls))
+        self._permitted = permitted
         self.calls = 0
         self._allowed: set = set()
         self.allow_text(user_text)
@@ -1617,9 +1686,14 @@ class WebSession:
 
     # -- tool calls --------------------------------------------------------
 
+    def is_permitted(self) -> bool:
+        return self._permitted is None or self._permitted()
+
     def call(self, name: str, arguments: str) -> str:
         """Run one tool call of the model.  Never raises; failures come back as ``error: ...``."""
         try:
+            if not self.is_permitted():
+                return ERROR_WEB_OFF
             if self.calls >= self.max_calls:
                 return ERROR_BUDGET
             self.calls += 1
@@ -1719,4 +1793,4 @@ def main(argv: Optional[list] = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(ddgs_worker() if sys.argv[1:] == [DDGS_WORKER_FLAG] else main())

@@ -18,7 +18,7 @@ import os
 import re
 import tempfile
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Optional
@@ -163,7 +163,7 @@ def context_messages(
 
 
 class SessionStore:
-    """Multi-session store; every call reads and writes through to disk."""
+    """Multi-session store with disk-backed transcripts and cached summaries."""
 
     def __init__(self, home: Optional[Path] = None):
         self.home = Path(home).expanduser() if home is not None else default_home()
@@ -171,6 +171,7 @@ class SessionStore:
         self.index_path = self.directory / "index.json"
         self._lock = threading.RLock()
         self._last_moment: Optional[datetime] = None
+        self._summaries: dict[int, tuple[tuple[int, int, int], Optional[SessionSummary]]] = {}
 
     # -- public API --------------------------------------------------------
 
@@ -179,16 +180,8 @@ class SessionStore:
         with self._lock:
             index = self._load_index()
             return [
-                SessionSummary(
-                    id=session.id,
-                    title=session.title,
-                    created=session.created,
-                    updated=session.updated,
-                    message_count=len(session.messages),
-                    active=session.id == index["active"],
-                    pack=session.pack,
-                )
-                for session in self._load_all()
+                replace(summary, active=summary.id == index["active"])
+                for summary in self._load_summaries()
             ]
 
     def get(self, session_id: int) -> Session:
@@ -214,10 +207,12 @@ class SessionStore:
                 session = self._load_session(active_id)
                 if session is not None:
                     return session
-            sessions = self._load_all()
-            if sessions:
-                self._save_index(index, sessions, active=sessions[0].id)
-                return sessions[0]
+            summaries = self._load_summaries()
+            for summary in summaries:
+                session = self._load_session(summary.id)
+                if session is not None:
+                    self._save_index(index, summaries, active=session.id)
+                    return session
             return self._create(index, None)
 
     def create(self, title: Optional[str] = None, pack: Optional[str] = None) -> Session:
@@ -230,7 +225,7 @@ class SessionStore:
         with self._lock:
             session = self.get(session_id)
             index = self._load_index()
-            self._save_index(index, self._load_all(), active=session.id)
+            self._save_index(index, self._load_summaries(), active=session.id)
             return session
 
     def delete(self, session_id: int) -> Session:
@@ -246,14 +241,20 @@ class SessionStore:
             self._check_read_size(path)
             index = self._load_index()
             path.unlink()
-            remaining = self._load_all()
+            remaining = self._load_summaries()
             active_id = index["active"]
-            if active_id == session_id or all(session.id != active_id for session in remaining):
-                active_id = remaining[0].id if remaining else None
-            if active_id is None:
-                return self._create(index, None)
-            self._save_index(index, remaining, active=active_id)
-            return next(session for session in remaining if session.id == active_id)
+            if active_id != session_id and any(summary.id == active_id for summary in remaining):
+                session = self._load_session(active_id)
+                if session is not None:
+                    self._save_index(index, remaining, active=active_id)
+                    return session
+            for summary in remaining:
+                if summary.id != active_id:
+                    session = self._load_session(summary.id)
+                    if session is not None:
+                        self._save_index(index, remaining, active=session.id)
+                        return session
+            return self._create(index, None)
 
     def rename(self, session_id: int, title: str) -> Session:
         """Set a title chosen by the user; an empty title returns to automatic titles."""
@@ -345,33 +346,77 @@ class SessionStore:
     def _load_session(self, session_id: int) -> Optional[Session]:
         try:
             path = self._session_path(session_id)
-        except KeyError:
+            stat = path.stat()
+        except (KeyError, FileNotFoundError):
             return None
+        except OSError:
+            warn_bad_file(log, path)
+            return None
+        return self._read_session(session_id, path, stat)
+
+    def _read_session(self, session_id: int, path: Path, stat: os.stat_result) -> Optional[Session]:
+        if stat.st_size > MAX_SESSION_BYTES:
+            return Session(id=session_id, title=OVERSIZE_TITLE, too_large=True)
+        session = None
         try:
-            self._check_read_size(path)
             data = read_object(path, MAX_SESSION_BYTES)
             session = Session.from_json(data, expected_id=session_id)
             if len(session.messages) != len(data.get("messages", [])):
                 warn_bad_file(log, path)
-            return session
         except FileNotFoundError:
+            self._summaries.pop(session_id, None)
             return None
         except FileTooLarge:
+            self._summaries.pop(session_id, None)
             return Session(id=session_id, title=OVERSIZE_TITLE, too_large=True)
         except BAD_FILE_ERRORS:
             warn_bad_file(log, path)
-            return None
+        self._remember_summary(session_id, session, stat)
+        return session
+
+    @staticmethod
+    def _signature(stat: os.stat_result) -> tuple[int, int, int]:
+        return stat.st_mtime_ns, stat.st_size, stat.st_ino
+
+    def _remember_summary(self, session_id: int, session: Optional[Session],
+                          stat: os.stat_result) -> None:
+        summary = None if session is None else SessionSummary(
+            id=session.id, title=session.title, created=session.created, updated=session.updated,
+            message_count=len(session.messages),
+            pack=session.pack if isinstance(session.pack, str) and session.pack else None)
+        self._summaries[session_id] = (self._signature(stat), summary)
 
     @staticmethod
     def _check_read_size(path: Path) -> None:
         if path.stat().st_size > MAX_SESSION_BYTES:
             raise FileTooLarge("chat is too large to open")
 
-    def _load_all(self) -> list[Session]:
-        """All readable sessions, most recently updated first."""
-        sessions = [self._load_session(session_id) for session_id in self._session_ids()]
-        found = [session for session in sessions if session is not None]
-        found.sort(key=lambda session: (session.updated, session.id), reverse=True)
+    def _load_summaries(self) -> list[SessionSummary]:
+        """Refresh changed files one at a time and retain metadata only."""
+        found: list[SessionSummary] = []
+        ids = set(self._session_ids())
+        for session_id in self._summaries.keys() - ids:
+            del self._summaries[session_id]
+        for session_id in ids:
+            path = self._session_path(session_id)
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                warn_bad_file(log, path)
+                continue
+            cached = self._summaries.get(session_id)
+            if stat.st_size > MAX_SESSION_BYTES:
+                summary = SessionSummary(session_id, OVERSIZE_TITLE, "", "", 0)
+            elif cached is not None and cached[0] == self._signature(stat):
+                summary = cached[1]
+            else:
+                self._read_session(session_id, path, stat)
+                summary = self._summaries.get(session_id, (None, None))[1]
+            if summary is not None:
+                found.append(summary)
+        found.sort(key=lambda summary: (summary.updated, summary.id), reverse=True)
         return found
 
     def _load_index(self) -> dict:
@@ -394,9 +439,9 @@ class SessionStore:
             index["next_id"] = max(index["next_id"], ids[-1] + 1)
         return index
 
-    def _save_index(self, index: dict, sessions: list[Session], active: Optional[int]) -> None:
+    def _save_index(self, index: dict, summaries: list[SessionSummary], active: Optional[int]) -> None:
         index["active"] = active
-        index["order"] = [session.id for session in sessions]
+        index["order"] = [summary.id for summary in summaries]
         self._write_json(self.index_path, {
             "version": INDEX_VERSION,
             "active": index["active"],
@@ -418,8 +463,8 @@ class SessionStore:
             auto_title=not cleaned,
             pack=pack,
         )
-        self._write_json(self._session_path(session_id), session.to_json())
-        self._save_index(index, self._load_all(), active=session_id)
+        self._write_session(session)
+        self._save_index(index, self._load_summaries(), active=session_id)
         return session
 
     def _touch(self, session: Session) -> Session:
@@ -428,12 +473,16 @@ class SessionStore:
         if session.too_large:
             raise FileTooLarge("chat is too large to open")
         session.updated = self._now()
-        self._write_json(path, session.to_json())
+        self._write_session(session)
         index = self._load_index()
-        self._save_index(index, self._load_all(), active=index["active"])
+        self._save_index(index, self._load_summaries(), active=index["active"])
         return session
 
-    def _write_json(self, path: Path, data: dict) -> None:
+    def _write_session(self, session: Session) -> None:
+        stat = self._write_json(self._session_path(session.id), session.to_json())
+        self._remember_summary(session.id, session, stat)
+
+    def _write_json(self, path: Path, data: dict) -> os.stat_result:
         """Atomic write: temporary file in the same directory, then os.replace."""
         path.parent.mkdir(parents=True, exist_ok=True)
         handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
@@ -443,7 +492,9 @@ class SessionStore:
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
+            stat = os.stat(temporary)
             os.replace(temporary, path)
+            return stat
         except BaseException:
             try:
                 os.unlink(temporary)

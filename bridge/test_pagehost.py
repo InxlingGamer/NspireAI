@@ -14,6 +14,7 @@ from unittest.mock import ANY, Mock, patch
 
 from bridge import imagecodec
 from bridge.bridge import EchoBackend
+from bridge.webtools import SearchResult, WebTools
 from bridge.pagehost import (
     ACT_SEND,
     ACT_SEND_STAY,
@@ -386,6 +387,35 @@ class PageHostTests(unittest.TestCase):
         self.assertNotIn(imagecodec.KIND_ASSISTANT, [b[0] for b in blocks[1:]])
         self.assertIn(OP_RESPONSE, self.opcodes())
 
+    def test_failed_assistant_save_only_shows_answer_in_its_origin_chat(self):
+        self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
+        append = self.host.store.append
+
+        def fail_assistant(session_id, role, *args, **kwargs):
+            if role == "assistant":
+                raise OSError("disk full")
+            return append(session_id, role, *args, **kwargs)
+
+        for switch, notice in ((False, "This answer could not be saved."),
+                               (True, "The answer could not be saved.")):
+            with self.subTest(switch=switch):
+                def complete(messages, effort=None):
+                    if switch:
+                        self.host.on_action(b"session.new")
+                    return "unsaved answer"
+
+                self.host.backend = Mock(supports_tools=False, complete=complete)
+                self.sent.clear()
+                with patch.object(self.host.store, "append", side_effect=fail_assistant), \
+                        patch.object(self.host, "send_info") as info, \
+                        patch.object(self.host.render, "render_markdown",
+                                     wraps=self.host.render.render_markdown) as render:
+                    self.host.on_request(9, b"question")
+                info.assert_called_once_with(notice, live=ANY)
+                renders = [call.args[0] for call in render.call_args_list]
+                self.assertEqual("unsaved answer" in renders, not switch)
+                self.assertIn(OP_RESPONSE, self.opcodes())
+
     def test_answer_for_a_deleted_chat_is_dropped(self):
         self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
         first = self.host.store.active()
@@ -616,26 +646,19 @@ class PageHostTests(unittest.TestCase):
         self.assertLessEqual(image.height, MENU_HEIGHT)
 
 
-class FakeWebSession:
-    def __init__(self, log):
-        self.log = log
-
-    def describe(self, name, arguments):
-        return f"Searching: {arguments}"
-
-    def call(self, name, arguments):
-        self.log.append((name, arguments))
-        return "1. Example\n   https://example.com/\n   a result"
-
-
-class FakeWeb:
+class FakeWeb(WebTools):
     def __init__(self):
-        self.calls: list[tuple[str, str]] = []
+        super().__init__(searcher=self.record_search)
+        self.calls: list[str] = []
         self.questions: list[str] = []
 
-    def session(self, user_text=""):
+    def record_search(self, query, max_results):
+        self.calls.append(query)
+        return [SearchResult("Example", "https://example.com/", "a result")]
+
+    def session(self, user_text="", **kwargs):
         self.questions.append(user_text)
-        return FakeWebSession(self.calls)
+        return super().session(user_text, **kwargs)
 
 
 class WebTests(unittest.TestCase):
@@ -661,7 +684,7 @@ class WebTests(unittest.TestCase):
         self.assertTrue(self.host.web_enabled)
         self.host.on_request(9, b"#think:off \x1fsearch ti nspire")
         self.assertEqual(self.host.web.questions, ["search ti nspire"])
-        self.assertEqual(self.host.web.calls, [("web_search", '{"query": "ti nspire"}')])
+        self.assertEqual(self.host.web.calls, ["ti nspire"])
         # the question, a note about the search, the answer
         self.assertEqual(self.kinds(), [imagecodec.KIND_USER, imagecodec.KIND_INFO,
                                         imagecodec.KIND_ASSISTANT])
@@ -689,6 +712,39 @@ class WebTests(unittest.TestCase):
         self.assertFalse(again.web_enabled)
         again.on_action(b"web.toggle")
         self.assertTrue(again.web_enabled)
+
+    def test_tools_recheck_permission_during_an_answer(self):
+        def complete(messages, effort=None, tools=None, progress=None):
+            self.assertIn("example.com", tools.call("web_search", '{"query":"first"}'))
+            self.host.on_action(b"web.toggle")
+            self.assertEqual(tools.call("web_search", '{"query":"second"}'),
+                             "error: web access is off")
+            self.assertEqual(tools.call("open_url", '{"url":"https://example.com/"}'),
+                             "error: web access is off")
+            return "done"
+
+        self.host.backend = Mock(supports_tools=True, complete=complete)
+        self.host.on_request(9, b"question")
+        self.assertEqual(self.host.web.calls, ["first"])
+        self.assertEqual(self.host.store.active().messages[-1]["content"], "done")
+
+    def test_failed_setting_write_preserves_saved_permission(self):
+        self.assertTrue(self.host.set_web(True))
+        version = self.host.menu_version
+        replace = os.replace
+
+        def fail_settings(source, destination):
+            if Path(destination).name == "settings.json":
+                raise PermissionError("settings locked")
+            return replace(source, destination)
+
+        with patch("bridge.pagehost.os.replace", side_effect=fail_settings), \
+                patch.object(self.host, "send_info") as info:
+            self.host.on_action(b"web.toggle")
+        info.assert_called_once_with("Could not save the web setting")
+        self.assertTrue(self.host.web_enabled)
+        self.assertEqual(self.host.settings, self.host._load_settings())
+        self.assertEqual(self.host.menu_version, version)
 
     def test_without_tools_the_menu_has_no_switch(self):
         self.host.web = None

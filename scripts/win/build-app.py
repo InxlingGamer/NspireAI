@@ -269,7 +269,7 @@ def bundle_files(directory: Path, names: tuple[str, ...]) -> list[Path]:
     return paths
 
 
-def release_preflight(version, sha, dirty, zip_path, *, allow_unpublished_tag=False):
+def release_preflight(version, sha, dirty, zip_path):
     if dirty:
         raise SystemExit("The working tree is not clean; commit first (or use --dev).")
     if zip_path.exists():
@@ -278,9 +278,19 @@ def release_preflight(version, sha, dirty, zip_path, *, allow_unpublished_tag=Fa
                             cwd=ROOT, text=True, capture_output=True).stdout.strip()
     if tagged and tagged != sha:
         raise SystemExit(f"Tag v{version} is on {tagged[:8]}, not HEAD. Bump VERSION.")
-    if subprocess.run([sys.executable, str(ROOT / "scripts/win/page-stamp.py"), "verify"]).returncode:
+
+
+def stage_release_page(page: Path, stage: Path) -> Path:
+    staged_page = stage / page.name
+    try:
+        shutil.copyfile(page, staged_page)
+        shutil.copyfile(page.with_suffix(".tns.stamp"), staged_page.with_suffix(".tns.stamp"))
+    except OSError as exc:
+        raise SystemExit(f"Could not stage the calculator page or stamp: {exc}") from None
+    if subprocess.run([sys.executable, str(ROOT / "scripts/win/page-stamp.py"), "verify",
+                       str(staged_page)]).returncode:
         raise SystemExit("Page provenance check failed. Run scripts\\win\\build-calc.cmd page.")
-    return verify_public_tag(version, sha, allow_unpublished_tag=allow_unpublished_tag)
+    return staged_page
 
 
 def release_helper_classes(helper: Path, build: Path) -> list[Path]:
@@ -318,8 +328,9 @@ def main():
     sha = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
     zip_path = ROOT / "dist" / f"NspireAI-{version}.zip"
-    release_url = "" if args.dev else release_preflight(
-        version, sha, dirty, zip_path, allow_unpublished_tag=args.allow_unpublished_tag)
+    release_url = ""
+    if not args.dev:
+        release_preflight(version, sha, dirty, zip_path)
 
     helper = ROOT / "bridge" / "nspire-navnet-helper"
     if args.dev:
@@ -329,6 +340,13 @@ def main():
             raise SystemExit("Java helper classes are missing or older than the sources; "
                              "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
     page = ROOT / "src" / "page" / "nspire_ai.tns"
+    stage = WORK / "stage"
+    if not args.dev:
+        WORK.mkdir(exist_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir()
+        page = stage_release_page(page, stage)
+        release_url = verify_public_tag(version, sha, allow_unpublished_tag=args.allow_unpublished_tag)
     subprocess.run([sys.executable, str(ROOT / "scripts" / "check-zehn.py"), str(page)], check=True)
     page_sha = hashlib.sha256(page.read_bytes()).hexdigest()
 
@@ -336,11 +354,11 @@ def main():
     if not (icon / "NspireAI.ico").exists():
         subprocess.run([sys.executable, str(icon / "make-icon.py")], check=True)
 
-    WORK.mkdir(exist_ok=True)
-    stage = WORK / "stage"
-    shutil.rmtree(stage, ignore_errors=True)
-    stage.mkdir()
-    if not args.dev:
+    if args.dev:
+        WORK.mkdir(exist_ok=True)
+        shutil.rmtree(stage, ignore_errors=True)
+        stage.mkdir()
+    else:
         classes = release_helper_classes(helper, stage / "helper")
     now = datetime.now().astimezone()
     info = dict(version=version, git_sha=sha, dirty=dirty, build_date=now.isoformat(timespec="seconds"),

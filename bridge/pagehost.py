@@ -350,15 +350,17 @@ class PageHost:
     def _load_settings(self) -> dict:
         return read_web_settings(self.home / "settings.json", log)
 
-    def _save_settings(self) -> None:
+    def _save_settings(self, settings: dict) -> bool:
         try:
             self.home.mkdir(parents=True, exist_ok=True)
             temporary = self.home / ".settings.json.tmp"
-            temporary.write_text(json.dumps(self.settings, indent=1, sort_keys=True),
+            temporary.write_text(json.dumps(settings, indent=1, sort_keys=True),
                                  encoding="utf-8")
             os.replace(temporary, self.home / "settings.json")
         except OSError as exc:
             log.warning("cannot save settings.json: %s", exc)
+            return False
+        return True
 
     def _load_web(self):
         """The web tools, or None when they are unavailable or turned off
@@ -378,11 +380,19 @@ class PageHost:
         return (self.web is not None and getattr(self.backend, "supports_tools", False)
                 and getattr(self, "settings", {}).get("web", True) is True)
 
-    def set_web(self, enabled: bool) -> None:
-        self.settings["web"] = bool(enabled)
-        self._save_settings()
-        self._screens = None
-        self.menu_version = self._menu_version()
+    def set_web(self, enabled: bool) -> bool:
+        with self.lock:
+            settings = {**self.settings, "web": bool(enabled)}
+            if not self._save_settings(settings):
+                return False
+            self.settings = settings
+            self._screens = None
+            self.menu_version = self._menu_version()
+            return True
+
+    def _web_permitted(self) -> bool:
+        with self.lock:
+            return self.web_enabled
 
     def _conversation(self) -> int:
         return self.page.conversation_id if self.page else 0
@@ -651,11 +661,13 @@ class PageHost:
                     self.send_sessions_screen(0)
                 elif name == "web.toggle" and self.web is not None \
                         and getattr(self.backend, "supports_tools", False):
-                    self.set_web(not self.web_enabled)
-                    self.send_state()
-                    self.send_screens()
-                    self.send_info("Web search is on." if self.web_enabled
-                                   else "Web search is off.")
+                    if self.set_web(not self.web_enabled):
+                        self.send_state()
+                        self.send_screens()
+                        self.send_info("Web search is on." if self.web_enabled
+                                       else "Web search is off.")
+                    else:
+                        self.send_info("Could not save the web setting")
                 else:
                     log.warning("unknown page action")
             except Exception as exc:  # never let a menu action kill the reader
@@ -736,7 +748,7 @@ class PageHost:
             if chat_too_long():
                 return
             messages = self._context(session_id, command, text, visible)
-            tools = self.web.session(text) if self.web_enabled else None
+            tools = self.web.session(text, permitted=self._web_permitted) if self.web_enabled else None
         notes = itertools.count()
 
         def progress(note: str) -> None:
@@ -780,7 +792,6 @@ class PageHost:
                 # already belong to a new chat, which must not get the answer.
                 self.send_info("That chat was deleted; its answer was dropped.", live=current_page)
             else:
-                show_answer = visible()
                 saved = False
                 try:
                     self.store.append(session_id, "assistant", answer)
@@ -788,7 +799,7 @@ class PageHost:
                 except Exception as exc:
                     log.warning("could not save answer in chat %s (%s: %s)",
                                 session_id, type(exc).__name__, exc)
-                if show_answer:
+                if visible():
                     self.send_image(KIND_AI, self.render.render_markdown(answer, self.cfg),
                                     request_id, live=current_page)
                     if not saved:
@@ -797,9 +808,7 @@ class PageHost:
                     # The user switched chats while the model was thinking.
                     self.send_info(f"The answer was saved in chat {session_id}.", live=current_page)
                 elif current_page():
-                    self.send_info(f"The answer for chat {session_id} could not be saved.", live=current_page)
-                    self.send_image(KIND_INFO, self.render.render_markdown(answer, self.cfg),
-                                    request_id, live=current_page)
+                    self.send_info("The answer could not be saved.", live=current_page)
             if not current_page():
                 return
             self._send(OP_RESPONSE, b"", request_id)

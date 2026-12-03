@@ -356,7 +356,8 @@ class ProviderChainTests(QuietTestCase):
         def getter(url, timeout):
             return pages[url.split("/")[2]]
 
-        with mock.patch.dict(sys.modules, {"ddgs": None}), mock.patch.object(webtools, "http_get", side_effect=getter):
+        with mock.patch.dict(webtools.PROVIDERS, {"ddgs": mock.Mock(side_effect=WebError("ddgs missing"))}), \
+                mock.patch.object(webtools, "http_get", side_effect=getter):
             tools = WebTools()
             found = tools.search("TI-Nspire CX II")
         self.assertEqual(len(found), 2)
@@ -391,6 +392,43 @@ class ProviderChainTests(QuietTestCase):
 
         with mock.patch.dict(sys.modules, {"ddgs": mock.Mock(DDGS=FakeDDGS)}):
             self.assertEqual(webtools.search_ddgs("words", 4, 2.5), [])
+
+    def test_shutdown_kills_a_blocked_ddgs_worker_without_waiting(self):
+        entered, release = threading.Event(), threading.Event()
+        child = mock.MagicMock(returncode=1)
+        child.poll.return_value = 1
+        errors = []
+
+        def communicate(payload, *, timeout):
+            self.assertEqual(json.loads(payload), ["words", 4, 2.5])
+            self.assertEqual(timeout, 2.5)
+            entered.set()
+            release.wait()
+            return b"", None
+
+        def search():
+            try:
+                webtools._search_ddgs_isolated("words", 4, 2.5)
+            except Exception as exc:
+                errors.append(exc)
+
+        child.communicate.side_effect = communicate
+        with mock.patch.object(webtools.subprocess, "Popen", return_value=child), \
+                mock.patch.object(webtools, "_ddgs_children", set()), \
+                mock.patch.object(webtools, "_ddgs_stopping", False):
+            worker = threading.Thread(target=search, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                webtools._stop_ddgs_workers()
+                child.kill.assert_called_once_with()
+                child.wait.assert_not_called()
+            finally:
+                release.set()
+                worker.join(5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual([str(error) for error in errors], ["the ddgs worker failed"])
+            self.assertFalse(webtools._ddgs_children)
 
     def test_an_injected_searcher_replaces_the_chain(self):
         searcher = mock.Mock(return_value=[result("https://a.example/")])

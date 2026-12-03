@@ -5,6 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import logging
 import os
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -314,6 +315,15 @@ class LineBreakingTests(RenderTestCase):
 
 
 class MarkdownParserTests(RenderTestCase):
+    def test_many_unclosed_math_blocks_and_fence_stay_linear(self):
+        lines = [r"\[unfinished", "", r"\begin{align}unfinished", ""] * 7_000
+        lines.extend(["~~~~lang", "~~~", "literal", ""])
+        start = time.perf_counter()
+        blocks = render._parse_blocks(lines)
+        self.assertLess(time.perf_counter() - start, 2.0)
+        self.assertEqual(len(blocks), 14_001)
+        self.assertEqual((blocks[-1].kind, blocks[-1].lines), ("code", ["~~~", "literal"]))
+
     def kinds(self, text: str) -> list[str]:
         return [block.kind for block in render._parse_blocks(text.split("\n"))]
 
@@ -433,6 +443,25 @@ class MarkdownParserTests(RenderTestCase):
 
 
 class MathTests(RenderTestCase):
+    def test_formula_cache_bounds_mask_bytes_and_evicts_least_recent(self):
+        cfg = RenderConfig()
+        plan = render._plan_for(cfg)
+        cache = render._FormulaCache()
+        with mock.patch.object(render, "_math_cache", cache), \
+                mock.patch.object(render, "MAX_MATH_CACHE_BYTES", 24), \
+                mock.patch.object(render, "_formula_tokens",
+                                  side_effect=lambda *_: render._Box(Image.new("L", (4, 3)), 2)) as typeset:
+            first = render._formula("a", 12, cfg, plan)
+            render._formula("b", 12, cfg, plan)
+            self.assertIs(render._formula("a", 12, cfg, plan), first)
+            render._formula("c", 12, cfg, plan)
+            self.assertEqual(cache.mask_bytes, 24)
+            self.assertIs(render._formula("a", 12, cfg, plan), first)
+            self.assertEqual(typeset.call_count, 3)
+            render._formula("b", 12, cfg, plan)
+            self.assertEqual(typeset.call_count, 4)
+            self.assertEqual(cache.mask_bytes, 24)
+
     def test_huge_formula_uses_source_without_any_bitmap_parse(self):
         sources = (r"\genfrac{}{}{1000000000}{}{x}{y}",
                    r"\genfrac{}{}{1000000}{}{" + "x" * 1000 + "}{y}")

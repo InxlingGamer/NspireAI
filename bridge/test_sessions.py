@@ -3,6 +3,7 @@
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import io
 import json
 import logging
 import os
@@ -51,6 +52,31 @@ class HomeTests(unittest.TestCase):
 
 
 class SessionStoreTests(StoreTestCase):
+    def test_cached_summaries_open_only_selected_or_changed_transcripts(self):
+        chats = [self.store.create(f"Chat {number}", pack="Physics") for number in range(40)]
+        selected, edited = chats[5:7]
+        store = SessionStore(self.home)
+        self.assertEqual(len(store.list()), len(chats))  # index existing sessions once
+
+        def reads(open_file):
+            return [Path(call.args[0]).name for call in open_file.call_args_list
+                    if isinstance(call.args[0], Path) and call.args[0].stem.isdecimal()]
+
+        with mock.patch("io.open", wraps=io.open) as open_file:
+            self.assertEqual(store.list()[-1].pack, "Physics")
+            self.assertEqual(reads(open_file), [])
+            store.select(selected.id)
+            self.assertEqual(reads(open_file), [f"{selected.id}.json"])
+            open_file.reset_mock()
+            store.append(selected.id, "user", "question")
+            self.assertEqual(store.list()[0].message_count, 1)
+            self.assertEqual(reads(open_file), [f"{selected.id}.json"])
+
+        self.store.rename(edited.id, "Changed externally")
+        with mock.patch("io.open", wraps=io.open) as open_file:
+            self.assertEqual(store.list()[0].title, "Changed externally")
+            self.assertEqual(reads(open_file), [f"{edited.id}.json"])
+
     def test_oversized_chats_stay_listed_reserved_and_untouched(self):
         original = self.store.create("Existing chat")
         path = self.session_file(original.id)

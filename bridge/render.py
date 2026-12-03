@@ -42,6 +42,7 @@ import os
 import re
 import threading
 import unicodedata
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -69,6 +70,8 @@ SOFT_MATH_SCALE = 0.8   # below this, breaking a formula is preferred to shrinki
 MAX_MATH_SOURCE = 2_000
 MAX_MATH_DEPTH = 12
 MAX_MATH_PIXELS = 4_000_000
+MAX_MATH_CACHE_BYTES = 64 * 1024 * 1024
+MAX_MATH_CACHE_ENTRIES = 2048
 MAX_CANVAS_PIXELS = 16_000_000
 
 
@@ -1282,8 +1285,38 @@ def _normalize_tokens(tokens: Sequence[str], display: bool, strip: bool, depth: 
     return "".join(out)
 
 
+class _FormulaCache:
+    """LRU of 8-bit masks and error messages, guarded by _math_lock."""
+
+    def __init__(self):
+        self.entries: OrderedDict[tuple, tuple[_Box | str, int]] = OrderedDict()
+        self.mask_bytes = 0
+
+    def get(self, key: tuple) -> _Box | str | None:
+        entry = self.entries.get(key)
+        if entry is None:
+            return None
+        self.entries.move_to_end(key)
+        return entry[0]
+
+    def put(self, key: tuple, value: _Box | str) -> None:
+        size = value.width * value.height if isinstance(value, _Box) else 0
+        if size > MAX_MATH_CACHE_BYTES:
+            return
+        while (self.mask_bytes + size > MAX_MATH_CACHE_BYTES
+               or len(self.entries) >= MAX_MATH_CACHE_ENTRIES):
+            _, (_, evicted_size) = self.entries.popitem(last=False)
+            self.mask_bytes -= evicted_size
+        self.entries[key] = (value, size)
+        self.mask_bytes += size
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.mask_bytes = 0
+
+
 _math_lock = threading.RLock()
-_math_cache: dict[tuple, object] = {}
+_math_cache = _FormulaCache()
 _mathtext_state: dict[str, object] = {}
 
 
@@ -1629,18 +1662,16 @@ def _formula(latex: str, size: int, cfg: RenderConfig, plan: _FontPlan, display:
             try:
                 cached = _formula_tokens(_tokens(latex), size, cfg, plan, display, 0)
             except _MathError as exc:
-                cached = exc
+                cached = str(exc)
             except RecursionError:
-                cached = _MathError("formula is nested too deeply")
+                cached = "formula is nested too deeply"
             except Exception as exc:        # a bug here must not take the answer down
                 log.debug("formula rendering failed")
-                cached = _MathError(f"{type(exc).__name__}: {exc}")
-            if len(_math_cache) > 2048:
-                _math_cache.clear()
-            _math_cache[key] = cached
-    if isinstance(cached, Exception):
-        raise _MathError(str(cached))
-    return cached       # type: ignore[return-value]
+                cached = f"{type(exc).__name__}: {exc}"
+            _math_cache.put(key, cached)
+    if isinstance(cached, str):
+        raise _MathError(cached)
+    return cached
 
 
 def _formula_tokens(tokens: Sequence[str], size: int, cfg: RenderConfig, plan: _FontPlan,
@@ -2667,6 +2698,11 @@ _TABLE_RULE = re.compile(
 _SETEXT = re.compile(r"^ {0,3}={3,}[ \t]*$")
 _MATH_OPEN = re.compile(r"^ {0,3}(\$\$|\\\[)")
 _ENVIRONMENT_OPEN = re.compile(r"^ {0,3}\\begin\{([A-Za-z*]+)\}")
+_DISPLAY_CLOSER = {"$$": "$$", "\\[": "\\]"}
+_ENVIRONMENT_CLOSER = {name: "\\end{" + name + "}"
+                       for name in _ROW_ENVIRONMENTS | _GRID_ENVIRONMENTS.keys()}
+_MATH_CLOSE = re.compile("|".join(map(re.escape, (*_DISPLAY_CLOSER.values(),
+                                                *_ENVIRONMENT_CLOSER.values()))))
 
 
 @dataclass
@@ -2734,8 +2770,27 @@ def _starts_block(lines: Sequence[str], index: int) -> bool:
     return False
 
 
+def _math_closers(lines: Sequence[str]) -> dict[int, int]:
+    """Find the next compatible math closer for each possible opener."""
+    nearest: dict[str, int] = {}
+    closers: dict[int, int] = {}
+    for index in range(len(lines) - 1, -1, -1):
+        line = lines[index]
+        display = _MATH_OPEN.match(line)
+        if display and (closing := _DISPLAY_CLOSER[display.group(1)]) in nearest:
+            # The parser handles a display closer on the opening line itself.
+            closers[index] = nearest[closing]
+        for match in _MATH_CLOSE.finditer(line):
+            nearest[match.group()] = index
+        environment = _ENVIRONMENT_OPEN.match(line)
+        if environment and (closing := _ENVIRONMENT_CLOSER.get(environment.group(1))) in nearest:
+            closers[index] = nearest[closing]
+    return closers
+
+
 def _parse_blocks(lines: Sequence[str], depth: int = 0) -> list[_Block]:
     blocks: list[_Block] = []
+    math_closers = _math_closers(lines)
     index = 0
     count = len(lines)
     while index < count:
@@ -2745,6 +2800,7 @@ def _parse_blocks(lines: Sequence[str], depth: int = 0) -> list[_Block]:
             continue
         fence = _FENCE.match(line)
         if fence:
+            # A fence consumes every line it checks, even with no closer.
             marker = fence.group(1)
             indent = _indent(line)
             body = []
@@ -2762,42 +2818,29 @@ def _parse_blocks(lines: Sequence[str], depth: int = 0) -> list[_Block]:
             continue
         opening = _MATH_OPEN.match(line)
         if opening:
-            closing = "$$" if opening.group(1) == "$$" else "\\]"
+            closing = _DISPLAY_CLOSER[opening.group(1)]
             rest = line[opening.end():]
             end = rest.find(closing)
             if end != -1 and not rest[end + len(closing):].strip(" \t.,;:。，；"):
                 blocks.append(_Block("math", text=rest[:end]))
                 index += 1
                 continue
-            if end == -1:
-                body = [rest]
-                probe = index + 1
-                while probe < count and closing not in lines[probe]:
-                    body.append(lines[probe])
-                    probe += 1
-                if probe < count:
-                    last = lines[probe]
-                    body.append(last[:last.find(closing)])
-                    blocks.append(_Block("math", text="\n".join(body)))
-                    trailing = last[last.find(closing) + len(closing):].strip()
-                    index = probe + 1
-                    if trailing.strip(" \t.,;:。，；"):
-                        blocks.append(_Block("paragraph", text=trailing))
-                    continue
-        environment = _ENVIRONMENT_OPEN.match(line)
-        if environment and environment.group(1) in _ROW_ENVIRONMENTS | set(_GRID_ENVIRONMENTS):
-            closing = "\\end{" + environment.group(1) + "}"
-            probe = index
-            body = []
-            while probe < count:
-                body.append(lines[probe])
-                if closing in lines[probe]:
-                    break
-                probe += 1
-            if probe < count:
+            if end == -1 and index in math_closers:
+                probe = math_closers[index]
+                last = lines[probe]
+                end = last.find(closing)
+                body = [rest, *lines[index + 1:probe], last[:end]]
                 blocks.append(_Block("math", text="\n".join(body)))
+                trailing = last[end + len(closing):].strip()
                 index = probe + 1
+                if trailing.strip(" \t.,;:。，；"):
+                    blocks.append(_Block("paragraph", text=trailing))
                 continue
+        elif index in math_closers:
+            end = math_closers[index] + 1
+            blocks.append(_Block("math", text="\n".join(lines[index:end])))
+            index = end
+            continue
         heading = _HEADING.match(line)
         if heading:
             start = heading.end()

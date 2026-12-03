@@ -20,6 +20,9 @@ sessions/
 cache/
 chatgpt/
 env
+.env
+*.env
+commands.json
 *.tmp
 bridge.token
 bridge.port

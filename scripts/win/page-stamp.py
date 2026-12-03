@@ -50,7 +50,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="mode", required=True)
     modes.add_parser("sources")
-    modes.add_parser("verify")
+    modes.add_parser("verify").add_argument("page", type=Path, nargs="?", default=PAGE)
     modes.add_parser("write").add_argument("before")
     args = parser.parse_args()
     try:
@@ -59,7 +59,7 @@ def main() -> None:
         elif args.mode == "write":
             write_stamp(PAGE, args.before)
         else:
-            verify_stamp(PAGE)
+            verify_stamp(args.page)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise SystemExit(str(exc)) from None
 

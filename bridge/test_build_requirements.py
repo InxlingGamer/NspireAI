@@ -1,6 +1,8 @@
 """Release dependency checks without building or downloading packages."""
+import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -16,29 +18,83 @@ class BuildRequirementsTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_release_requires_clean_tree_current_stamp_and_public_tag(self):
+    def test_release_requires_clean_tree_and_public_tag(self):
         build = self.load_build_script("build-app")
         archive = mock.Mock(exists=mock.Mock(return_value=False))
         with mock.patch.object(build.subprocess, "run") as run, \
                 mock.patch.object(build, "public_tag_commit", return_value="") as tag:
             with self.assertRaisesRegex(SystemExit, "working tree is not clean"):
-                build.release_preflight("2.1", "head", True, archive, allow_unpublished_tag=True)
+                build.release_preflight("2.1", "head", True, archive)
             run.assert_not_called()
             tag.assert_not_called()
-            run.side_effect = [mock.Mock(stdout="head"), mock.Mock(returncode=1)]
-            with self.assertRaisesRegex(SystemExit, "Page provenance check failed"):
-                build.release_preflight("2.1", "head", False, archive)
-            self.assertEqual(run.call_args.args[0][-2:], [str(build.ROOT / "scripts/win/page-stamp.py"), "verify"])
-            tag.assert_not_called()
-            run.side_effect = [mock.Mock(stdout="head"), mock.Mock(returncode=0)] * 3
+            run.return_value = mock.Mock(stdout="head")
+            build.release_preflight("2.1", "head", False, archive)
             with self.assertRaisesRegex(SystemExit, "Public tag.*could not be verified"):
-                build.release_preflight("2.1", "head", False, archive)
+                build.verify_public_tag("2.1", "head")
             with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
-                url = build.release_preflight("2.1", "head", False, archive, allow_unpublished_tag=True)
+                url = build.verify_public_tag("2.1", "head", allow_unpublished_tag=True)
             self.assertIn("WARNING", stderr.getvalue())
             self.assertTrue(url.endswith("/tree/v2.1"))
             tag.return_value = "head"
-            self.assertEqual(build.release_preflight("2.1", "head", False, archive), url)
+            self.assertEqual(build.verify_public_tag("2.1", "head"), url)
+
+    def test_release_verifies_hashes_and_archives_the_staged_page(self):
+        build = self.load_build_script("build-app")
+        original = build.ROOT / "src/page/nspire_ai.tns"
+        stamp = original.with_suffix(".tns.stamp")
+        staged = build.WORK / "stage" / original.name
+        files = {original: b"verified page", stamp: b"verified stamp"}
+        checked = []
+        archived = {}
+
+        def copy(source, destination):
+            if source in files:
+                files[destination] = files[source]
+
+        def run(command, **kwargs):
+            if Path(command[1]).name == "page-stamp.py":
+                self.assertEqual(command[2:], ["verify", str(staged)])
+                self.assertEqual(files[staged.with_suffix(".tns.stamp")], b"verified stamp")
+                checked.append(files[staged])
+            elif Path(command[1]).name == "check-zehn.py":
+                self.assertEqual(command[2], str(staged))
+            elif "PyInstaller" in command:
+                files[original] = b"replacement page"
+            return mock.Mock(returncode=0, stdout=b"existing-tag")
+
+        with mock.patch.object(sys, "argv", ["build-app.py"]), \
+                mock.patch.object(build, "git", side_effect=["head", ""]), \
+                mock.patch.object(build, "release_preflight"), \
+                mock.patch.object(build, "verify_public_tag", return_value=""), \
+                mock.patch.object(build, "release_helper_classes", return_value=[]), \
+                mock.patch.object(build, "check_lock_versions"), \
+                mock.patch.object(build, "bundle_files", return_value=[]), \
+                mock.patch.object(build, "script_imports", return_value=[]), \
+                mock.patch.object(build, "generate_third_party_licenses"), \
+                mock.patch.object(build.shutil, "rmtree"), \
+                mock.patch.object(build.shutil, "copyfile", side_effect=copy) as copyfile, \
+                mock.patch.object(build.subprocess, "run", side_effect=run), \
+                mock.patch.multiple(Path, mkdir=mock.Mock(), exists=mock.Mock(return_value=False),
+                                    is_dir=mock.Mock(return_value=False), glob=mock.Mock(return_value=[]),
+                                    rglob=mock.Mock(return_value=[]), iterdir=mock.Mock(return_value=[]),
+                                    stat=mock.Mock(return_value=mock.Mock(st_size=1)),
+                                    write_text=mock.Mock(), read_text=mock.Mock(return_value="2.1")), \
+                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=files.__getitem__), \
+                mock.patch.object(build.zipfile, "ZipFile") as zip_file, \
+                mock.patch("builtins.print"):
+            archive = zip_file.return_value.__enter__.return_value
+            archive.write.side_effect = lambda path, name: archived.update({name: files.get(path)})
+            archive.writestr.side_effect = archived.__setitem__
+            build.main()
+        source_copies = [call.args for call in copyfile.call_args_list if call.args[0] in (original, stamp)]
+        self.assertEqual(source_copies, [(original, staged), (stamp, staged.with_suffix(".tns.stamp"))])
+        self.assertEqual(checked, [b"verified page"])
+        top = "NspireAI-2.1/"
+        page_bytes = archived[top + "calculator/nspire_ai.tns"]
+        self.assertEqual(page_bytes, b"verified page")
+        page_sha = hashlib.sha256(page_bytes).hexdigest()
+        self.assertEqual(archived[top + "calculator/nspire_ai.tns.sha256"], f"{page_sha}  nspire_ai.tns\n")
+        self.assertEqual(json.loads(archived[top + "VERSION.txt"])["page_sha256"], page_sha)
 
     def test_page_stamp_detects_changed_source_or_binary(self):
         stamp = self.load_build_script("page-stamp")
