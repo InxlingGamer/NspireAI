@@ -17,7 +17,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from .core import (AppCore, COPYING_CALCULATOR_FILES, CREATE_NO_WINDOW, DEFAULT_OPENAI_MODEL, ROOT, SETUP_HELP_URL,
-                   STOP_BRIDGE_FIRST, UserError, bridge_restart_pending, confirm_page_replacement,
+                   STOP_BRIDGE_FIRST, UserError, bridge_restart_pending,
                    is_problem, license_file, require_install_check, script_command, setup_steps)
 from bridge.winhost import CLOSE_STUDENT
 
@@ -336,7 +336,7 @@ class Controller(QObject):
             check = self.core.last_calculator_check()
             try:
                 require_install_check(check)
-                replace_page = confirm_page_replacement(check)
+                replace_page = self.core.confirm_page_replacement(check)
             except UserError as exc:
                 self.notice.emit("warning", str(exc), "")
                 return

@@ -36,15 +36,17 @@ final class CalculatorInstall {
             throw new IllegalStateException("The calculator OS changed; check it again");
     }
 
-    static boolean needsNdlessFile(Set<String> names, String name) {
-        return names.stream().noneMatch(name::equalsIgnoreCase);
+    static boolean needsNdlessFile(Set<String> names, String name, boolean pending) {
+        return pending || names.stream().noneMatch(name::equalsIgnoreCase);
     }
 
-    static boolean needsPage(Boolean present, String hash, String bundledHash, boolean replacePage) {
+    static boolean needsPage(Boolean present, String hash, String bundledHash, boolean replacePage,
+                             String pendingHash) {
         if (present == null)
             throw new IllegalStateException("Could not list the calculator files. Run Check calculator.");
         if (!present) return true;
-        if (bundledHash.equals(hash)) return false;
+        if (bundledHash.equals(hash)) return pendingHash != null;
+        if (bundledHash.equals(pendingHash)) return true;
         if (!replacePage) throw new IllegalStateException(RECHECK_PAGE);
         return true;
     }

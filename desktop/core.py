@@ -66,7 +66,10 @@ SETUP_STEPS = (
     ("Signed in to ChatGPT or API key saved", "sign-in"),
 )
 PAGE_NAME = "nspire_ai.tns"
+NDLESS_FOLDER = "ndless"
 NDLESS_RESOURCES = "ndless_resources.tns"
+PENDING_COPIES_SETTING = "pending_calculator_copies"
+INSTALL_JOURNAL = "--retry:"
 NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
 CHECK_FIRST = "Run Check calculator before installing."
 RECHECK_PAGE = "Run Check calculator before replacing NspireAI."
@@ -178,7 +181,7 @@ def script_command(script: str, *args: str) -> list[str]:
 def calculator_files() -> tuple[Path, Path]:
     if frozen():
         bundle = Path(sys.executable).resolve().parent / "calculator"
-        return bundle / PAGE_NAME, bundle / "ndless"
+        return bundle / PAGE_NAME, bundle / NDLESS_FOLDER
     return ROOT / "src" / "page" / PAGE_NAME, ROOT / "third_party" / "ndless-r2022"
 
 
@@ -213,10 +216,6 @@ def bundled_page_hash(page: Path) -> str:
             return hashlib.file_digest(stream, "sha256").hexdigest()
     except OSError:
         raise UserError("Could not read the bundled NspireAI calculator file.") from None
-
-
-def confirm_page_replacement(check: dict) -> bool:
-    return check.get("page") is True and check.get("pageSha256") != bundled_page_hash(calculator_files()[0])
 
 
 def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: Optional[bool],
@@ -322,11 +321,11 @@ class AppCore:
                         raise UserError(CLOSE_STUDENT)
                     yield
 
-    def _calculator_command(self, *args, timeout):
+    def _calculator_command(self, *args, timeout, **options):
         if self.student_running():
             raise UserError(CLOSE_STUDENT)
         try:
-            return self.remote(args, timeout=timeout)
+            return self.remote(args, timeout=timeout, **options)
         except subprocess.TimeoutExpired:
             raise UserError("The calculator did not answer in time. Check the USB cable and try again.") from None
         except subprocess.CalledProcessError as exc:
@@ -353,17 +352,21 @@ class AppCore:
         return record
 
     def _save_calculator_check(self, record: dict) -> dict:
-        self.home.mkdir(parents=True, exist_ok=True)
-        with self.log_path.open("a", encoding="utf-8") as stream:
-            logged = {key: value for key, value in record.items() if key != "id"}
-            stream.write("CHECK " + json.dumps(logged, ensure_ascii=True) + "\n")
         result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
         result.update({field: record[field] if type(record.get(field)) is bool else None
                        for field in ("ndlessFolder", "page")})
         identity, names, page_hash = (record.get(field) for field in ("id", "ndlessFiles", "pageSha256"))
+        files = bundled_ndless_files(calculator_files()[1])
+        valid_names = isinstance(names, list) and all(isinstance(name, str) for name in names)
+        present = {name.casefold() for name in names} if valid_names else set()
+        flags = {path.name: (False if result["ndlessFolder"] is False else
+                             path.name.casefold() in present if valid_names else None) for path in files}
         result.update(id=identity if isinstance(identity, str) and identity.strip() else None,
-                      ndlessFiles=names if isinstance(names, list) and all(isinstance(name, str) for name in names) else None,
+                      ndlessFiles=[name for name, found in flags.items() if found] if valid_names else None,
                       pageSha256=page_hash if isinstance(page_hash, str) and PAGE_HASH_FORMAT.fullmatch(page_hash) else None)
+        self.home.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as stream:
+            stream.write("CHECK " + json.dumps({"ndless": flags, "page": result["page"]}) + "\n")
         self.set_app_setting("last_calculator_check", result)
         return result
 
@@ -376,6 +379,42 @@ class AppCore:
             output = self._calculator_command("check", timeout=CHECK_TIMEOUT)
             return self._save_calculator_check(self._check_record(output))
 
+    def _pending_copies(self, device: Optional[str]) -> dict:
+        copies = self.app_settings().get(PENDING_COPIES_SETTING)
+        entries = copies.get(device) if isinstance(copies, dict) else None
+        if not isinstance(entries, dict):
+            return {}
+        return {name: digest for name, digest in entries.items()
+                if isinstance(digest, str) and PAGE_HASH_FORMAT.fullmatch(digest)}
+
+    def _record_copy(self, device: str, name: str, digest: str, pending: bool) -> None:
+        with self._settings_lock:
+            settings = self.app_settings()
+            copies = settings.get(PENDING_COPIES_SETTING)
+            if not isinstance(copies, dict):
+                copies = {}
+            entries = copies.get(device)
+            if not isinstance(entries, dict):
+                entries = {}
+            if pending:
+                entries[name] = digest
+                copies[device] = entries
+            elif entries.get(name) == digest:
+                del entries[name]
+                if not entries:
+                    del copies[device]
+            else:
+                return
+            settings[PENDING_COPIES_SETTING] = copies
+            self._write_app_settings(settings)
+
+    def confirm_page_replacement(self, check: dict) -> bool:
+        if check.get("page") is not True:
+            return False
+        page_hash = bundled_page_hash(calculator_files()[0])
+        pending_hash = self._pending_copies(check.get("id")).get(PAGE_NAME)
+        return page_hash not in (check.get("pageSha256"), pending_hash)
+
     def install_calculator(self, progress: Callable[[str], None], *, replace_page: bool = False) -> dict:
         with self._calculator_access():
             check = self.last_calculator_check()
@@ -384,16 +423,28 @@ class AppCore:
             if not page.is_file():
                 raise UserError("The NspireAI calculator file is missing.")
             page_hash = bundled_page_hash(page)
-            replacement_needed = check.get("page") is True and check.get("pageSha256") != page_hash
+            device = check["id"]
+            pending = self._pending_copies(device)
+            replacement_needed = (check.get("page") is True
+                                  and page_hash not in (check.get("pageSha256"), pending.get(PAGE_NAME)))
             if replacement_needed and not replace_page:
                 raise UserError(RECHECK_PAGE)
             files = bundled_ndless_files(ndless)
             if ndless / NDLESS_RESOURCES not in files:
                 raise UserError("The bundled Ndless files are missing.")
+            names = [PAGE_NAME, *(f"{NDLESS_FOLDER}/{path.name}" for path in files)]
+            retries = INSTALL_JOURNAL + ":".join(f"{pending[name]}={name}" for name in names if name in pending)
+
+            def record_copy(started, name, digest):
+                if (name not in names or not PAGE_HASH_FORMAT.fullmatch(digest)
+                        or (name == PAGE_NAME and digest != page_hash)):
+                    raise UserError("The calculator helper returned an invalid copy record.")
+                self._record_copy(device, name, digest, started)
+
             progress(COPYING_CALCULATOR_FILES)
-            output = self._calculator_command("install", check["id"], check["os"], str(page),
-                                              "true" if replacement_needed else "false", *map(str, files),
-                                              timeout=INSTALL_TIMEOUT)
+            output = self._calculator_command("install", device, check["os"], str(page),
+                                              "true" if replacement_needed else "false", retries, *map(str, files),
+                                              timeout=INSTALL_TIMEOUT, on_copy=record_copy)
             try:
                 record = self._check_record(output, count=2)
             except UserError:
@@ -724,10 +775,16 @@ class AppCore:
         with self._settings_lock:
             settings = self.app_settings()
             settings[key] = value
-            self.home.mkdir(parents=True, exist_ok=True)
-            temporary = self.app_settings_path.with_name("app.json.tmp")
-            temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
-            os.replace(temporary, self.app_settings_path)
+            self._write_app_settings(settings)
+
+    def _write_app_settings(self, settings: dict) -> None:
+        content = json.dumps(settings, indent=1, sort_keys=True)
+        if len(content) > MAX_SETTINGS_BYTES:
+            raise UserError("The app settings file is too large to save.")
+        self.home.mkdir(parents=True, exist_ok=True)
+        temporary = self.app_settings_path.with_name("app.json.tmp")
+        temporary.write_text(content, encoding="utf-8", newline="\n")
+        os.replace(temporary, self.app_settings_path)
 
     # ----- context packs ---------------------------------------------------------------
 

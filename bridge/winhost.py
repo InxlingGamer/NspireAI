@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 SERVER = "com.ti.eps.navnet.server.RemoteNavnetServer"
 STUDENT = "ti-nspire*student software.exe"
@@ -23,6 +24,10 @@ HELPER_MAIN = "NspireNavnetHelper"
 REMOTE_MAIN = "NspireRemoteControl"
 REMOTE_CLASSES = (REMOTE_MAIN + ".class", REMOTE_MAIN + "$Check.class", "CalculatorInstall.class",
                   "CalculatorInstall$FileAction.class")
+COPY_PENDING = b"COPY_PENDING "
+COPY_VERIFIED = b"COPY_VERIFIED "
+COPY_ACK = b"OK\n"
+REMOTE_POLL_SECONDS = 0.05
 
 
 def is_student(name: str) -> bool:
@@ -135,20 +140,52 @@ def helper_command(repo: Path = None, *, remote_args=None):
     return [str(java.resolve()), "-cp", str(build) + ";" + str(ti / "lib" / "*"), *args], ti / "lib"
 
 
-def run_remote(args, *, timeout):
+def _wait_remote_copy(process, output_path, command, timeout, on_copy):
+    deadline = time.monotonic() + timeout
+    partial = b""
+    with open(output_path, "rb") as reader:
+        while True:
+            exit_code = process.poll()
+            while chunk := reader.readline():
+                partial += chunk
+                if not partial.endswith(b"\n"):
+                    break
+                if partial.startswith((COPY_PENDING, COPY_VERIFIED)):
+                    event, digest, name = partial.split(b" ", 2)
+                    pending = event == COPY_PENDING.rstrip()
+                    on_copy(pending, json.loads(name), digest.decode("ascii"))
+                    if pending and exit_code is None:
+                        process.stdin.write(COPY_ACK)
+                        process.stdin.flush()
+                partial = b""
+            if exit_code is not None:
+                return exit_code
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(command, timeout)
+            time.sleep(min(remaining, REMOTE_POLL_SECONDS))
+
+
+def run_remote(args, *, timeout, on_copy=None):
     command, cwd = helper_command(remote_args=args)
     owner = ServerOwner()
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith(("OPENAI_", "NSPIREAI_", "CHATGPT_"))}
     # A detached TI server can outlive the CLI. Waiting on the Java process
     # avoids holding the timeout open on a pipe inherited by that server.
-    with tempfile.TemporaryFile() as output:
-        with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+    capture = (tempfile.NamedTemporaryFile(delete_on_close=False) if on_copy
+               else tempfile.TemporaryFile())
+    with capture as output:
+        stdin = subprocess.PIPE if on_copy else subprocess.DEVNULL
+        with subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin,
                               stdout=output, stderr=subprocess.DEVNULL,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             try:
-                exit_code = process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+                if on_copy:
+                    exit_code = _wait_remote_copy(process, output.name, command, timeout, on_copy)
+                else:
+                    exit_code = process.wait(timeout=timeout)
+            except BaseException:
                 process.kill()
                 process.wait()
                 raise

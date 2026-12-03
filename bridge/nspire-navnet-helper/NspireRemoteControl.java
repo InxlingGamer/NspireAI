@@ -9,9 +9,12 @@ import com.ti.et.navnetcommproxy.NavNetCommProxy;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -28,6 +31,10 @@ public final class NspireRemoteControl {
     private static final String NDLESS = "ndless";
     private static final String NSPIREAI_PAGE = "nspire_ai.tns";
     private static final String TNS = ".tns";
+    private static final String INSTALL_JOURNAL = "--retry:";
+    private static final String COPY_PENDING = "COPY_PENDING";
+    private static final String COPY_VERIFIED = "COPY_VERIFIED";
+    private static final String COPY_ACK = "OK";
     private static final int WAIT_MS = positiveEnv("NSPIRE_NODE_WAIT_MS", 30000);
     private static final int POLL_MS = 250;
     private static final int KEY_TIMEOUT_MS = positiveEnv("NSPIRE_KEY_TIMEOUT_MS", 10000);
@@ -189,8 +196,16 @@ public final class NspireRemoteControl {
         boolean replacePage = Boolean.parseBoolean(args[4]);
         if (!page.isFile() || !NSPIREAI_PAGE.equals(page.getName()))
             throw new IllegalArgumentException("install requires a bundled " + NSPIREAI_PAGE);
+        var pending = new HashMap<String, String>();
+        String retries = args[5].substring(INSTALL_JOURNAL.length());
+        if (!retries.isEmpty()) {
+            for (String retry : retries.split(":")) {
+                String[] fields = retry.split("=", 2);
+                pending.put(fields[1], fields[0]);
+            }
+        }
         List<File> files = new ArrayList<>();
-        for (int i = 5; i < args.length; i++) {
+        for (int i = 6; i < args.length; i++) {
             File source = new File(args[i]);
             if (!source.isFile() || !source.getName().endsWith(TNS))
                 throw new IllegalArgumentException("install requires bundled Ndless .tns files");
@@ -202,7 +217,9 @@ public final class NspireRemoteControl {
         if (before.files() == null)
             throw new IllegalStateException("Could not list the calculator files. Run Check calculator.");
         String bundledHash = CalculatorInstall.sha256(page.toPath());
-        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSha256(), bundledHash, replacePage);
+        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSha256(), bundledHash,
+                replacePage, pending.get(NSPIREAI_PAGE));
+        var journal = new BufferedReader(new InputStreamReader(System.in));
         CalculatorInstall.FileAction deleteFailedUpload = remote -> {
             verifyConnectedCalculator(proxy, expectedId);
             proxy.deleteFileFromNode(node, DOCUMENTS + remote);
@@ -212,15 +229,18 @@ public final class NspireRemoteControl {
         Set<String> existing = new LinkedHashSet<>(before.files());
         for (File source : files) {
             String name = source.getName();
-            if (!CalculatorInstall.needsNdlessFile(existing, name)) continue;
+            String journalName = NDLESS + "/" + name;
+            if (!CalculatorInstall.needsNdlessFile(existing, name, pending.containsKey(journalName))) continue;
+            String remoteName = existing.stream().filter(name::equalsIgnoreCase).findFirst().orElse(name);
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, source.getPath(), folderName + "/" + name, createNdless, deleteFailedUpload);
+            put(proxy, node, source.getPath(), folderName + "/" + remoteName, createNdless,
+                    deleteFailedUpload, journal, journalName);
             createNdless = false;
             existing.add(name);
         }
         if (copyPage) {
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, page.getPath(), before.pageName(), false, deleteFailedUpload);
+            put(proxy, node, page.getPath(), before.pageName(), false, deleteFailedUpload, journal, NSPIREAI_PAGE);
         }
         printCheck(check(proxy, node, expectedId, expectedOs));
     }
@@ -323,7 +343,8 @@ public final class NspireRemoteControl {
      * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
      * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
     private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
-                            boolean createNdless, CalculatorInstall.FileAction deleteFailedUpload) throws Exception {
+                            boolean createNdless, CalculatorInstall.FileAction deleteFailedUpload,
+                            BufferedReader journal, String journalName) throws Exception {
         File source = new File(local);
         if (!source.isFile() || !source.getName().endsWith(TNS)
                 || !remote.toLowerCase(java.util.Locale.ROOT).endsWith(TNS))
@@ -337,15 +358,26 @@ public final class NspireRemoteControl {
                 throw new IllegalArgumentException("--create-ndless requires an ndless destination first");
             proxy.mkDir(node, DOCUMENTS + NDLESS);
         }
+        if (journal != null) {
+            System.out.println(COPY_PENDING + " " + want + " " + jsonValue(journalName));
+            System.out.flush();
+            if (!COPY_ACK.equals(journal.readLine()))
+                throw new IllegalStateException("The desktop did not record the pending calculator copy.");
+        }
         proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
         CalculatorInstall.verifyUpload(remote, want, back -> proxy.receiveFileFromNode(node, remote, back),
                 deleteFailedUpload);
-        System.out.println("PUT " + remote + " bytes=" + size + " sha256=" + want + " verified");
+        if (journal != null) {
+            System.out.println(COPY_VERIFIED + " " + want + " " + jsonValue(journalName));
+            System.out.flush();
+        } else {
+            System.out.println("PUT " + remote + " bytes=" + size + " sha256=" + want + " verified");
+        }
     }
 
     private static void usage() {
         System.err.println("usage: NspireRemoteControl info|check|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put [--create-ndless] <local.tns> <remote.tns> [...]");
-        System.err.println("install: install <expected-id> <expected-os> <nspire_ai.tns> <replace-page:true|false> <ndless.tns> [...]");
+        System.err.println("install: install <expected-id> <expected-os> <nspire_ai.tns> <replace-page:true|false> --retry:[<sha256>=<remote>[:...]] <ndless.tns> [...]");
         System.err.println("key names use TI tokens such as ~home~, ~menu~, ~down~, ~enter~");
         System.err.println("diagnostics: download <remote> <absolute-new-local-path>|verify-program <local.tns>|delete-legacy <approved-path>...|remove-failed-program");
     }
@@ -366,8 +398,9 @@ public final class NspireRemoteControl {
                 printCheck(check(proxy, node, null, null));
                 return;
             }
-            if (command.equals("install") && args.length >= 6
-                    && (args[4].equals("true") || args[4].equals("false"))) {
+            if (command.equals("install") && args.length >= 7
+                    && (args[4].equals("true") || args[4].equals("false"))
+                    && args[5].startsWith(INSTALL_JOURNAL)) {
                 install(proxy, node, args);
                 return;
             }
@@ -376,7 +409,7 @@ public final class NspireRemoteControl {
                 int first = createNdless ? 2 : 1;
                 if (args.length > first && (args.length - first) % 2 == 0) {
                     for (int i = first; i < args.length; i += 2) {
-                        put(proxy, node, args[i], args[i + 1], createNdless && i == first, null);
+                        put(proxy, node, args[i], args[i + 1], createNdless && i == first, null, null, null);
                     }
                     return;
                 }

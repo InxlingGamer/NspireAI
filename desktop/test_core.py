@@ -271,7 +271,8 @@ class CalculatorSetupTests(Base):
                 self.assertEqual(result["verdict"], expected)
                 self.assertIn(phrase, result["message"])
 
-    def test_check_persists_summary_and_logs_raw_record(self):
+    def test_check_persists_summary_and_logs_only_bundled_presence(self):
+        self.stage_calculator_files()
         record = self.record(name='Test "calc" ✓', ndlessFiles=None)
         self.core.remote = mock.Mock(return_value="Java output\nCHECK " + json.dumps(record) + "\n")
         result = self.core.check_calculator()
@@ -283,10 +284,16 @@ class CalculatorSetupTests(Base):
         self.assertEqual(result["id"], record["id"])
         self.assertEqual(result["pageSha256"], self.PAGE_HASH)
         self.assertNotIn("hardwareVersion", result)
-        logged = json.loads(self.core.log_lines()[-1][6:])
-        self.assertNotIn("id", logged)
-        self.assertEqual(logged, {key: value for key, value in record.items() if key != "id"})
         self.core.remote.assert_called_once_with(("check",), timeout=60)
+
+        unrelated = "Private notes.tns"
+        record["ndlessFiles"] = [self.INSTALLER_NAME.upper(), unrelated]
+        self.core.remote.return_value = "CHECK " + json.dumps(record)
+        self.core.check_calculator()
+        line = self.core.log_lines()[-1]
+        self.assertNotIn(unrelated, line)
+        self.assertEqual(json.loads(line[6:]), {"page": True, "ndless": {
+            "ndless.cfg.tns": False, self.INSTALLER_NAME: True, core.NDLESS_RESOURCES: False}})
 
     def test_check_and_install_guard_active_bridge_student_and_lock(self):
         self.core.remote = mock.Mock()
@@ -347,12 +354,63 @@ class CalculatorSetupTests(Base):
         self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(self.record())}")
         result = self.core.install_calculator(mock.Mock())
         self.core.remote.assert_called_once_with(
-            ("install", before["id"], before["os"], str(self.page), "false", str(self.ndless / "ndless.cfg.tns"),
+            ("install", before["id"], before["os"], str(self.page), "false", core.INSTALL_JOURNAL,
+             str(self.ndless / "ndless.cfg.tns"),
              str(self.ndless / self.INSTALLER_NAME),
-             str(self.ndless / core.NDLESS_RESOURCES)), timeout=core.INSTALL_TIMEOUT)
+             str(self.ndless / core.NDLESS_RESOURCES)), timeout=core.INSTALL_TIMEOUT, on_copy=mock.ANY)
         self.assertEqual(result, self.core.last_calculator_check())
         self.assertEqual(result["ndlessFiles"], self.record()["ndlessFiles"])
         self.assertTrue(result["page"])
+
+    def test_interrupted_install_retries_the_pending_copy_even_if_present(self):
+        self.stage_calculator_files()
+        device = self.record()["id"]
+        other_device = "serial:other"
+        first = "ndless/ndless.cfg.tns"
+        interrupted = f"ndless/{self.INSTALLER_NAME}"
+        other = f"ndless/{core.NDLESS_RESOURCES}"
+        for stopped in (interrupted, core.PAGE_NAME):
+            self.core.set_app_setting(core.PENDING_COPIES_SETTING, {other_device: {other: self.PAGE_HASH}})
+            self.save_check(page=False, ndlessFiles=[])
+            remote = {}
+
+            def fake_runner(args, *, timeout, on_copy):
+                eligible = (first, interrupted) if stopped == interrupted else (stopped,)
+                retries = args[5].removeprefix(core.INSTALL_JOURNAL)
+                self.assertEqual(retries, f"{self.PAGE_HASH}={stopped}" if remote else "")
+                for target in eligible:
+                    if target in remote and target not in retries:
+                        continue
+                    on_copy(True, target, self.PAGE_HASH)
+                    stored = json.loads(self.core.app_settings_path.read_text())
+                    self.assertEqual(stored[core.PENDING_COPIES_SETTING][device], {target: self.PAGE_HASH})
+                    if target == stopped and target not in remote:
+                        remote[target] = b"partial"
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    remote[target] = self.PAGE_CONTENT
+                    on_copy(False, target, self.PAGE_HASH)
+                    self.assertNotIn(device, self.core.app_settings()[core.PENDING_COPIES_SETTING])
+                return f"CHECK {json.dumps(self.record())}\nCHECK {json.dumps(self.record())}"
+
+            with self.subTest(file=stopped):
+                self.core.remote = mock.Mock(side_effect=fake_runner)
+                with self.assertRaisesRegex(UserError, "did not answer in time"):
+                    self.core.install_calculator(mock.Mock())
+                self.assertEqual(remote[stopped], b"partial")
+                if stopped == core.PAGE_NAME:
+                    check = self.save_check(pageSha256=self.OLD_PAGE_HASH)
+                    self.assertFalse(self.core.confirm_page_replacement(check))
+                    self.core.set_app_setting(core.PENDING_COPIES_SETTING,
+                                              {device: {stopped: self.OLD_PAGE_HASH},
+                                               other_device: {other: self.PAGE_HASH}})
+                    self.assertTrue(self.core.confirm_page_replacement(check))
+                    self.core.set_app_setting(core.PENDING_COPIES_SETTING,
+                                              {device: {stopped: self.PAGE_HASH},
+                                               other_device: {other: self.PAGE_HASH}})
+                self.core.install_calculator(mock.Mock())
+                self.assertEqual(remote[stopped], self.PAGE_CONTENT)
+                self.assertEqual(self.core.app_settings()[core.PENDING_COPIES_SETTING],
+                                 {other_device: {other: self.PAGE_HASH}})
 
     def test_install_refuses_unsupported_unknown_and_unchecked_devices(self):
         self.core.remote = mock.Mock()
@@ -390,7 +448,7 @@ class CalculatorSetupTests(Base):
                                              (True, self.PAGE_HASH, False), (False, None, False)):
             with self.subTest(page=page, page_hash=page_hash):
                 check = self.save_check(page=page, pageSha256=page_hash)
-                self.assertEqual(core.confirm_page_replacement(check), replacement)
+                self.assertEqual(self.core.confirm_page_replacement(check), replacement)
                 before = self.record(page=page, pageSha256=page_hash)
                 self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
                 if replacement:
@@ -408,7 +466,7 @@ class CalculatorSetupTests(Base):
         self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
         with self.assertRaisesRegex(UserError, "Could not confirm all the files"):
             self.core.install_calculator(mock.Mock())
-        self.assertTrue(core.confirm_page_replacement(self.core.last_calculator_check()))
+        self.assertTrue(self.core.confirm_page_replacement(self.core.last_calculator_check()))
 
     def test_usb_mutex_busy_blocks_check_and_install_across_profiles(self):
         self.core.remote = mock.Mock()

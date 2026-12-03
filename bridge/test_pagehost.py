@@ -646,6 +646,21 @@ class PageHostTests(unittest.TestCase):
         self.assertEqual(self.host.store.active().messages[-1]["content"],
                          "Echo (turn 1, think default): question")
 
+    def test_pack_with_exhausted_cache_budget_warns_and_sends_no_context(self):
+        from bridge import contextpacks, wordcomplete
+
+        self.pack(name="A", text="placeholder")
+        self.pack(text="placeholder")
+        self.host.store.create(pack="Physics")
+        with patch.object(contextpacks, "CONTEXT_CACHE_BUDGET_BYTES", 290), \
+                patch.object(wordcomplete, "extract_pages", return_value=["a" * 160]) as extract, \
+                patch.object(self.host, "send_info") as info:
+            self.host.on_request(1, b"question")
+        info.assert_called_once_with("Context pack Physics has no readable text; answering without it.", live=ANY)
+        self.assertEqual(self.host.store.active().messages[-1]["content"],
+                         "Echo (turn 1, think default): question")
+        extract.assert_called_once()
+
     def test_invalid_pack_index_and_removed_pack(self):
         path = self.pack()
         self.host.on_action(b"pack.list")

@@ -1,7 +1,6 @@
 """Cached context pack text sent with every question in a bound chat."""
 from __future__ import annotations
 
-import json
 import logging
 import math
 import os
@@ -13,21 +12,42 @@ from typing import Optional
 
 from . import wordcomplete
 from .localfiles import BAD_FILE_ERRORS, MAX_CACHE_BYTES, read_object, warn_bad_file
-from .wordcomplete import MAX_CONTEXT_FILE_BYTES
+from .wordcomplete import MAX_CONTEXT_FILE_BYTES, json_size
 
 log = logging.getLogger(__name__)
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 DEFAULT_MAX_CHARS = 240_000
 EXTRACTION_MULTIPLIER = 2
 CONTEXT_CACHE_BUDGET_BYTES = MAX_CACHE_BYTES - 1024
-MAX_JSON_BYTES_PER_CHAR = 6   # A JSON control-character escape is \u00XX.
-JSON_PAGE_OVERHEAD_BYTES = 3  # Quotes and a comma.
 CUT_NOTE = ("\n[The context pack material was cut here: the pack is larger than the "
             "NSPIREAI_PACK_MAX_CHARS limit.]")
 
 
-def _json_size(value) -> int:
-    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+def _fit_pages(pages: list[str], chars: int, space: int) -> tuple[list[str], bool]:
+    """Keep a page prefix within the character and serialized byte limits."""
+    kept = []
+    for page in pages:
+        prefix = page[:chars]
+        available = space - bool(kept)  # Comma after the previous page.
+        size = json_size(prefix)
+        if size > available:
+            low, high = 0, min(len(prefix), available)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if json_size(prefix[:mid]) <= available:
+                    low = mid
+                else:
+                    high = mid - 1
+            if low:
+                kept.append(prefix[:low])
+            return kept, True
+        if prefix or not page:
+            kept.append(prefix)
+        if len(prefix) < len(page):
+            return kept, True
+        space = available - size
+        chars -= len(prefix)
+    return kept, False
 
 
 @dataclass
@@ -113,7 +133,8 @@ class ContextPacks:
         if self._files is None:
             self._files, changed = self._read_cache()
         seen: dict[str, dict] = {}
-        cache_remaining = CONTEXT_CACHE_BUDGET_BYTES - _json_size({"version": CACHE_VERSION, "files": {}})
+        cache_remaining = min(CONTEXT_CACHE_BUDGET_BYTES, MAX_CACHE_BYTES)
+        cache_remaining -= json_size({"version": CACHE_VERSION, "files": {}})
         result = []
         try:
             root = self.context_dir.resolve()
@@ -156,26 +177,32 @@ class ContextPacks:
                     continue
                 target = resolved.relative_to(root).as_posix()
                 entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target, "pages": [],
-                         "cut": False, "budget": CONTEXT_CACHE_BUDGET_BYTES}
-                metadata_bytes = _json_size({key: entry}) - 1  # Include the separator between entries.
-                max_pages = wordcomplete.MAX_CONTEXT_PDF_PAGES if resolved.suffix.lower() == ".pdf" else 1
-                page_space = cache_remaining - metadata_bytes - max_pages * JSON_PAGE_OVERHEAD_BYTES
-                budget = min(remaining, page_space // MAX_JSON_BYTES_PER_CHAR)
+                         "cut": False, "budget": min(remaining, cache_remaining), "space": cache_remaining}
+                # Replace the outer braces with a comma when this is not the first file.
+                metadata_bytes = json_size({key: entry}) - 2 + bool(seen)
+                page_space = cache_remaining - metadata_bytes
+                budget = min(remaining, page_space - json_size(""))
                 if budget <= 0:
                     cut = True
                     break
                 cached = self._files.get(key)
                 pages = cached.get("pages") if isinstance(cached, dict) else None
+                max_pages = wordcomplete.MAX_CONTEXT_PDF_PAGES if resolved.suffix.lower() == ".pdf" else 1
                 valid = (isinstance(pages, list) and len(pages) <= max_pages
                          and all(isinstance(page, str) for page in pages)
                          and type(cached.get("budget")) is int
                          and type(cached.get("cut")) is bool)
+                try:
+                    page_bytes = json_size(pages) - 2 if valid else 0
+                except UnicodeEncodeError:
+                    valid = False
                 if cached is not None and not valid:
                     warn_bad_file(log, self.cache_path)
                 if (valid and cached.get("m") == stat.st_mtime_ns and cached.get("s") == stat.st_size
                         and cached.get("path") == target and sum(map(len, pages)) <= budget
-                        and (not cached["cut"] or cached["budget"] == budget)):
-                    entry.update(pages=pages, cut=cached["cut"], budget=budget)
+                        and (not cached["cut"] or (cached["budget"], cached.get("space")) == (budget, cache_remaining))
+                        and page_bytes <= page_space):
+                    was_cut = cached["cut"]
                 else:
                     try:
                         # Read one extra character to detect a cut.
@@ -183,25 +210,22 @@ class ContextPacks:
                     except Exception as exc:  # one damaged file must not hide the context pack
                         log.warning("cannot read context pack file %s (%s)", relative, type(exc).__name__)
                         pages = []
-                    over = sum(map(len, pages)) - budget
-                    if over > 0:
-                        pages[-1] = pages[-1][:-over]
-                        if not pages[-1]:
-                            pages.pop()
-                    entry.update(pages=pages, cut=over > 0, budget=budget)
+                    pages, was_cut = _fit_pages(pages, budget, page_space)
+                    page_bytes = json_size(pages) - 2
+                entry.update(cut=was_cut, budget=budget)
+                cache_remaining -= json_size({key: entry}) - 2 + bool(seen) + page_bytes
+                entry["pages"] = pages
                 changed |= entry != cached
                 seen[key] = entry
                 files.append(relative)
                 chars = sum(map(len, pages))
                 remaining -= chars
-                cache_remaining -= (metadata_bytes + JSON_PAGE_OVERHEAD_BYTES * len(pages)
-                                    + MAX_JSON_BYTES_PER_CHAR * chars)
                 cut |= entry["cut"]
             if not files and not cut:
                 continue
             chars = self.max_chars * EXTRACTION_MULTIPLIER - remaining
             result.append((Pack(folder.name, folder, files, min(chars, self.max_chars), cut or chars > self.max_chars), cut))
-        if changed or set(seen) != set(self._files):
+        if cache_remaining >= 0 and (changed or set(seen) != set(self._files)):
             try:
                 wordcomplete._write_json(self.cache_path, {"version": CACHE_VERSION, "files": seen})
             except OSError as exc:
@@ -216,28 +240,37 @@ class ContextPacks:
 
     def _format(self, name: str, files: list[str], entries: dict, cut: bool = False) -> str:
         sections = []
+        first_text_start = 0
         for relative in files:
             pages = entries[f"{name}/{relative}"]["pages"]
             body = []
+            pdf = Path(relative).suffix.lower() == ".pdf"
             for number, page in enumerate(pages, 1):
                 page = wordcomplete.clean_text(page)
                 page = "\n".join(line.rstrip() for line in page.splitlines()).strip("\n")
                 if page:
-                    if Path(relative).suffix.lower() == ".pdf":
+                    if pdf:
                         body.append(f"[p. {number}]")
                     body.append(page)
             if body:
                 header = Path(relative).with_suffix("").as_posix()
-                sections.append(f"=== {header} ===\n" + "\n".join(body))
+                title = f"=== {header} ===\n"
+                if not sections:
+                    first_text_start = len(title) + (len(body[0]) + 1 if pdf else 0)
+                sections.append(title + "\n".join(body))
+        if not sections:
+            return ""
         text = re.sub(r"\n{3,}", "\n\n", "\n\n".join(sections))
         truncated = len(text) > self.max_chars
         if truncated:
             size = len(text)
             end = text.rfind("\n", 0, self.max_chars)
-            text = text[:max(0, end)].rstrip() + CUT_NOTE
             if (name, size) not in self._warned:
                 log.warning("context pack %s has %d characters; cut to limit %d", name, size, self.max_chars)
                 self._warned.add((name, size))
+            if end <= first_text_start:
+                return ""
+            text = text[:end].rstrip() + CUT_NOTE
         elif cut:
             text += CUT_NOTE
         return text

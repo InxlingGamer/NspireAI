@@ -46,7 +46,7 @@ class ContextPackTests(unittest.TestCase):
         self.file("Pack/third.txt", "c" * 12)
         self.packs = ContextPacks(self.home, max_chars=10)
         with patch.object(wordcomplete, "extract_pages", wraps=wordcomplete.extract_pages) as extract:
-            self.assertIn(CUT_NOTE, self.packs.text("Pack"))
+            self.assertIsNone(self.packs.text("Pack"))
             self.packs.text("Pack")
         self.assertEqual([call.kwargs["max_chars"] for call in extract.call_args_list], [21, 9])
         entries = self.cache()["files"]
@@ -56,11 +56,11 @@ class ContextPackTests(unittest.TestCase):
     def test_total_cache_budget_marks_later_packs_and_formats_only_the_requested_pack(self):
         for folder in ("A", "B", "C"):
             self.file(f"{folder}/notes.txt")
-        budget_bytes = 560
+        budget_bytes = 460
         packs = ContextPacks(self.home, max_chars=200)
 
         def extract_file(path, max_chars):
-            text = "a" * 45 if path.parent.name == "A" else "\x01" * 200
+            text = "a" * 120 if path.parent.name == "A" else "Reference\n" + "\x01" * 200
             return [text[:max_chars]]
 
         with patch.object(contextpacks, "CONTEXT_CACHE_BUDGET_BYTES", budget_bytes), \
@@ -70,11 +70,14 @@ class ContextPackTests(unittest.TestCase):
             self.assertEqual([(pack.name, pack.truncated) for pack in packs.list()],
                              [("A", False), ("B", True), ("C", True)])
             format_text.assert_not_called()
-            self.assertTrue(packs.text("C").endswith(CUT_NOTE))
+            self.assertIsNone(packs.text("C"))
             format_text.assert_called_once()
             self.assertEqual(format_text.call_args.args[0], "C")
             self.assertEqual([call.args[0].parent.name for call in extract.call_args_list], ["A", "B"])
-            self.assertTrue(packs.text("B").endswith(CUT_NOTE))
+            self.assertIn("a" * 120, packs.text("A"))
+            text = packs.text("B")
+            self.assertIn("Reference", text)
+            self.assertTrue(text.endswith(CUT_NOTE))
             self.assertLessEqual(packs.cache_path.stat().st_size, budget_bytes)
             self.assertEqual(packs._files, self.cache()["files"])
             self.assertLess(sum(len(page) for entry in packs._files.values() for page in entry["pages"]), 245)

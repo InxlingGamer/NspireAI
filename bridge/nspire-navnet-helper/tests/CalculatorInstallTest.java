@@ -35,9 +35,10 @@ public final class CalculatorInstallTest {
 
     private static void copyOnlyMissingNdlessFiles() {
         var existing = Set.of("Ndless.CFG.tns", "ndless_resources.tns");
-        expect(!CalculatorInstall.needsNdlessFile(existing, "ndless.cfg.tns"));
-        expect(!CalculatorInstall.needsNdlessFile(existing, "ndless_resources.tns"));
-        expect(CalculatorInstall.needsNdlessFile(existing, "ndless_installer.tns"));
+        expect(!CalculatorInstall.needsNdlessFile(existing, "ndless.cfg.tns", false));
+        expect(!CalculatorInstall.needsNdlessFile(existing, "ndless_resources.tns", false));
+        expect(CalculatorInstall.needsNdlessFile(existing, "ndless_installer.tns", false));
+        expect(CalculatorInstall.needsNdlessFile(existing, "ndless.cfg.tns", true));
     }
 
     private static void compareDownloadedPageBeforeAllowingReplacement() throws Exception {
@@ -45,17 +46,20 @@ public final class CalculatorInstallTest {
         calculator.files.put(PAGE, "new");
         String bundled = CalculatorInstall.readbackHash(path -> calculator.download(PAGE, path));
         expect(bundled.equals("11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437"));
-        expect(!CalculatorInstall.needsPage(true, bundled, bundled, false));
-        expect(!CalculatorInstall.needsPage(true, bundled, bundled, true));
+        expect(!CalculatorInstall.needsPage(true, bundled, bundled, false, null));
+        expect(!CalculatorInstall.needsPage(true, bundled, bundled, true, null));
+        expect(CalculatorInstall.needsPage(true, bundled, bundled, false, bundled));
+        expect(CalculatorInstall.needsPage(true, "partial", bundled, false, bundled));
         calculator.files.put(PAGE, "old");  // Same size, different contents.
         String old = CalculatorInstall.readbackHash(path -> calculator.download(PAGE, path));
         for (String hash : new String[] {old, null}) {
-            refuses(CalculatorInstall.RECHECK_PAGE, () -> CalculatorInstall.needsPage(true, hash, bundled, false));
-            expect(CalculatorInstall.needsPage(true, hash, bundled, true));
+            refuses(CalculatorInstall.RECHECK_PAGE, () -> CalculatorInstall.needsPage(true, hash, bundled, false, null));
+            refuses(CalculatorInstall.RECHECK_PAGE, () -> CalculatorInstall.needsPage(true, hash, bundled, false, "old bundle"));
+            expect(CalculatorInstall.needsPage(true, hash, bundled, true, null));
         }
-        expect(CalculatorInstall.needsPage(false, null, bundled, false));
+        expect(CalculatorInstall.needsPage(false, null, bundled, false, null));
         refuses("Could not list the calculator files. Run Check calculator.",
-                () -> CalculatorInstall.needsPage(null, null, bundled, true));
+                () -> CalculatorInstall.needsPage(null, null, bundled, true, null));
     }
 
     private static void failedReadbackRemovesOnlyTheUploadAndRetryCopiesIt() throws Exception {
@@ -72,7 +76,7 @@ public final class CalculatorInstallTest {
             expect(error.getMessage().startsWith("readback mismatch for " + file));
         }
         expect(calculator.files.equals(Map.of(CONFIG, "user config")));
-        expect(CalculatorInstall.needsNdlessFile(Set.of("ndless.cfg.tns"), "ndless_installer.tns"));
+        expect(CalculatorInstall.needsNdlessFile(Set.of("ndless.cfg.tns"), "ndless_installer.tns", false));
         calculator.files.put(file, content);
         calculator.verify(file, bundled);
         expect(calculator.files.equals(Map.of(CONFIG, "user config", file, content)));

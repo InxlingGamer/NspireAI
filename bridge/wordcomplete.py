@@ -42,6 +42,7 @@ MAX_USER_WORDS = 20000
 CONTEXT_SUFFIXES = (".pdf", ".txt", ".md")
 CONTEXT_MIN_COUNT = 1   # every word of the context files is offered (user request)
 CACHE_VERSION = 4       # bounded PDF text for word counts
+COMPACT_JSON = {"ensure_ascii": False, "separators": (",", ":")}
 USER_MIN_COUNT = 2      # a word in no list (maybe a typo) must be sent twice first
 # Names often followed by a number (log2, qam16): no suggestions for exactly
 # these letters, so the digit after them is typed, not a pick.  (After a
@@ -188,12 +189,16 @@ def match_case(word: str, typed: str) -> str:
     return word
 
 
+def json_size(value) -> int:
+    return len(json.dumps(value, **COMPACT_JSON).encode("utf-8"))
+
+
 def _write_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, separators=(",", ":"))
+            json.dump(data, fh, **COMPACT_JSON)
         os.replace(temp, path)
     except BaseException:
         try:
@@ -215,6 +220,8 @@ class WordCompleter:
         self._base: dict[str, float] = dict(base_words) if base_words is not None else {}
         self._have_base = base_words is not None
         self._context: Counter = Counter()
+        self._context_overflow: Optional[tuple] = None
+        self._warned_context_limit = False
         self._user: Counter = Counter()
         self._score: dict[str, float] = {}
         self._sorted: list[str] = []
@@ -279,6 +286,7 @@ class WordCompleter:
         seen: dict[str, dict] = {}
         total: Counter = Counter()
         changed = False
+        remaining = MAX_CACHE_BYTES - json_size({"version": CACHE_VERSION, "files": {}})
         try:
             root = self.context_dir.resolve()
         except (OSError, RuntimeError):
@@ -293,22 +301,36 @@ class WordCompleter:
                 continue
             resolved, stat = checked
             target = resolved.relative_to(root).as_posix()
-            entry = files.get(key)
-            if not (isinstance(entry, dict) and entry.get("m") == stat.st_mtime_ns
-                    and entry.get("s") == stat.st_size and entry.get("path") == target
-                    and _valid_counts(entry.get("w"))):
-                if entry is not None and (not isinstance(entry, dict) or not _valid_counts(entry.get("w"))):
+            overflow = (key, stat.st_mtime_ns, stat.st_size, target, remaining)
+            if self._context_overflow == overflow:
+                break
+            cached = files.get(key)
+            counts = cached.get("w") if isinstance(cached, dict) else None
+            valid = _valid_counts(counts)
+            if not (valid and cached.get("m") == stat.st_mtime_ns
+                    and cached.get("s") == stat.st_size and cached.get("path") == target):
+                if cached is not None and not valid:
                     warn_bad_file(log, self.cache_path)
                 try:
-                    counts = Counter(_words_in(extract_text(resolved)))
+                    counts = dict(Counter(_words_in(extract_text(resolved))))
                 except Exception as exc:  # a damaged file must not stop the rest
                     log.warning("cannot read context file %s (%s)", path.name, type(exc).__name__)
-                    counts = Counter()
-                entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target, "w": dict(counts)}
-                changed = True
+                    counts = {}
+            entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target, "w": counts}
+            changed |= entry != cached
+            size = json_size({key: entry}) - 2 + bool(seen)  # Replace braces with a comma between entries.
+            if size > remaining:
+                self._context_overflow = overflow
+                if not self._warned_context_limit:
+                    log.warning("Context word cache reached its size limit. Skipping remaining files.")
+                    self._warned_context_limit = True
+                break
+            remaining -= size
             seen[key] = entry
             total.update(entry["w"])
-        if changed or set(seen) != set(files):
+        else:
+            self._context_overflow = None
+        if remaining >= 0 and (changed or set(seen) != set(files)):
             try:
                 _write_json(self.cache_path, {"version": CACHE_VERSION, "files": seen})
             except OSError as exc:

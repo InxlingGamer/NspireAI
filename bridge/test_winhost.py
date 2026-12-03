@@ -160,6 +160,39 @@ class WindowsHostTests(unittest.TestCase):
                 winhost.run_remote(("check",), timeout=60)
         self.assertEqual(error.exception.output, refusal.decode("ascii"))
 
+    def test_remote_acknowledges_pending_copy_after_callback_and_drains_readback(self):
+        command = ["java", "NspireRemoteControl", "install"]
+        name = "ndless/test file.tns"
+        digest = "a" * 64
+        fields = f'{digest} "{name}"\r\n'.encode("ascii")
+        process = Mock(pid=77)
+        process.poll.return_value = None
+        notified = Mock()
+
+        def launch(*args, stdout, **kwargs):
+            stdout.write(winhost.COPY_PENDING + fields)
+            stdout.flush()
+
+            def acknowledge(data):
+                notified.assert_called_once_with(True, name, digest)
+                self.assertEqual(data, winhost.COPY_ACK)
+                stdout.write(winhost.COPY_VERIFIED + fields)
+                stdout.flush()
+                process.poll.return_value = 0
+
+            process.stdin.write.side_effect = acknowledge
+            manager = Mock()
+            manager.__enter__ = Mock(return_value=process)
+            manager.__exit__ = Mock(return_value=False)
+            return manager
+
+        with patch.object(winhost, "helper_command", return_value=(command, self.ti / "lib")), \
+                patch.object(winhost, "ServerOwner"), \
+                patch.object(winhost.subprocess, "Popen", side_effect=launch):
+            winhost.run_remote(("install",), timeout=2, on_copy=notified)
+        self.assertEqual(notified.call_args_list, [unittest.mock.call(True, name, digest),
+                                                   unittest.mock.call(False, name, digest)])
+
     def test_missing_and_stale_classes(self):
         source = self.helper_tree()
         with patch.object(winhost, 'locate_javac', return_value=None):

@@ -126,6 +126,26 @@ class CompleterTests(unittest.TestCase):
         found = self.completer()
         self.assertEqual(found.candidates("cac", 1), ["cached"])
 
+    def test_context_word_cache_stops_at_aggregate_read_limit(self):
+        from bridge import wordcomplete
+
+        pack = self.home / "context"
+        pack.mkdir()
+        for name in ("a.txt", "b.txt", "c.txt", "d.txt"):
+            (pack / name).write_text("placeholder", encoding="utf-8")
+        engine = WordCompleter(self.home, base_words=BASE)
+        limit = 190
+        with patch.object(wordcomplete, "MAX_CACHE_BYTES", limit), \
+                patch.object(wordcomplete, "extract_text", side_effect=["alpha alpha", "beta", "gamma"]) as extract, \
+                self.assertLogs("bridge.wordcomplete", level="WARNING") as logs:
+            for _ in range(2):
+                self.assertEqual(engine.scan_context(), {"alpha": 2, "beta": 1})
+            self.assertEqual(wordcomplete.read_object(engine.cache_path, limit)["files"].keys(), {"a.txt", "b.txt"})
+        self.assertEqual([call.args[0].name for call in extract.call_args_list], ["a.txt", "b.txt", "c.txt"])
+        self.assertLessEqual(engine.cache_path.stat().st_size, limit)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("reached its size limit", logs.output[0])
+
     def test_refresh_picks_up_new_files(self):
         found = self.completer()
         self.assertEqual(found.candidates("of"), [])
