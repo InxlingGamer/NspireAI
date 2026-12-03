@@ -653,9 +653,9 @@ class PageHost:
                     self.send_state()
                     self.send_history()
                 elif name == "session.delete" and arg.isdigit():
-                    before = self.store.active().id
-                    self.store.delete(int(arg))
-                    if self.store.active().id != before:
+                    before = self.store.active()
+                    after = self.store.delete(int(arg))
+                    if (after.id, after.created) != (before.id, before.created):
                         self.send_state()
                         self.send_history()
                     self.send_sessions_screen(0)

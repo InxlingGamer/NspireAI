@@ -31,6 +31,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = ROOT / "app-build"
+BUILD_LOCK_NAME = "build.lock"
 SCRIPTS = ["scripts/win/run_bridge.py", "scripts/probe-nspire-usb.py", "scripts/chatgpt.py",
            "scripts/pagectl.py", "scripts/contextpacks.py"]
 HELPER_CLASSES = ("NspireNavnetHelper.class", "NspireNavnetHelper$1.class",
@@ -320,6 +321,19 @@ def main():
     parser.add_argument("--allow-unpublished-tag", action="store_true",
                         help="allow a local release ZIP before the matching public tag exists")
     args = parser.parse_args()
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from bridge.hostlock import InstanceLock
+
+    try:
+        lock = InstanceLock(WORK / BUILD_LOCK_NAME)
+    except BlockingIOError:
+        raise SystemExit("Another NspireAI app build is already running.") from None
+    with lock:
+        build_app(args)
+
+
+def build_app(args):
     check_lock_versions(dev=args.dev)
 
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
@@ -342,7 +356,6 @@ def main():
     page = ROOT / "src" / "page" / "nspire_ai.tns"
     stage = WORK / "stage"
     if not args.dev:
-        WORK.mkdir(exist_ok=True)
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir()
         page = stage_release_page(page, stage)
@@ -355,7 +368,6 @@ def main():
         subprocess.run([sys.executable, str(icon / "make-icon.py")], check=True)
 
     if args.dev:
-        WORK.mkdir(exist_ok=True)
         shutil.rmtree(stage, ignore_errors=True)
         stage.mkdir()
     else:

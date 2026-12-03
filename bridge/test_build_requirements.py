@@ -46,10 +46,18 @@ class BuildRequirementsTests(unittest.TestCase):
         files = {original: b"verified page", stamp: b"verified stamp"}
         checked = []
         archived = {}
+        lock = mock.MagicMock()
 
         def copy(source, destination):
             if source in files:
+                lock.__enter__.assert_called_once_with()
+                lock.__exit__.assert_not_called()
                 files[destination] = files[source]
+
+        def write(path, name):
+            lock.__enter__.assert_called_once_with()
+            lock.__exit__.assert_not_called()
+            archived[name] = files.get(path)
 
         def run(command, **kwargs):
             if Path(command[1]).name == "page-stamp.py":
@@ -63,6 +71,7 @@ class BuildRequirementsTests(unittest.TestCase):
             return mock.Mock(returncode=0, stdout=b"existing-tag")
 
         with mock.patch.object(sys, "argv", ["build-app.py"]), \
+                mock.patch("bridge.hostlock.InstanceLock", return_value=lock) as acquire, \
                 mock.patch.object(build, "git", side_effect=["head", ""]), \
                 mock.patch.object(build, "release_preflight"), \
                 mock.patch.object(build, "verify_public_tag", return_value=""), \
@@ -83,9 +92,11 @@ class BuildRequirementsTests(unittest.TestCase):
                 mock.patch.object(build.zipfile, "ZipFile") as zip_file, \
                 mock.patch("builtins.print"):
             archive = zip_file.return_value.__enter__.return_value
-            archive.write.side_effect = lambda path, name: archived.update({name: files.get(path)})
+            archive.write.side_effect = write
             archive.writestr.side_effect = archived.__setitem__
             build.main()
+        acquire.assert_called_once_with(build.WORK / build.BUILD_LOCK_NAME)
+        lock.__exit__.assert_called_once_with(None, None, None)
         source_copies = [call.args for call in copyfile.call_args_list if call.args[0] in (original, stamp)]
         self.assertEqual(source_copies, [(original, staged), (stamp, staged.with_suffix(".tns.stamp"))])
         self.assertEqual(checked, [b"verified page"])
@@ -95,6 +106,17 @@ class BuildRequirementsTests(unittest.TestCase):
         page_sha = hashlib.sha256(page_bytes).hexdigest()
         self.assertEqual(archived[top + "calculator/nspire_ai.tns.sha256"], f"{page_sha}  nspire_ai.tns\n")
         self.assertEqual(json.loads(archived[top + "VERSION.txt"])["page_sha256"], page_sha)
+
+    def test_second_build_fails_before_any_shared_work(self):
+        build = self.load_build_script("build-app")
+        with mock.patch("bridge.hostlock.InstanceLock", side_effect=BlockingIOError) as acquire, \
+                mock.patch.object(build, "build_app") as run:
+            for args in ([], ["--dev"]):
+                with self.subTest(args=args), mock.patch.object(sys, "argv", ["build-app.py", *args]):
+                    with self.assertRaisesRegex(SystemExit, "Another NspireAI app build is already running"):
+                        build.main()
+        self.assertEqual(acquire.call_args_list, [mock.call(build.WORK / build.BUILD_LOCK_NAME)] * 2)
+        run.assert_not_called()
 
     def test_page_stamp_detects_changed_source_or_binary(self):
         stamp = self.load_build_script("page-stamp")
@@ -144,6 +166,7 @@ class BuildRequirementsTests(unittest.TestCase):
         staged_input = mock.Mock()
         staged_input.stat.return_value.st_mtime = 1
         with mock.patch.object(sys, "argv", ["build-app.py", "--dev"]), \
+                mock.patch("bridge.hostlock.InstanceLock"), \
                 mock.patch.object(Path, "read_text", return_value="2.1"), \
                 mock.patch.object(build, "git", side_effect=["head", "dirty"]), \
                 mock.patch.object(build, "check_lock_versions"), \

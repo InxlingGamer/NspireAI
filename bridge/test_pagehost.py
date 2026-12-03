@@ -502,6 +502,20 @@ class PageHostTests(unittest.TestCase):
         self.host.on_action(f"session.delete {active}".encode())
         self.assertNotEqual(self.host.store.active().id, active)
 
+    def test_deleting_the_only_chat_refreshes_state_and_clears_history(self):
+        self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
+        before = self.host.store.active()
+        self.host.store.append(before.id, "user", "Old chat")
+        self.sent.clear()
+
+        self.host.on_action(f"session.delete {before.id}".encode())
+
+        after = self.host.store.active()
+        self.assertEqual(after.id, before.id)
+        self.assertNotEqual(after.created, before.created)
+        self.assertEqual(after.messages, [])
+        self.assertEqual(self.opcodes(), [OP_STATE, OP_CLEAR, OP_SCREEN])
+
     def test_unknown_action_does_not_raise(self):
         self.host.on_action(b"no.such.action 1")
 

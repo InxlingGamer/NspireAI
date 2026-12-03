@@ -77,6 +77,35 @@ class SessionStoreTests(StoreTestCase):
             self.assertEqual(store.list()[0].title, "Changed externally")
             self.assertEqual(reads(open_file), [f"{edited.id}.json"])
 
+    def test_summaries_retry_read_errors_and_keep_only_bounded_metadata(self):
+        initial = self.store.create()
+        path = self.session_file(initial.id)
+        raw = initial.to_json()
+        caps = {"title": sessions.MAX_SUMMARY_TITLE_CHARS, "pack": sessions.MAX_SUMMARY_PACK_CHARS,
+                "created": sessions.MAX_SUMMARY_TIMESTAMP_CHARS, "updated": sessions.MAX_SUMMARY_TIMESTAMP_CHARS}
+        raw.update({key: key[0] * (limit + 1) for key, limit in caps.items()})
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        store = SessionStore(self.home)
+        read_object = sessions.read_object
+        attempts = 0
+
+        def try_read(file, limit):
+            nonlocal attempts
+            if file == path:
+                attempts += 1
+                if attempts == 1:
+                    raise PermissionError("sharing violation")
+            return read_object(file, limit)
+
+        with mock.patch.object(sessions, "read_object", side_effect=try_read):
+            self.assertEqual(store.list(), [])
+            summary, = store.list()
+            self.assertEqual(store.list(), [summary])
+            self.assertEqual(attempts, 2)
+        for key, limit in caps.items():
+            self.assertEqual(getattr(summary, key), raw[key][:limit])
+            self.assertEqual(getattr(store.get(initial.id), key), raw[key])
+
     def test_oversized_chats_stay_listed_reserved_and_untouched(self):
         original = self.store.create("Existing chat")
         path = self.session_file(original.id)
@@ -340,6 +369,30 @@ class SessionStoreTests(StoreTestCase):
         self.assertEqual([m["content"] for m in self.store.get(session.id).messages], ["kept"])
         leftovers = [p.name for p in (self.home / "sessions").iterdir() if p.name.endswith(".tmp")]
         self.assertEqual(leftovers, [])
+
+    def test_append_stays_saved_if_index_write_fails_and_next_write_repairs_it(self):
+        first = self.store.create()
+        second = self.store.create()
+        real_replace = os.replace
+
+        def replace(source, target):
+            if target == self.store.index_path:
+                raise PermissionError("index is busy")
+            real_replace(source, target)
+
+        with mock.patch.object(sessions.os, "replace", side_effect=replace), \
+                mock.patch.object(sessions.log, "warning") as warning:
+            saved = self.store.append(first.id, "assistant", "saved answer")
+        warning.assert_called_once()
+        self.assertIn("could not update chat index", warning.call_args.args[0])
+        self.assertEqual(saved.messages[-1]["content"], "saved answer")
+        self.assertEqual(self.store.get(first.id).messages, saved.messages)
+        self.assertEqual(json.loads(self.store.index_path.read_bytes())["order"], [second.id, first.id])
+
+        self.store.select(second.id)
+        repaired = json.loads(self.store.index_path.read_bytes())
+        self.assertEqual(repaired["active"], second.id)
+        self.assertEqual(repaired["order"], [first.id, second.id])
 
     def test_corrupted_session_file_is_skipped(self):
         first = self.store.create()

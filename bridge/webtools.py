@@ -99,6 +99,8 @@ TRUNCATED_MARK = "\n[truncated]"
 
 PROVIDER_ORDER = ("ddgs", "duckduckgo", "bing")
 DDGS_WORKER_FLAG = "--ddgs-worker"
+MAX_DDGS_OUTPUT_BYTES = 256 * 1024
+MAX_DDGS_PIPE_WORKERS = 4
 DEFAULT_PORTS = {"http": 80, "https": 443}
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 HTML_TYPES = ("text/html", "application/xhtml+xml")
@@ -108,7 +110,8 @@ ALLOWED_CONTENT_TYPES = HTML_TYPES + PLAIN_TYPES + XML_TYPES
 
 ERROR_NOT_ALLOWED = "error: this URL was not in the search results"
 ERROR_BUDGET = "error: tool budget used up, answer with what you have"
-ERROR_WEB_OFF = "error: web access is off"
+WEB_OFF = "web access is off"
+ERROR_WEB_OFF = "error: " + WEB_OFF
 
 TOOL_SPECS: list[dict] = [
     {
@@ -1175,6 +1178,7 @@ def search_ddgs(query: str, max_results: int, timeout: float) -> list[SearchResu
 _ddgs_children: set[subprocess.Popen] = set()
 _ddgs_lock = threading.Lock()
 _ddgs_stopping = False
+_DDGS_PIPE_SLOTS = threading.BoundedSemaphore(MAX_DDGS_PIPE_WORKERS)
 
 
 @atexit.register
@@ -1199,22 +1203,30 @@ def _search_ddgs_isolated(query: str, max_results: int, timeout: float) -> list[
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         _ddgs_children.add(child)
+
+    def exchange():
+        with child.stdin:
+            child.stdin.write(json.dumps([query, max_results, timeout]).encode("ascii"))
+        return child.stdout.read(MAX_DDGS_OUTPUT_BYTES + 1)
+
     try:
         with child:
             try:
-                output, _ = child.communicate(json.dumps([query, max_results, timeout]).encode("ascii"),
-                                              timeout=timeout)
+                deadline = time.monotonic() + timeout
+                output = run_with_timeout(exchange, timeout, _DDGS_PIPE_SLOTS, "ddgs-pipe")
+                if len(output) > MAX_DDGS_OUTPUT_BYTES or child.wait(timeout=remaining(deadline)):
+                    raise WebError("the ddgs worker failed")
             finally:
                 if child.poll() is None:
                     child.kill()
-        if child.returncode:
-            raise WebError("the ddgs worker failed")
         result = json.loads(output)
         if "error" in result:
             raise WebError(result["error"])
         return [SearchResult(**entry) for entry in result["results"]]
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         raise WebError("ddgs search timed out") from None
+    except OSError:
+        raise WebError("the ddgs worker failed") from None
     finally:
         with _ddgs_lock:
             _ddgs_children.discard(child)
@@ -1223,11 +1235,12 @@ def _search_ddgs_isolated(query: str, max_results: int, timeout: float) -> list[
 def ddgs_worker() -> int:
     """Read one search request from a private pipe and write its result."""
     try:
-        results = search_ddgs(*json.loads(sys.stdin.buffer.readline()))
+        query, max_results, timeout = json.loads(sys.stdin.buffer.readline())
+        results = clean_results(search_ddgs(query, max_results, timeout), max_results, fallback_title=False)
         result = {"results": [asdict(entry) for entry in results]}
     except Exception as exc:
         result = {"error": _short_error(exc)}
-    sys.stdout.buffer.write(json.dumps(result).encode("ascii"))
+    sys.stdout.buffer.write(json.dumps(result, ensure_ascii=False).encode("utf-8", "backslashreplace"))
     return 0
 
 
@@ -1298,11 +1311,11 @@ PROVIDERS: dict[str, Callable[[str, int, float], list[SearchResult]]] = {
 }
 
 
-def clean_results(results: object, max_results: int) -> list[SearchResult]:
+def clean_results(results: object, max_results: int, *, fallback_title: bool = True) -> list[SearchResult]:
     """http(s) results only, without duplicates, at most ``max_results``, with short texts."""
     cleaned: list[SearchResult] = []
     seen: set = set()
-    if not isinstance(results, (list, tuple)):
+    if max_results <= 0 or not isinstance(results, (list, tuple)):
         return cleaned
     for entry in results:
         if isinstance(entry, dict):
@@ -1327,7 +1340,7 @@ def clean_results(results: object, max_results: int) -> list[SearchResult]:
             continue
         seen.add(key)
         cleaned.append(SearchResult(
-            title=_clip(_one_line(title or ""), TITLE_CHARS) or url,
+            title=_clip(_one_line(title or ""), TITLE_CHARS) or (url if fallback_title else ""),
             url=url,
             snippet=_clip(_one_line(snippet or ""), SNIPPET_CHARS),
         ))
@@ -1339,6 +1352,11 @@ def clean_results(results: object, max_results: int) -> list[SearchResult]:
 # --------------------------------------------------------------------------
 # The tools
 # --------------------------------------------------------------------------
+
+def _require_permission(permitted: Optional[Callable[[], bool]]) -> None:
+    if permitted is not None and not permitted():
+        raise WebError(WEB_OFF)
+
 
 class WebTools:
     """Search and page reading with the limits described in the module documentation."""
@@ -1382,12 +1400,13 @@ class WebTools:
 
     # -- search ------------------------------------------------------------
 
-    def search(self, query: str) -> list[SearchResult]:
+    def search(self, query: str, *, permitted: Optional[Callable[[], bool]] = None) -> list[SearchResult]:
         """Results for ``query``; raises ``WebError`` when no provider could be asked."""
         query = _clip(_one_line(query), MAX_QUERY_CHARS)
         if not query:
             raise WebError("the search query is empty")
         if self._searcher is not None:
+            _require_permission(permitted)
             try:
                 found = self._searcher(query, self.max_results)
             except WebError:
@@ -1396,14 +1415,15 @@ class WebTools:
                 raise WebError(f"search failed: {_short_error(exc)}") from exc
             self.last_provider = "custom"
             return clean_results(found, self.max_results)
-        return self._search_chain(query)
+        return self._search_chain(query, permitted)
 
-    def _search_chain(self, query: str) -> list[SearchResult]:
+    def _search_chain(self, query: str, permitted: Optional[Callable[[], bool]]) -> list[SearchResult]:
         names = PROVIDER_ORDER if self.provider == "auto" else (self.provider,)
         problems: list[str] = []
         failed = False
         self.last_provider = None
         for name in names:
+            _require_permission(permitted)
             try:
                 found = clean_results(PROVIDERS[name](query, self.max_results, self.timeout), self.max_results)
             except Exception as exc:
@@ -1431,10 +1451,11 @@ class WebTools:
         """
         return self._fetch(url)[1]
 
-    def _fetch(self, url: str) -> tuple[str, str]:
+    def _fetch(self, url: str, *, permitted: Optional[Callable[[], bool]] = None) -> tuple[str, str]:
         current = str(url)
         deadline = self._clock() + self.timeout
         for _hop in range(MAX_REDIRECTS + 1):
+            _require_permission(permitted)
             target = parse_public_url(current)
             status, headers, body = self._open(target, deadline)
             if status in REDIRECT_STATUSES:
@@ -1713,7 +1734,7 @@ class WebSession:
             if not isinstance(query, str) or not query.strip():
                 raise WebError('web_search needs a "query" text')
             query = _clip(_one_line(query), MAX_QUERY_CHARS)
-            results = self.tools.search(query)
+            results = self.tools.search(query, permitted=self._permitted)
             for result in results:
                 self.allow(result.url)
             return format_results(query, results)
@@ -1723,7 +1744,7 @@ class WebSession:
         url = url.strip()
         if not self.is_allowed(url):
             return ERROR_NOT_ALLOWED
-        final_url, text = self.tools._fetch(url)
+        final_url, text = self.tools._fetch(url, permitted=self._permitted)
         return format_page(final_url, text)
 
     def describe(self, name: str, arguments: str) -> str:

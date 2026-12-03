@@ -114,8 +114,8 @@ class Controller(QObject):
             self._result.emit(finish)
         threading.Thread(target=target, daemon=True).start()
 
-    def _set(self, **changes):
-        if any(self._state.get(k) != v for k, v in changes.items()):
+    def _set(self, *, force=False, **changes):
+        if force or any(self._state.get(k) != v for k, v in changes.items()):
             self._state.update(changes)
             self.stateChanged.emit()
 
@@ -187,7 +187,7 @@ class Controller(QObject):
                 self.loadModels()
         self._run(self.core.chat_status, done)
 
-    def _read_settings(self):
+    def _read_settings(self, *, force=False):
         env = self.core.env_values()
         try:
             from bridge.winhost import locate_ti_home
@@ -195,7 +195,8 @@ class Controller(QObject):
             ti = (True, "")
         except Exception as exc:
             ti = (False, str(exc))
-        self._set(model=env.get("CHATGPT_MODEL", ""), reasoning=env.get("CHATGPT_REASONING", "high").lower(),
+        self._set(force=force, model=env.get("CHATGPT_MODEL", ""),
+                  reasoning=env.get("CHATGPT_REASONING", "high").lower(),
                   keepAwake=env.get("NSPIREAI_KEEP_AWAKE", "display").lower(), web=self.core.web_enabled(),
                   extraPrompt=env.get("NSPIREAI_EXTRA_PROMPT", ""),
                   autoStart=self.core.app_settings().get("start_bridge_on_open") is True,
@@ -314,7 +315,8 @@ class Controller(QObject):
             self.core.set_web(enabled)
         except UserError as exc:
             self.notice.emit("warning", str(exc), "")
-        self._read_settings()
+        # Reevaluate the switch binding even if the saved value did not change.
+        self._read_settings(force=True)
 
     @Slot(bool)
     def setAutoStart(self, enabled):

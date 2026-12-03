@@ -104,6 +104,17 @@ class AuthTests(unittest.TestCase):
         for key in ("sk-" + "aB_9-" * 4, "sk-proj-" + "aB_9-" * 4):
             self.assertEqual(redact_text("before " + key + " after"), "before [api-key] after")
 
+    def test_email_redaction_scans_long_runs_without_at_signs(self):
+        from bridge.chatgpt_auth import redact_text
+
+        self.assertEqual(redact_text("Send to <alice+tag@dept.example.org> or bob@example.com."),
+                         "Send to <[email]> or [email].")
+        self.assertEqual(redact_text("a@b.c+tail@d.e name@localhost"), "[email][email] name@localhost")
+        text = "name." * 40_000
+        started = time.perf_counter()
+        self.assertEqual(redact_text(text), text)
+        self.assertLess(time.perf_counter() - started, 0.5)
+
     def test_error_log_omits_server_content(self):
         response = Reply(400, {"error": {"code": "failed", "message": "private question and answer"},
                                "input": "private context", "api_key": "sk-" + "x" * 20})

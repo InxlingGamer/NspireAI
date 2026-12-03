@@ -318,6 +318,27 @@ class ProviderChainTests(QuietTestCase):
         self.assertEqual([entry.url for entry in tools.search("x")], ["https://c.example/"])
         self.assertEqual(tools.last_provider, "bing")
 
+    def test_opt_out_stops_the_provider_chain(self):
+        for name, failure in (("ddgs", None), ("ddgs", OSError()), ("duckduckgo", None)):
+            with self.subTest(provider=name, failure=type(failure).__name__):
+                permitted = True
+
+                def opt_out(*_):
+                    nonlocal permitted
+                    permitted = False
+                    if failure is not None:
+                        raise failure
+                    return []
+
+                providers = {provider: mock.Mock(return_value=[]) for provider in webtools.PROVIDER_ORDER}
+                providers[name].side_effect = opt_out
+                with mock.patch.dict(webtools.PROVIDERS, providers):
+                    session = WebTools().session(permitted=lambda: permitted)
+                    self.assertEqual(session.call("web_search", '{"query":"words"}'), "error: web access is off")
+                providers[name].assert_called_once()
+                for provider in webtools.PROVIDER_ORDER[webtools.PROVIDER_ORDER.index(name) + 1:]:
+                    providers[provider].assert_not_called()
+
     def test_every_provider_failing_is_an_error(self):
         self.providers(
             ddgs=mock.Mock(side_effect=RuntimeError("first")),
@@ -393,18 +414,56 @@ class ProviderChainTests(QuietTestCase):
         with mock.patch.dict(sys.modules, {"ddgs": mock.Mock(DDGS=FakeDDGS)}):
             self.assertEqual(webtools.search_ddgs("words", 4, 2.5), [])
 
+    def test_ddgs_worker_caps_fields_and_result_count(self):
+        prefix = "https://example.org/"
+        url = prefix + "x" * (webtools.MAX_URL_CHARS - len(prefix))
+        found = [
+            result(url + "x", "Discard this URL", ""),
+            result(url, "t" * (webtools.TITLE_CHARS + 1), "s" * (webtools.SNIPPET_CHARS + 1)),
+            result(prefix, "Second result", ""),
+        ]
+        stdout = io.BytesIO()
+        with mock.patch.object(webtools, "search_ddgs", return_value=found) as search, \
+                mock.patch.object(sys, "stdin", mock.Mock(buffer=io.BytesIO(b'["words", 1, 2.5]'))), \
+                mock.patch.object(sys, "stdout", mock.Mock(buffer=stdout)):
+            self.assertEqual(webtools.ddgs_worker(), 0)
+        search.assert_called_once_with("words", 1, 2.5)
+        self.assertEqual(json.loads(stdout.getvalue()), {"results": [{
+            "title": "t" * (webtools.TITLE_CHARS - 3) + "...", "url": url,
+            "snippet": "s" * (webtools.SNIPPET_CHARS - 3) + "...",
+        }]})
+
+    def test_ddgs_parent_rejects_stdout_above_the_byte_cap(self):
+        reply = b'{"results":[]}'
+        for suffix in (b"", b" "):
+            with self.subTest(oversize=bool(suffix)):
+                child = mock.MagicMock()
+                child.stdout.read.side_effect = io.BytesIO(reply + suffix).read
+                child.poll.return_value = None if suffix else 0
+                child.wait.return_value = 0
+                with mock.patch.object(webtools.subprocess, "Popen", return_value=child), \
+                        mock.patch.object(webtools, "MAX_DDGS_OUTPUT_BYTES", len(reply)):
+                    if suffix:
+                        with self.assertRaisesRegex(WebError, "the ddgs worker failed"):
+                            webtools._search_ddgs_isolated("words", 4, 2.5)
+                        child.kill.assert_called_once_with()
+                        child.wait.assert_not_called()
+                    else:
+                        self.assertEqual(webtools._search_ddgs_isolated("words", 4, 2.5), [])
+                child.stdout.read.assert_called_once_with(len(reply) + 1)
+
     def test_shutdown_kills_a_blocked_ddgs_worker_without_waiting(self):
         entered, release = threading.Event(), threading.Event()
         child = mock.MagicMock(returncode=1)
         child.poll.return_value = 1
+        child.wait.return_value = 1
         errors = []
 
-        def communicate(payload, *, timeout):
-            self.assertEqual(json.loads(payload), ["words", 4, 2.5])
-            self.assertEqual(timeout, 2.5)
+        def read(size):
+            self.assertEqual(size, webtools.MAX_DDGS_OUTPUT_BYTES + 1)
             entered.set()
             release.wait()
-            return b"", None
+            return b""
 
         def search():
             try:
@@ -412,7 +471,7 @@ class ProviderChainTests(QuietTestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        child.communicate.side_effect = communicate
+        child.stdout.read.side_effect = read
         with mock.patch.object(webtools.subprocess, "Popen", return_value=child), \
                 mock.patch.object(webtools, "_ddgs_children", set()), \
                 mock.patch.object(webtools, "_ddgs_stopping", False):
@@ -725,6 +784,17 @@ class UrlRuleTests(QuietTestCase):
 
 
 class RedirectTests(QuietTestCase):
+    def test_opt_out_stops_before_the_next_redirect(self):
+        first = "https://first.example/"
+        second = "https://second.example/"
+        third = "https://third.example/"
+        web = FakeWeb({first: redirect(second), second: redirect(third)})
+        tools = web.tools()
+        session = tools.session(first, permitted=lambda: len(web.requests) < 2)
+        self.assertEqual(session.call("open_url", json.dumps({"url": first})), "error: web access is off")
+        self.assertEqual(web.requests, [(first, PUBLIC_IP), (second, PUBLIC_IP)])
+        self.assertEqual(web.lookups, [("first.example", 443), ("second.example", 443)])
+
     def test_a_redirect_is_followed_and_checked(self):
         web = FakeWeb({
             "http://example.com/": redirect("https://www.example.com/start", 301),

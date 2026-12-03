@@ -552,6 +552,28 @@ class SettingsTests(Base):
         self.assertEqual(json.loads((self.home / "settings.json").read_text()), {"web": False, "other": 1})
         self.assertFalse(self.core.web_enabled())
 
+    def test_web_write_failure_warns_and_refreshes_the_switch_from_disk(self):
+        from PySide6.QtCore import QCoreApplication
+        from desktop.ui import Controller
+
+        application = QCoreApplication.instance() or QCoreApplication([])
+        path = self.home / "settings.json"
+        path.write_text('{"web": true}', encoding="utf-8")
+        notices, switch_values = [], []
+        with mock.patch("bridge.winhost.locate_ti_home"):
+            controller = Controller(self.core)
+            controller.notice.connect(lambda *args: notices.append(args))
+            controller.stateChanged.connect(lambda: switch_values.append(controller.state["web"]))
+            with mock.patch.object(core.os, "replace", side_effect=PermissionError):
+                with self.assertRaisesRegex(UserError, "^Could not save the web setting$"):
+                    self.core.set_web(False)
+                controller.setWeb(False)
+        self.assertEqual(notices, [("warning", "Could not save the web setting", "")])
+        self.assertEqual(switch_values, [True])
+        self.assertTrue(json.loads(path.read_bytes())["web"])
+        controller.deleteLater()
+        application.processEvents()
+
     def test_app_settings(self):
         self.assertEqual(self.core.app_settings(), {})
         self.core.set_app_setting("start_bridge_on_open", True)

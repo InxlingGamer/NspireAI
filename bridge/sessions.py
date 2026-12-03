@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TITLE = "New chat"
 MAX_TITLE_CHARS = 24
+MAX_SUMMARY_TITLE_CHARS = 120
+MAX_SUMMARY_PACK_CHARS = 60
+MAX_SUMMARY_TIMESTAMP_CHARS = 40
 MAX_REQUEST_SESSION_BYTES = 32 * 1024 * 1024
 OVERSIZE_TITLE = "(too large to open)"
 ROLES = ("user", "assistant")
@@ -287,7 +290,7 @@ class SessionStore:
             session.messages.append({"role": role, "content": content, "think": think, "cmd": cmd})
             if session.auto_title:
                 session.title = self._auto_title(session)
-            return self._touch(session)
+            return self._touch(session, allow_index_failure=True)
 
     def clear(self, session_id: int) -> Session:
         """Remove all messages of a session (an automatic title starts over)."""
@@ -369,6 +372,10 @@ class SessionStore:
         except FileTooLarge:
             self._summaries.pop(session_id, None)
             return Session(id=session_id, title=OVERSIZE_TITLE, too_large=True)
+        except OSError:
+            self._summaries.pop(session_id, None)
+            warn_bad_file(log, path)
+            return None
         except BAD_FILE_ERRORS:
             warn_bad_file(log, path)
         self._remember_summary(session_id, session, stat)
@@ -381,9 +388,11 @@ class SessionStore:
     def _remember_summary(self, session_id: int, session: Optional[Session],
                           stat: os.stat_result) -> None:
         summary = None if session is None else SessionSummary(
-            id=session.id, title=session.title, created=session.created, updated=session.updated,
+            id=session.id, title=session.title[:MAX_SUMMARY_TITLE_CHARS],
+            created=session.created[:MAX_SUMMARY_TIMESTAMP_CHARS],
+            updated=session.updated[:MAX_SUMMARY_TIMESTAMP_CHARS],
             message_count=len(session.messages),
-            pack=session.pack if isinstance(session.pack, str) and session.pack else None)
+            pack=session.pack[:MAX_SUMMARY_PACK_CHARS] if isinstance(session.pack, str) and session.pack else None)
         self._summaries[session_id] = (self._signature(stat), summary)
 
     @staticmethod
@@ -467,7 +476,7 @@ class SessionStore:
         self._save_index(index, self._load_summaries(), active=session_id)
         return session
 
-    def _touch(self, session: Session) -> Session:
+    def _touch(self, session: Session, *, allow_index_failure: bool = False) -> Session:
         path = self._session_path(session.id)
         self._check_read_size(path)
         if session.too_large:
@@ -475,7 +484,13 @@ class SessionStore:
         session.updated = self._now()
         self._write_session(session)
         index = self._load_index()
-        self._save_index(index, self._load_summaries(), active=index["active"])
+        try:
+            self._save_index(index, self._load_summaries(), active=index["active"])
+        except OSError as exc:
+            if not allow_index_failure:
+                raise
+            # The next index write rebuilds the order from disk.
+            log.warning("could not update chat index after saving chat %s (%s)", session.id, type(exc).__name__)
         return session
 
     def _write_session(self, session: Session) -> None:

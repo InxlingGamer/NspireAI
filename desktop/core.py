@@ -429,10 +429,13 @@ class AppCore:
         path = self.home / "settings.json"
         settings = read_web_settings(path, log)
         settings["web"] = bool(enabled)
-        self.home.mkdir(parents=True, exist_ok=True)
         temporary = self.home / ".settings.json.tmp"
-        temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
-        os.replace(temporary, path)
+        try:
+            self.home.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, path)
+        except OSError as exc:
+            raise UserError("Could not save the web setting") from exc
 
     # ----- app settings (the app's own file) ----------------------------------
 

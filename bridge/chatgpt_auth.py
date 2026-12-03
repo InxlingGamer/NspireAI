@@ -49,6 +49,7 @@ CALLBACK_READ_SECONDS = 5
 MAX_AUTH_BODY_BYTES = 1024 * 1024
 MAX_CREDENTIAL_METADATA_BYTES = 256
 MAX_CREDENTIAL_BLOB_BYTES = 64 * 1024
+_EMAIL_RUN = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?")
 
 
 class ChatGPTError(RuntimeError):
@@ -66,8 +67,8 @@ def redact_text(value):
                    r"\1[redacted]", value)
     value = re.sub(r"(?i)Bearer\s+[^\s\"'<>]+", "Bearer [token]", value)
     value = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?", "[token]", value)
-    return re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+",
-                  "[email]", value)
+    # Consume each possible local-part run once, even if no domain follows.
+    return _EMAIL_RUN.sub(lambda match: "[email]" if match[1] else match[0], value)
 
 
 def redact(value, secrets_to_hide=()):
