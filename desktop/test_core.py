@@ -136,6 +136,14 @@ class Base(unittest.TestCase):
 
 
 class StatusTests(Base):
+    def test_usage_limit_status_clears_when_bridge_stops(self):
+        self.replies = [{"ok": True, "chatgpt_usage_limit_at": 1700000000.5}]
+        self.assertEqual(self.core.status().chatgpt_usage_limit_at, 1700000000.5)
+        self.replies = [{"ok": True, "chatgpt_usage_limit_at": None}]
+        self.assertIsNone(self.core.status().chatgpt_usage_limit_at)
+        self.replies = [OSError()]
+        self.assertIsNone(self.core.status().chatgpt_usage_limit_at)
+
     def test_running_reports_the_bridge_fields(self):
         self.replies = [{"ok": True, "page_state": "silent", "helper_state": "restarting", "helper_restarts": 2}]
         status = self.core.status()
@@ -170,6 +178,77 @@ class StatusTests(Base):
         (self.home / "app-bridge.json").write_text(json.dumps({"pid": 7, "created": 999, "marker": "x"}))
         self.assertEqual(self.core.status().bridge, "stopped")
         self.assertFalse((self.home / "app-bridge.json").exists())
+
+
+class DiagnosticsTests(Base):
+    def test_redacts_sensitive_log_text_before_support_copy(self):
+        home = str(Path.home())
+        secrets = ["signed-in@account.invalid", "another@example.com", "eyJheader.payload",
+                   "eyJheader.payload.signature", "opaque-credential"]
+        params = ("id_token_hint", "code", "state", "nonce", "code_verifier", "login_hint")
+        url = "https://auth.openai.com/authorize?" + "&".join(key + "=" + key + "-secret" for key in params)
+        log = " ".join(secrets[:-1]) + " Bearer opaque-credential " + url + "\n" + home.upper() + "\\log\n" + home.replace("\\", "/").lower()
+        self.core.log_path.write_text(log, encoding="utf-8")
+        self.replies = [{"ok": True, "detail": home + "\\file"}]
+        with mock.patch.object(self.core, "chat_status", return_value=core.ChatStatus(True, secrets[0], True)):
+            text = self.core.diagnostics({"version": "test"})
+        for secret in secrets + [key + "-secret" for key in params]:
+            self.assertNotIn(secret, text)
+        self.assertNotIn(home.lower(), text.lower())
+        self.assertNotIn(home.replace("\\", "/").lower(), text.lower())
+        for expected in ("[email]", "[token]", "Bearer [token]", "[redacted]", "%USERPROFILE%"):
+            self.assertIn(expected, text)
+
+
+class AccountControllerTests(Base):
+    def setUp(self):
+        super().setUp()
+        from PySide6.QtCore import QCoreApplication
+        from desktop.ui import Controller
+        self.application = QCoreApplication.instance() or QCoreApplication([])
+        with mock.patch.object(Controller, "_read_settings"):
+            self.controller = Controller(self.core)
+        self.addCleanup(self.controller.deleteLater)
+        self.controller._run = lambda work, done=None, **kwargs: done(work()) if done else work()
+        self.controller.loadModels = mock.Mock()
+
+    def test_plan_notice_only_once_across_startup_and_later_signins(self):
+        chat = core.ChatStatus(True, "user@example.com", True)
+        with mock.patch.object(self.core, "chat_status", return_value=chat):
+            self.controller.refresh_chat()  # already signed in at app startup
+            self.assertTrue(self.controller.state["planNoticePending"])
+            self.assertFalse(self.core.app_settings().get("plan_notice_shown", False))
+            self.controller.acknowledgePlanNotice()  # Got it or dialog closed
+            self.assertTrue(self.core.app_settings()["plan_notice_shown"])
+            self.controller.refresh_chat()
+            self.assertFalse(self.controller.state["planNoticePending"])
+            self.controller._set(signedIn=False, planUsage=False)
+            self.controller.refresh_chat()  # later sign-in
+            self.assertFalse(self.controller.state["planNoticePending"])
+
+    def test_no_notice_without_plan_then_signin_enables_it(self):
+        chat = core.ChatStatus(True, "user@example.com", False)
+        with mock.patch.object(self.core, "chat_status", return_value=chat):
+            self.controller.refresh_chat()
+            self.assertFalse(self.controller.state["planNoticePending"])
+            self.controller.loadModels.assert_not_called()
+            chat.plan_usage = True
+            with mock.patch("desktop.ui.subprocess.run", return_value=mock.Mock(
+                    returncode=0, stdout="Signed in. Plan usage enabled.\n")):
+                self.controller.signIn()
+            self.assertTrue(self.controller.state["planNoticePending"])
+            self.assertFalse(self.controller.state["signingIn"])
+
+    def test_signout_passes_unconfirmed_message_through(self):
+        message = ("Signed out on this PC. ChatGPT didn't confirm the sign-out; to be sure, "
+                   "disconnect NspireAI in ChatGPT settings.")
+        notices = []
+        self.controller.notice.connect(lambda *args: notices.append(args))
+        self.controller.refresh_chat = mock.Mock()
+        with mock.patch("desktop.ui.subprocess.run", return_value=mock.Mock(stdout=message + "\n", stderr="")):
+            self.controller.signOut()
+        self.assertEqual(notices, [("info", message, "")])
+        self.controller.refresh_chat.assert_called_once()
 
 
 class StartTests(Base):

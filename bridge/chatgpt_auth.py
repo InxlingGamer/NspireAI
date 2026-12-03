@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import ctypes
 import hashlib
 import html
@@ -12,6 +13,7 @@ import os
 import re
 import secrets
 import ssl
+import subprocess
 import tempfile
 import threading
 import time
@@ -34,7 +36,7 @@ AUTHORIZE = ISSUER + "/api/accounts/authorize"
 TOKEN = ISSUER + "/api/accounts/oauth/token"
 DIRECT_SCOPE = "chatgpt.tokens.use.direct"
 SCOPES = "openid profile email offline_access resource.invoke " + DIRECT_SCOPE
-SIGNIN = "Run bridge\\.venv\\Scripts\\python.exe scripts\\chatgpt.py signin on the PC."
+SIGNIN = "Sign in again in the NspireAI app on the PC."
 TERMINAL_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired",
                     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"}
 log = logging.getLogger(__name__)
@@ -42,6 +44,20 @@ log = logging.getLogger(__name__)
 
 class ChatGPTError(RuntimeError):
     """Only a short, sanitized message may reach the calculator or traceback."""
+
+
+class ChatGPTUsageLimit(ChatGPTError):
+    def __init__(self):
+        super().__init__("ChatGPT usage limit reached. Manage usage in ChatGPT settings.")
+
+
+def redact_text(value):
+    value = re.sub(r"(?i)([?&](?:id_token_hint|code|state|nonce|code_verifier|login_hint)=)[^&#\s\"'<>]*",
+                   r"\1[redacted]", value)
+    value = re.sub(r"(?i)Bearer\s+[^\s\"'<>]+", "Bearer [token]", value)
+    value = re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?", "[token]", value)
+    return re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+",
+                  "[email]", value)
 
 
 def redact(value, secrets_to_hide=()):
@@ -137,7 +153,8 @@ def log_error(response, hidden=()):
     # Keep the diagnostic body, replacing credentials even when echoed in prose.
     def safe(value, key=""):
         if key.lower() in {"access_token", "refresh_token", "id_token", "id_token_hint",
-                           "token", "authorization", "code_verifier", "nonce", "state"}:
+                           "token", "authorization", "code_verifier", "nonce", "state",
+                           "email", "login_hint"}:
             return "[redacted]"
         if isinstance(value, dict):
             return {k: safe(v, k) for k, v in value.items()}
@@ -145,8 +162,7 @@ def log_error(response, hidden=()):
             return [safe(v) for v in value]
         if isinstance(value, str):
             value = redact(value, hidden)
-            value = re.sub(r"(?i)Bearer\s+[^\s\"']+", "Bearer [redacted]", value)
-            return re.sub(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "[redacted]", value)
+            return redact_text(value)
         return value
     log.warning("ChatGPT HTTP %s request_id=%s body=%s", response.status_code,
                 safe(response.headers.get("x-request-id", "")), safe(body))
@@ -186,15 +202,45 @@ def dpapi(data: bytes, decrypt=False) -> bytes:
 
 
 class CredentialStore:
-    def __init__(self, home=None):
+    def __init__(self, home=None, runner=subprocess.run):
         self.home = Path(home) if home is not None else default_home() / "chatgpt"
         self.lock = threading.RLock()
+        self.runner = runner
+        self._acl_attempted = False
+        if self.home.exists():
+            self._secure_folder()
         if os.name != "nt":
             warnings.warn("ChatGPT credentials use plaintext 0600 files: development only.")
+
+    def _secure_folder(self):
+        if os.name != "nt" or self._acl_attempted:
+            return
+        self._acl_attempted = True
+        marker = self.home / ".acl-v1"
+        try:
+            if marker.exists():
+                return
+            options = dict(capture_output=True, text=True, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW, check=True)
+            result = self.runner(["whoami", "/user", "/fo", "csv", "/nh"], **options)
+            sid = next(csv.reader(result.stdout.strip().splitlines()))[1]
+            if not re.fullmatch(r"S-1-(?:\d+-)*\d+", sid):
+                raise ValueError("invalid user SID")
+            # Replace the inherited grants with: this user and SYSTEM, inherited by files.
+            self.runner(["icacls", str(self.home), "/grant:r", "*" + sid + ":(OI)(CI)F",
+                         "*S-1-5-18:(OI)(CI)F", "/inheritance:r"], **options)
+            marker.write_text("1\n", encoding="ascii", newline="\n")
+        except Exception:
+            log.warning("Could not restrict the ChatGPT credential folder permissions.")
+
+    def _ensure_folder(self):
+        self.home.mkdir(parents=True, exist_ok=True)
+        self._secure_folder()
 
     @contextmanager
     def locked(self):
         with self.lock:
+            self._ensure_folder()
             deadline = time.monotonic() + 30
             while True:
                 try:
@@ -210,7 +256,7 @@ class CredentialStore:
                 lock.close()
 
     def _write(self, name, data):
-        self.home.mkdir(parents=True, exist_ok=True)
+        self._ensure_folder()
         fd, temporary = tempfile.mkstemp(dir=self.home, prefix=".chatgpt-")
         try:
             with os.fdopen(fd, "wb") as handle:
@@ -297,10 +343,11 @@ class AuthAttempt:
 
 
 class ChatGPTAuth:
-    def __init__(self, store=None, http=None, clock=time.time, timeout=45):
+    def __init__(self, store=None, http=None, clock=time.time, timeout=45, sleep=time.sleep):
         self.store = store if store is not None else CredentialStore()
         self.http = http if http is not None else HTTP(timeout)
         self.clock = clock
+        self.sleep = sleep
 
     def configuration(self):
         response = self.http.get(ISSUER + "/.well-known/openid-configuration")
@@ -397,7 +444,7 @@ class ChatGPTAuth:
             if not record.get("refresh_token") or not record.get("access_token"):
                 raise ChatGPTError("ChatGPT is not signed in. " + SIGNIN)
             if DIRECT_SCOPE not in record.get("scopes", []):
-                raise ChatGPTError("ChatGPT plan usage is disabled. " + SIGNIN)
+                raise ChatGPTError("ChatGPT plan use isn't enabled. " + SIGNIN)
             due = record.get("expires_at", 0) - self.clock() < 300
             due |= bool(record.get("earliest_refresh_at") and self.clock() >= record["earliest_refresh_at"])
             # Another process may already have replaced the rejected bearer.
@@ -424,7 +471,7 @@ class ChatGPTAuth:
             updated = self._tokens(record, result)
             self.store.save(updated)
             if DIRECT_SCOPE not in updated["scopes"]:
-                raise ChatGPTError("ChatGPT plan usage is disabled. " + SIGNIN)
+                raise ChatGPTError("ChatGPT plan use isn't enabled. " + SIGNIN)
             return updated
 
     def signout(self):
@@ -436,12 +483,21 @@ class ChatGPTAuth:
             try:
                 if record.get("refresh_token"):
                     endpoint = self.configuration()["revocation_endpoint"]
-                    response = self.http.post(endpoint, data=dict(token=record["refresh_token"],
-                        token_type_hint="refresh_token", client_id=record["client_id"]))
-                    confirmed = response.status_code == 200
-                    if not confirmed:
-                        log_error(response, tuple(record.get(k) for k in
-                                                  ("access_token", "refresh_token", "id_token")))
+                    for attempt in range(3):
+                        try:
+                            response = self.http.post(endpoint, data=dict(token=record["refresh_token"],
+                                token_type_hint="refresh_token", client_id=record["client_id"]))
+                            confirmed = response.status_code == 200
+                            if confirmed:
+                                break
+                            log_error(response, tuple(record.get(k) for k in
+                                                      ("access_token", "refresh_token", "id_token")))
+                            if not 500 <= response.status_code < 600:
+                                break
+                        except (ChatGPTError, OSError, URLError):
+                            pass
+                        if attempt < 2:
+                            self.sleep((1, 3)[attempt])
             except Exception:
                 confirmed = False
             finally:

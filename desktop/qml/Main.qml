@@ -33,6 +33,35 @@ ApplicationWindow {
     Connections {
         target: app
         function onNotice(severity, title, message) { window.addNotice(severity, title, message) }
+        function onStateChanged() {
+            if (app.state.planNoticePending && !planNotice.opened) planNotice.open()
+            else if (!app.state.planNoticePending && planNotice.opened) planNotice.close()
+        }
+    }
+
+    Dialog {
+        id: planNotice
+        anchors.centerIn: Overlay.overlay
+        popupType: Popup.Item
+        enter: Transition {}
+        exit: Transition {}
+        width: Math.min(460, window.width - 48)
+        modal: true
+        title: "You're using your ChatGPT plan"
+        // Only the user's own close counts as seen (not a state change closing it).
+        onClosed: if (app.state.planNoticePending) app.acknowledgePlanNotice()
+        contentItem: Label {
+            text: "Eligible usage in this app uses your ChatGPT plan. Manage usage in your ChatGPT settings."
+            wrapMode: Text.Wrap
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: "Got it"
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            onAccepted: planNotice.accept()
+        }
     }
 
     Shortcut { sequence: "Ctrl+L"; onActivated: window.goTo(3) }

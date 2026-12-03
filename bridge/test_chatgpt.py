@@ -16,13 +16,13 @@ import shutil
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
-from bridge.chatgpt_auth import (AuthAttempt, ChatGPTAuth, ChatGPTError, CredentialStore,
-    DIRECT_SCOPE, ISSUER, RESOURCE, TOKEN, TERMINAL_REFRESH, Reply, dpapi, log_error)
-from bridge.chatgpt_backend import ChatGPTPlanBackend, InferenceHTTP, NO_RETRY, sse_events
+from bridge.chatgpt_auth import (AuthAttempt, ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialStore,
+    DIRECT_SCOPE, ISSUER, RESOURCE, TOKEN, TERMINAL_REFRESH, SIGNIN, Reply, dpapi, log_error)
+from bridge.chatgpt_backend import ChatGPTPlanBackend, InferenceHTTP, NO_RETRY, USAGE_LIMIT_PAUSE_SECONDS, sse_events
 
 
 def credentials(**changes):
@@ -105,7 +105,8 @@ class AuthTests(unittest.TestCase):
             self.addCleanup(p.stop)
         self.store = MemoryStore()
         self.http = FakeHTTP()
-        self.auth = ChatGPTAuth(self.store, self.http, clock=lambda: 1000)
+        self.sleeps = []
+        self.auth = ChatGPTAuth(self.store, self.http, clock=lambda: 1000, sleep=self.sleeps.append)
         self.attempt = AuthAttempt({}, "urn:uuid:test", "http://127.0.0.1:1455/auth/callback")
 
     def test_first_authorize_and_pkce(self):
@@ -163,7 +164,7 @@ class AuthTests(unittest.TestCase):
             redirect_uri=self.attempt.redirect_uri, resource=RESOURCE))
         validate.assert_called_once_with("signed-id", "oaiapp_test", self.attempt.nonce)
         self.assertEqual(result["subject"], "subject")
-        with self.assertRaisesRegex(ChatGPTError, "plan usage is disabled"):
+        with self.assertRaisesRegex(ChatGPTError, "plan use isn't enabled"):
             self.auth.credentials()
         self.assertEqual(self.store.load()["access_token"], "new-access")
 
@@ -223,7 +224,7 @@ class AuthTests(unittest.TestCase):
     def test_refresh_scope_loss_is_saved_and_disabled(self):
         self.store.save(credentials(expires_at=1100))
         self.http.replies = [Reply(200, tokens(scope="openid"))]
-        with self.assertRaisesRegex(ChatGPTError, "plan usage is disabled"):
+        with self.assertRaisesRegex(ChatGPTError, "plan use isn't enabled"):
             self.auth.credentials()
         self.assertEqual(self.store.load()["refresh_token"], "new-refresh")
         self.assertEqual(self.store.load()["scopes"], ["openid"])
@@ -253,7 +254,7 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(len(self.http.requests), 1)
 
     def test_not_signed_in_then_live_credentials(self):
-        with self.assertRaisesRegex(ChatGPTError, "scripts.*chatgpt.py signin"):
+        with self.assertRaisesRegex(ChatGPTError, "NspireAI app on the PC"):
             self.auth.credentials()
         self.store.save(credentials())
         self.assertEqual(self.auth.credentials()["subject"], "subject")
@@ -271,6 +272,55 @@ class AuthTests(unittest.TestCase):
         with patch.object(self.auth, "configuration", side_effect=ChatGPTError("offline")):
             self.assertFalse(self.auth.signout())
         self.assertNotIn("refresh_token", self.store.load())
+
+    def test_signout_retries_network_and_5xx_with_token_available(self):
+        for replies in ((ChatGPTError("offline"), Reply(503, {}), Reply(200, {})),
+                        (Reply(500, {}), Reply(502, {}), Reply(503, {})),
+                        (Reply(400, {}),), (Reply(401, {}),)):
+            with self.subTest(replies=replies):
+                self.store.save(credentials())
+                self.sleeps.clear()
+                def post(*args, **kwargs):
+                    self.assertEqual(self.store.load()["refresh_token"], "refresh-secret")
+                    reply = pending.pop(0)
+                    if isinstance(reply, Exception):
+                        raise reply
+                    return reply
+                pending = list(replies)
+                with patch.object(self.auth, "configuration", return_value={"revocation_endpoint": ISSUER + "/revoke"}), \
+                        patch.object(self.http, "post", side_effect=post) as request:
+                    self.assertEqual(self.auth.signout(), replies[-1].status_code == 200)
+                self.assertEqual(request.call_count, len(replies))
+                self.assertEqual(self.sleeps, [1, 3] if len(replies) == 3 else [])
+                self.assertNotIn("refresh_token", self.store.load())
+
+    def test_short_ascii_signin_messages(self):
+        for prefix in ("ChatGPT is not signed in. ", "ChatGPT plan use isn't enabled. "):
+            message = prefix + SIGNIN
+            self.assertTrue(message.isascii())
+            self.assertLessEqual(len(message), 90)
+
+    def test_cli_signout_unconfirmed_notice(self):
+        from scripts.chatgpt import main
+        with patch("scripts.chatgpt.ChatGPTAuth") as auth, patch("sys.stdout", new_callable=io.StringIO) as output:
+            auth.return_value.signout.return_value = False
+            self.assertEqual(main(["signout"]), 0)
+        self.assertEqual(output.getvalue().strip(),
+            "Signed out on this PC. ChatGPT didn't confirm the sign-out; to be sure, "
+            "disconnect NspireAI in ChatGPT settings.")
+
+    def test_log_redacts_email_jwt_bearer_and_authorize_url(self):
+        secrets = ["person@example.com", "eyJheader.payload", "eyJheader.payload.signature", "opaque-bearer"]
+        url = "https://auth.openai.com/authorize?" + "&".join(
+            key + "=" + key + "-secret" for key in
+            ("id_token_hint", "code", "state", "nonce", "code_verifier", "login_hint"))
+        reply = Reply(400, {"error": {"code": "failed", "message": " ".join(secrets[:-1]) + " Bearer opaque-bearer " + url}})
+        with self.assertLogs("bridge.chatgpt_auth", level="WARNING") as logs:
+            log_error(reply)
+        text = " ".join(logs.output)
+        for secret in secrets + [key + "-secret" for key in
+                                ("id_token_hint", "code", "state", "nonce", "code_verifier", "login_hint")]:
+            self.assertNotIn(secret, text)
 
     def test_logs_do_not_contain_tokens_or_server_prose(self):
         response = Reply(401, {"error": {"code": "invalid_grant", "message": "access-secret",
@@ -389,6 +439,10 @@ class DiskStoreTests(unittest.TestCase):
         self.home = Path(__file__).resolve().parents[1] / "var" / ("chatgpt-test-" + uuid.uuid4().hex)
         self.home.mkdir(parents=True)
         self.addCleanup(lambda: shutil.rmtree(self.home))
+        # Disk tests exercise DPAPI, but never change real ACLs.
+        acl = patch.object(CredentialStore, "_secure_folder")
+        acl.start()
+        self.addCleanup(acl.stop)
 
     def test_atomic_record_and_host_id(self):
         store = CredentialStore(self.home)
@@ -422,6 +476,48 @@ class DiskStoreTests(unittest.TestCase):
         encrypted = dpapi(raw)
         self.assertNotIn(raw, encrypted)
         self.assertEqual(dpapi(encrypted, decrypt=True), raw)
+
+
+@unittest.skipUnless(os.name == "nt", "Windows ACLs only")
+class CredentialACLTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(__file__).resolve().parents[1] / "var" / ("acl-test-" + uuid.uuid4().hex)
+        self.home.mkdir(parents=True)
+        self.addCleanup(lambda: shutil.rmtree(self.home))
+
+    def test_migrates_existing_folder_once_and_inherits_file_permissions(self):
+        runner = Mock(return_value=Mock(stdout='"domain\\user","S-1-5-21-123"\n'))
+        store = CredentialStore(self.home, runner=runner)
+        self.assertTrue((self.home / ".acl-v1").exists())
+        commands = [call.args[0] for call in runner.call_args_list]
+        self.assertEqual(commands, [["whoami", "/user", "/fo", "csv", "/nh"],
+            ["icacls", str(self.home), "/grant:r", "*S-1-5-21-123:(OI)(CI)F",
+             "*S-1-5-18:(OI)(CI)F", "/inheritance:r"]])
+        for call in runner.call_args_list:
+            self.assertEqual(call.kwargs["creationflags"], 0x08000000)
+            self.assertEqual(call.kwargs["timeout"], 10)
+            self.assertTrue(call.kwargs["check"])
+        store._write("test", b"test")
+        CredentialStore(self.home, runner=runner)
+        self.assertEqual(runner.call_count, 2)
+
+    def test_new_folder_secured_before_write(self):
+        runner = Mock(return_value=Mock(stdout='"user","S-1-5-21-123"\n'))
+        store = CredentialStore(self.home / "new", runner=runner)
+        self.assertEqual(runner.call_count, 0)
+        store._write("test", b"test")
+        self.assertTrue((store.home / ".acl-v1").exists())
+        self.assertEqual(runner.call_count, 2)
+
+    def test_failure_warns_once_and_keeps_signin_available_without_marker(self):
+        runner = Mock(side_effect=OSError("unavailable"))
+        with self.assertLogs("bridge.chatgpt_auth", level="WARNING") as logs:
+            store = CredentialStore(self.home, runner=runner)
+            store._write("test", b"test")
+            store._write("test2", b"test")
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(runner.call_count, 1)
+        self.assertFalse((self.home / ".acl-v1").exists())
 
 
 class BackendTests(unittest.TestCase):
@@ -494,12 +590,53 @@ class BackendTests(unittest.TestCase):
     def test_each_nonretry_error(self):
         for code in NO_RETRY:
             with self.subTest(code=code):
+                self.backend._usage_limit_until = None
                 self.http.streams = [failure(code, 401)]
                 with self.assertRaises(ChatGPTError) as caught:
                     self.backend.complete(self.messages)
                 self.assertLess(len(str(caught.exception)), 180)
                 self.assertEqual(len(self.http.streams), 0)
         self.assertEqual(self.sleeps, [])
+
+    def test_usage_limit_pauses_all_api_calls_and_success_clears(self):
+        now = [100.0]
+        self.backend.clock = lambda: now[0]
+        self.backend.wall_clock = lambda: 1700000000.0
+        self.http.streams = [failure("subscription_sharing_usage_limit_exceeded", 429), completed()]
+        with self.assertRaises(ChatGPTUsageLimit) as caught:
+            self.backend.complete(self.messages)
+        self.assertEqual(str(caught.exception), "ChatGPT usage limit reached. Manage usage in ChatGPT settings.")
+        self.assertLess(len(str(caught.exception)), 90)
+        self.assertEqual(self.backend.usage_limit_at, 1700000000.0)
+        count = len(self.http.requests)
+        now[0] += USAGE_LIMIT_PAUSE_SECONDS - 0.01
+        for action in (lambda: self.backend.complete(self.messages), self.backend.list_models,
+                       lambda: self.backend._request({}), lambda: self.backend._get_models(credentials())):
+            with self.assertRaises(ChatGPTUsageLimit):
+                action()
+        self.assertEqual(len(self.http.requests), count)
+        now[0] += 0.01
+        self.assertEqual(self.backend.complete(self.messages), "answer")
+        self.assertIsNone(self.backend.usage_limit_at)
+        self.assertIsNone(self.backend._usage_limit_until)
+
+    def test_models_and_stream_event_usage_limits(self):
+        for source in ("models", "event"):
+            with self.subTest(source=source):
+                self.backend._usage_limit_until = None
+                self.backend._models = None
+                if source == "models":
+                    self.http.replies = [Reply(429, {"error": {"code": "subscription_sharing_usage_limit_exceeded"}})]
+                else:
+                    self.http.streams = [(Reply(200, {}), [{"type": "response.failed", "response": {
+                        "error": {"code": "subscription_sharing_usage_limit_exceeded"}}}])]
+                with self.assertRaises(ChatGPTUsageLimit):
+                    self.backend.complete(self.messages)
+                count = len(self.http.requests)
+                with self.assertRaises(ChatGPTUsageLimit):
+                    self.backend.complete(self.messages)
+                self.assertEqual(len(self.http.requests), count)
+                self.assertIsNotNone(self.backend.usage_limit_at)
 
     def test_eligible_and_limit_messages(self):
         for code, text in (("subscription_sharing_user_not_eligible", "can't use its plan"),

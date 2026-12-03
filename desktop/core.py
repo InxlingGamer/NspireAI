@@ -79,6 +79,7 @@ class Status:
     helper_restarts: int = 0
     reachable: bool = False          # control endpoint answered
     detail: str = ""
+    chatgpt_usage_limit_at: Optional[float] = None
 
     @property
     def page_may_be_open(self) -> bool:
@@ -172,7 +173,8 @@ class AppCore:
         if reply.get("ok"):
             return Status("running", str(reply.get("page_state") or "none"),
                           str(reply.get("helper_state") or "running"),
-                          int(reply.get("helper_restarts") or 0), True)
+                          int(reply.get("helper_restarts") or 0), True,
+                          chatgpt_usage_limit_at=reply.get("chatgpt_usage_limit_at"))
         child = self.tracked_child()
         if child:
             waiting = self._waiting_since(child.get("marker", ""))
@@ -540,7 +542,16 @@ class AppCore:
             "--- last 200 log lines ---",
             *self.log_lines(limit=200),
         ]
-        return "\n".join(lines)
+        from bridge.chatgpt_auth import redact_text
+        text = "\n".join(lines)
+        if chat.email:
+            text = re.sub(re.escape(chat.email), "[email]", text, flags=re.I)
+        home = str(Path.home())
+        for path in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            text = re.sub(re.escape(path), lambda _: "%USERPROFILE%", text, flags=re.I)
+            # JSON diagnostics can contain escaped Windows paths too.
+            text = re.sub(re.escape(path.replace("\\", "\\\\")), lambda _: "%USERPROFILE%", text, flags=re.I)
+        return redact_text(text)
 
 
 def is_problem(line: str) -> bool:

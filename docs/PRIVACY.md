@@ -56,6 +56,9 @@ tools when enabled.
 
 ## ChatGPT sign-in
 
+See [Sign in with ChatGPT](chatgpt-sign-in.md) for the preview's availability,
+plan usage, credential protection, usage limits and sign-out instructions.
+
 Sign-in opens `auth.openai.com` in your browser, using OAuth authorization code
 flow with PKCE, state and nonce checks and ID-token signature validation. The
 temporary callback server listens on `127.0.0.1:1455`, or another loopback port

@@ -37,6 +37,7 @@ from bridge.pagehost import (
 from bridge.protocol import (
     OP_BLOCK,
     OP_CLEAR,
+    OP_ERROR,
     OP_IME,
     OP_PREVIEW,
     OP_RESPONSE,
@@ -149,6 +150,15 @@ class PageHostTests(unittest.TestCase):
 
     def opcodes(self) -> list[int]:
         return [frame[0] for frame in self.sent]
+
+    def test_usage_limit_reaches_calculator_as_short_ascii_message(self):
+        from bridge.chatgpt_auth import ChatGPTUsageLimit
+        with patch.object(self.host, "_complete", side_effect=ChatGPTUsageLimit()), \
+                self.assertLogs("nspireai.pagehost", level="ERROR"):
+            self.host.on_request(1, b"hello")
+        errors = [frame[3] for frame in self.sent if frame[0] == OP_ERROR]
+        self.assertEqual(errors, [b"ChatGPT usage limit reached. Manage usage in ChatGPT settings."])
+        self.assertLess(len(errors[0]), 90)
 
     def test_hello_sends_state_screens_and_history(self):
         self.host.on_hello(7, b"v=2;w=320;h=240;bpp=4;max=224;n=0;sid=0;mv=0")

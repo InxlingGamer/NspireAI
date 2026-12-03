@@ -683,7 +683,8 @@ class PageHost:
             return
         except Exception as exc:
             log.exception("backend failed")
-            reason = f"{type(exc).__name__}: {exc}"
+            from .chatgpt_auth import ChatGPTError
+            reason = str(exc) if isinstance(exc, ChatGPTError) else f"{type(exc).__name__}: {exc}"
             self._send(OP_ERROR, reason.encode("ascii", "replace")[:200], request_id)
             return
         with self.lock:

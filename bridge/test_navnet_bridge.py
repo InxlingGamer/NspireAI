@@ -328,7 +328,15 @@ class PageStateTests(unittest.TestCase):
                     "page": state == "open", "page_state": state, "last_rx_age": now,
                     "page_host": False, "page_host_error": None,
                     "helper_restarts": 0, "helper_state": "running",
+                    "chatgpt_usage_limit_at": None,
                 })
+
+    def test_status_reports_shared_backend_usage_limit(self):
+        self.bridge.backend.usage_limit_at = 1700000000.5
+        self.assertEqual(self.bridge.control_command({"cmd": "status"})["chatgpt_usage_limit_at"],
+                         1700000000.5)
+        self.bridge.backend.usage_limit_at = None
+        self.assertIsNone(self.bridge.control_command({"cmd": "status"})["chatgpt_usage_limit_at"])
 
     def test_stop_refused_open_or_silent(self):
         self.receive(OP_HELLO, 1)

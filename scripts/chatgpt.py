@@ -33,7 +33,8 @@ def main(argv=None):
             print("Signed in. Plan usage " + ("enabled." if DIRECT_SCOPE in record["scopes"] else "disabled."))
         elif args.command == "signout":
             print("Signed out." if auth.signout() else
-                  "Local tokens cleared. Remote revocation was not confirmed.")
+                  "Signed out on this PC. ChatGPT didn't confirm the sign-out; to be sure, "
+                  "disconnect NspireAI in ChatGPT settings.")
         elif args.command == "status":
             with auth.store.locked():
                 record = auth.store.load()

@@ -142,6 +142,8 @@ pack text are sent to the model service using your own account; optional web
 tools send search queries to providers and fetch public sites. Chats, documents,
 credentials and logs are also saved locally; see [Privacy](docs/PRIVACY.md) for
 request details, logging, controls and deletion.
+See [Sign in with ChatGPT](docs/chatgpt-sign-in.md) for plan usage, preview
+limitations, credentials and sign-out.
 
 ## License and credits
 

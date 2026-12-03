@@ -48,6 +48,20 @@ ScrollView {
         x: 36
         spacing: 4
 
+        InfoBar {
+            visible: s.chatgptUsageLimitAt !== null && s.bridge === "running"
+            Layout.bottomMargin: 8
+            closable: false
+            severity: "warning"
+            title: "Usage limit reached"
+            message: "Review your plan or this app's limit in ChatGPT settings."
+            action: Button {
+                text: "Manage usage"
+                highlighted: true
+                onClicked: Qt.openUrlExternally("https://chatgpt.com/settings/usage")
+            }
+        }
+
         // ----- hero: state, next step, the one primary action -----
         Rectangle {
             Layout.fillWidth: true
@@ -161,9 +175,9 @@ ScrollView {
             glyph: Theme.iconChat
             title: "ChatGPT"
             description: s.signingIn ? "Finish signing in in your browser."
-                       : s.signedIn ? (s.email ? s.email + ", " : "") + (s.planUsage ? "questions use your ChatGPT plan" : "plan usage is off: sign in again")
+                       : s.signedIn ? (s.planUsage ? "Using ChatGPT plan" + (s.email ? " · " + s.email : "") : "ChatGPT plan use isn't enabled")
                        : s.chatError ? "Cannot read the sign-in: " + s.chatError
-                       : "Sign in to answer questions from the calculator."
+                       : "Use your ChatGPT plan to answer questions from the calculator."
             StateText {
                 visible: !s.signingIn
                 text: s.signedIn && s.planUsage ? "Signed in" : "Not signed in"
@@ -177,9 +191,15 @@ ScrollView {
             }
             Button {
                 visible: !(s.signedIn && s.planUsage)
-                text: s.signingIn ? "Waiting…" : "Sign in"
+                text: s.signingIn ? "Waiting…" : "Continue with ChatGPT"
                 enabled: !s.signingIn
                 onClicked: app.signIn()
+            }
+            Button {
+                visible: s.signedIn && s.planUsage
+                text: "Manage usage"
+                flat: true
+                onClicked: Qt.openUrlExternally("https://chatgpt.com/settings/usage")
             }
         }
 

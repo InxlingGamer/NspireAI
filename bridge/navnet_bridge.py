@@ -580,6 +580,7 @@ class NavNetBridge:
                     "page_host": self.page_host is not None,
                     "page_host_error": self.page_host_error,
                     "helper_restarts": getattr(self, "helper_restarts", 0),
+                    "chatgpt_usage_limit_at": getattr(self.backend, "usage_limit_at", None),
                     "helper_state": getattr(self, "helper_state", "running")}
         if command == "inject":
             self.inject(request.get("data", "").encode("latin-1"))

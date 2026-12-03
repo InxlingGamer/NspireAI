@@ -61,7 +61,8 @@ class Controller(QObject):
         super().__init__()
         self.core = core
         self._state = {"bridge": "stopped", "bridgeText": "Stopped", "pageState": "", "helperState": "",
-                       "helperRestarts": 0, "pageMayBeOpen": False, "busy": "", "signedIn": False,
+                       "helperRestarts": 0, "chatgptUsageLimitAt": None, "planNoticePending": False,
+                       "pageMayBeOpen": False, "busy": "", "signedIn": False,
                        "email": "", "planUsage": False, "chatError": "", "signingIn": False,
                        "model": "", "reasoning": "high", "keepAwake": "display", "web": True,
                        "extraPrompt": "", "autoStart": False, "restartPending": False, "tiFound": True, "tiError": ""}
@@ -160,6 +161,7 @@ class Controller(QObject):
         def done(status):
             self._set(bridge=status.bridge, bridgeText=BRIDGE_TEXT[status.bridge], pageState=status.page_state,
                       helperState=status.helper_state, helperRestarts=status.helper_restarts,
+                      chatgptUsageLimitAt=status.chatgpt_usage_limit_at if status.bridge == "running" else None,
                       pageMayBeOpen=status.page_may_be_open, web=self.core.web_enabled())
             if status.bridge == "running" and self._applied_env is None:
                 self._applied_env = self._env_snapshot()
@@ -179,7 +181,9 @@ class Controller(QObject):
     def refresh_chat(self):
         def done(chat):
             self._set(signedIn=chat.signed_in, email=chat.email, planUsage=chat.plan_usage, chatError=chat.error)
-            if chat.signed_in and not self._models:
+            self._set(planNoticePending=bool(chat.signed_in and chat.plan_usage
+                      and not self.core.app_settings().get("plan_notice_shown", False)))
+            if chat.signed_in and chat.plan_usage and not self._models:
                 self.loadModels()
         self._run(self.core.chat_status, done)
 
@@ -267,13 +271,18 @@ class Controller(QObject):
     def signOut(self):
         def work():
             result = subprocess.run(script_command("scripts/chatgpt.py", "signout"), capture_output=True,
-                                    text=True, encoding="utf-8", errors="replace", timeout=60,
+                                    text=True, encoding="utf-8", errors="replace", timeout=240,
                                     creationflags=CREATE_NO_WINDOW,
                                     env=dict(os.environ, NSPIREAI_HOME=str(self.core.home)))
             return (result.stdout.strip() or result.stderr.strip() or "Signed out.").splitlines()[-1]
         self._run(work, lambda message: (self.notice.emit("info", message, ""), self.refresh_chat()))
 
     # ----- settings --------------------------------------------------------------
+
+    @Slot()
+    def acknowledgePlanNotice(self):
+        self.core.set_app_setting("plan_notice_shown", True)
+        self._set(planNoticePending=False)
 
     @Slot()
     def loadModels(self):

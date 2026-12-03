@@ -18,6 +18,11 @@ STATES = {
                  pageMayBeOpen=True, restartPending=True),
     "signedout": dict(bridge="stopped", bridgeText="Stopped", pageState="", pageMayBeOpen=False,
                       restartPending=False, signedIn=False, email="", planUsage=False),
+    "plan-disabled": dict(bridge="stopped", bridgeText="Stopped", pageState="", pageMayBeOpen=False,
+                          restartPending=False, signedIn=True, email="student@example.com", planUsage=False),
+    "usage-limit": dict(bridge="running", bridgeText="Running", pageState="none", pageMayBeOpen=False,
+                        restartPending=False, signedIn=True, email="student@example.com", planUsage=True,
+                        chatgptUsageLimitAt=1700000000.0),
 }
 
 
@@ -34,6 +39,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
     steps.append(("log", 3, STATES["stopped"]))
     steps.append(("notice", 0, STATES["stopped"]))
+    steps.append(("plan-welcome", 0, dict(STATES["stopped"], planNoticePending=True)))
 
     normal_height = window.height()
 
@@ -51,11 +57,12 @@ def capture(app, window, controller, folder: Path, scheme: str):
             window.setHeight(1250)
         elif index > 0 and steps[index - 1][0] == "settings-full":
             window.setHeight(normal_height)
+        controller._set(chatgptUsageLimitAt=None, planNoticePending=False)
         controller._set(**state)
         window.setProperty("currentPage", page)
         if name == "notice":
             controller.notice.emit("warning", "Close TI-Nspire Student Software first.", "")
-        QTimer.singleShot(900, lambda: run(index + 1))
+        QTimer.singleShot(1500 if name == "plan-welcome" else 900, lambda: run(index + 1))
     run()
 
 

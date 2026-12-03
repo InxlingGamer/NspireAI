@@ -35,13 +35,26 @@ ScrollView {
 
         SettingsCard {
             glyph: Theme.iconAccount
-            title: "Account"
-            description: s.signedIn ? (s.email || "Signed in") + (s.planUsage ? ", plan usage on" : ", plan usage off")
-                                    : "Not signed in"
+            title: s.signedIn && s.planUsage ? "Using ChatGPT plan" : "Use your ChatGPT plan"
+            description: s.signedIn ? (s.planUsage ? s.email : "ChatGPT plan use isn't enabled")
+                                    : "Use your ChatGPT plan to answer questions from the calculator."
             Button {
-                text: s.signedIn ? "Sign out" : (s.signingIn ? "Waiting…" : "Sign in")
+                visible: !s.signedIn || !s.planUsage
+                text: s.signingIn ? "Waiting…" : "Continue with ChatGPT"
                 enabled: !s.signingIn
-                onClicked: s.signedIn ? app.signOut() : app.signIn()
+                onClicked: app.signIn()
+            }
+            Button {
+                visible: s.signedIn && s.planUsage
+                text: "Manage usage"
+                flat: true
+                onClicked: Qt.openUrlExternally("https://chatgpt.com/settings/usage")
+            }
+            Button {
+                visible: s.signedIn
+                text: "Sign out"
+                enabled: !s.signingIn
+                onClicked: app.signOut()
             }
         }
 

@@ -1317,7 +1317,7 @@ class WebTools:
                     current = urllib.parse.urljoin(target.url, location)
                 except ValueError:
                     raise WebError("the redirect address is malformed") from None
-                log.info("redirect %s -> %s", target.url, _clip(_ascii(current), 200))
+                log.info("following redirect (HTTP %s)", status)
                 continue
             if not 200 <= status < 300:
                 raise WebError(f"HTTP {status} from {target.host}")

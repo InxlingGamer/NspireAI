@@ -7,7 +7,9 @@ import time
 from contextlib import contextmanager
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
-from .chatgpt_auth import ChatGPTAuth, ChatGPTError, HTTP, RESOURCE, Reply, log_error
+from .chatgpt_auth import ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, HTTP, RESOURCE, Reply, log_error
+
+USAGE_LIMIT_PAUSE_SECONDS = 60
 
 
 class InferenceHTTP(HTTP):
@@ -89,7 +91,8 @@ class ChatGPTPlanBackend:
     supports_tools = True
     supports_effort = True
 
-    def __init__(self, timeout=45, auth=None, http=None, sleep=time.sleep, on_delta=None):
+    def __init__(self, timeout=45, auth=None, http=None, sleep=time.sleep, on_delta=None,
+                 clock=time.monotonic, wall_clock=time.time):
         self.auth = auth if auth is not None else ChatGPTAuth(timeout=timeout)
         self.http = http if http is not None else InferenceHTTP(timeout)
         self.sleep, self.on_delta = sleep, on_delta
@@ -98,6 +101,18 @@ class ChatGPTPlanBackend:
         self._models = None
         self._no_reasoning = set()
         self.model = None
+        self.clock, self.wall_clock = clock, wall_clock
+        self.usage_limit_at = None
+        self._usage_limit_until = None
+
+    def _check_usage_limit(self):
+        if self._usage_limit_until is not None and self.clock() < self._usage_limit_until:
+            raise ChatGPTUsageLimit()
+
+    def _raise_usage_limit(self):
+        self._usage_limit_until = self.clock() + USAGE_LIMIT_PAUSE_SECONDS
+        self.usage_limit_at = self.wall_clock()
+        raise ChatGPTUsageLimit()
 
     def reset(self):
         self.messages.clear()
@@ -116,9 +131,9 @@ class ChatGPTPlanBackend:
         if code == "subscription_sharing_user_not_eligible":
             return "This ChatGPT account can't use its plan here"
         if code == "subscription_sharing_usage_limit_exceeded":
-            return "ChatGPT usage limit reached. Manage usage in ChatGPT settings -> Usage."
+            return str(ChatGPTUsageLimit())
         if code == "subscription_sharing_unsupported_capability":
-            clean = "".join(c for c in str(param)[:70] if c.isascii() and (c.isalnum() or c in "_.-"))
+            clean = "".join(c for c in str(param)[:55] if c.isascii() and (c.isalnum() or c in "_.-"))
             return "ChatGPT unsupported capability: " + (clean or "request")
         if code in NO_RETRY:
             return "ChatGPT rejected the request: " + code
@@ -127,7 +142,7 @@ class ChatGPTPlanBackend:
         if status == 403:
             detail = error.get("message") or error.get("code") or "check the PC log"
             detail = str(detail).encode("ascii", "replace").decode("ascii")
-            detail = " ".join(detail.split())[:95]
+            detail = " ".join(detail.split())[:50]
             return "ChatGPT region or policy restriction: " + detail
         if status == 503:
             return "ChatGPT is temporarily unavailable; try again later."
@@ -138,6 +153,7 @@ class ChatGPTPlanBackend:
         return "ChatGPT request failed (HTTP " + str(status) + "); check the PC log."
 
     def _get_models(self, record):
+        self._check_usage_limit()
         refreshed = False
         for retry in range(3):
             response = self.http.get(RESOURCE + "/models",
@@ -146,6 +162,8 @@ class ChatGPTPlanBackend:
                 return [dict(slug=m["slug"], display_name=m.get("display_name", m["slug"]))
                         for m in response.json().get("models", []) if m.get("visibility") == "list"]
             error = log_error(response, tuple(record.get(k) for k in ("access_token", "refresh_token", "id_token")))
+            if error.get("code") == "subscription_sharing_usage_limit_exceeded":
+                self._raise_usage_limit()
             if error.get("code") in NO_RETRY:
                 break
             if response.status_code == 401 and not refreshed:
@@ -159,12 +177,14 @@ class ChatGPTPlanBackend:
         raise ChatGPTError(self._message(response.status_code, error))
 
     def list_models(self):
+        self._check_usage_limit()
         record = self._credentials()
         if self._models is None:
             self._models = self._get_models(record)
         return list(self._models)
 
     def _request(self, body):
+        self._check_usage_limit()
         refreshed, retries, dropped = False, 0, False
         while True:
             record = self._credentials()
@@ -201,6 +221,8 @@ class ChatGPTPlanBackend:
                     if error is None:
                         raise ChatGPTError("ChatGPT stream ended before completion; try again.")
             code, param = error.get("code"), error.get("param")
+            if code == "subscription_sharing_usage_limit_exceeded":
+                self._raise_usage_limit()
             if code in NO_RETRY:
                 raise ChatGPTError(self._message(status, error))
             if (code == "subscription_sharing_unsupported_capability" and
@@ -247,6 +269,7 @@ class ChatGPTPlanBackend:
             answer, output = self._request(body)
             calls = [item for item in output if item.get("type") == "function_call"]
             if not calls:
+                self.usage_limit_at = self._usage_limit_until = None
                 return answer.strip()
             if tools is None or round_number == MAX_TOOL_ROUNDS:
                 raise ChatGPTError("ChatGPT exceeded the web tool limit.")
