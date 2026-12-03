@@ -21,7 +21,8 @@ STUDENT_EDITIONS = ("TI-Nspire CX CAS Student Software", "TI-Nspire CX Student S
 CLOSE_STUDENT = "Close TI-Nspire Student Software first"
 HELPER_MAIN = "NspireNavnetHelper"
 REMOTE_MAIN = "NspireRemoteControl"
-REMOTE_CLASSES = (REMOTE_MAIN + ".class", REMOTE_MAIN + "$Check.class", "CalculatorInstall.class")
+REMOTE_CLASSES = (REMOTE_MAIN + ".class", REMOTE_MAIN + "$Check.class", "CalculatorInstall.class",
+                  "CalculatorInstall$FileAction.class")
 
 
 def is_student(name: str) -> bool:

@@ -18,6 +18,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+import hashlib
 import json
 import logging
 import os
@@ -68,6 +69,7 @@ PAGE_NAME = "nspire_ai.tns"
 NDLESS_RESOURCES = "ndless_resources.tns"
 NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
 CHECK_FIRST = "Run Check calculator before installing."
+RECHECK_PAGE = "Run Check calculator before replacing NspireAI."
 DIFFERENT_CALCULATOR = "A different calculator is connected; check it again"
 STOP_BRIDGE_FIRST = "Stop the bridge first"
 COPYING_CALCULATOR_FILES = "Copying files to the calculator…"
@@ -76,7 +78,9 @@ CALCULATOR_REFUSALS = (
     DIFFERENT_CALCULATOR,
     "The calculator OS changed; check it again",
     "Could not list the calculator files. Run Check calculator.",
+    RECHECK_PAGE,
 )
+PAGE_HASH_FORMAT = re.compile(r"[0-9a-f]{64}")
 API_MODEL_FORMAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 PROBLEM = re.compile(r"SEVERE|Traceback|ERR |ERROR|DISCONNECTED|Exception|refus|failed", re.I)
 ENV_KEYS = ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT")
@@ -203,8 +207,16 @@ def require_install_check(check: dict) -> None:
         raise UserError(CHECK_FIRST)
 
 
+def bundled_page_hash(page: Path) -> str:
+    try:
+        with page.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+    except OSError:
+        raise UserError("Could not read the bundled NspireAI calculator file.") from None
+
+
 def confirm_page_replacement(check: dict) -> bool:
-    return check.get("page") is True and check.get("pageSize") is None
+    return check.get("page") is True and check.get("pageSha256") != bundled_page_hash(calculator_files()[0])
 
 
 def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: Optional[bool],
@@ -348,10 +360,10 @@ class AppCore:
         result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
         result.update({field: record[field] if type(record.get(field)) is bool else None
                        for field in ("ndlessFolder", "page")})
-        identity, names, size = (record.get(field) for field in ("id", "ndlessFiles", "pageSize"))
+        identity, names, page_hash = (record.get(field) for field in ("id", "ndlessFiles", "pageSha256"))
         result.update(id=identity if isinstance(identity, str) and identity.strip() else None,
                       ndlessFiles=names if isinstance(names, list) and all(isinstance(name, str) for name in names) else None,
-                      pageSize=size if type(size) is int and size > 0 else None)
+                      pageSha256=page_hash if isinstance(page_hash, str) and PAGE_HASH_FORMAT.fullmatch(page_hash) else None)
         self.set_app_setting("last_calculator_check", result)
         return result
 
@@ -371,13 +383,16 @@ class AppCore:
             page, ndless = calculator_files()
             if not page.is_file():
                 raise UserError("The NspireAI calculator file is missing.")
+            page_hash = bundled_page_hash(page)
+            replacement_needed = check.get("page") is True and check.get("pageSha256") != page_hash
+            if replacement_needed and not replace_page:
+                raise UserError(RECHECK_PAGE)
             files = bundled_ndless_files(ndless)
             if ndless / NDLESS_RESOURCES not in files:
                 raise UserError("The bundled Ndless files are missing.")
-            replace_unknown = replace_page and confirm_page_replacement(check)
             progress(COPYING_CALCULATOR_FILES)
             output = self._calculator_command("install", check["id"], check["os"], str(page),
-                                              "true" if replace_unknown else "false", *map(str, files),
+                                              "true" if replacement_needed else "false", *map(str, files),
                                               timeout=INSTALL_TIMEOUT)
             try:
                 record = self._check_record(output, count=2)
@@ -386,7 +401,8 @@ class AppCore:
             if record.get("id") != check["id"]:
                 raise UserError(DIFFERENT_CALCULATOR)
             result = self._save_calculator_check(record)
-            if result["page"] is not True or ndless_present(result, files) is not True:
+            if (result["page"] is not True or result["pageSha256"] != page_hash
+                    or ndless_present(result, files) is not True):
                 raise UserError("Could not confirm all the files after the copy. Run Check calculator.")
             return result
 

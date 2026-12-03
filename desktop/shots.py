@@ -9,12 +9,15 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
-from .core import (CHECK_FIRST, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR,
+from .core import (CHECK_FIRST, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR, RECHECK_PAGE,
                    bundled_ndless_files, calculator_files, setup_steps)
 from .support import compatibility
 
 FILES_READY = dict(ndlessFolder=True, ndlessFiles=[path.name for path in bundled_ndless_files(calculator_files()[1])],
-                   page=True, pageSize=4096)
+                   page=True)
+EXAMPLE_OLD_PAGE_SHA256 = "0" * 64
+CONTEXT_CUT_PACKS = [dict(name="Calculus", files=["notes.txt"], tokens=1800, cut=True),
+                     dict(name="Linear algebra", files=[], tokens=0, cut=True)]
 SETUP_DONE = setup_steps(ti_found=True, student_running=False, connected=True, check=FILES_READY,
                          signed_in=True, api_key_saved=False)
 SETUP_INCOMPLETE = setup_steps(ti_found=True, student_running=False, connected=None, check={},
@@ -65,7 +68,11 @@ STATES = {
     "install-confirm": dict(setupSteps=SETUP_INCOMPLETE,
                             lastCheck=checked("CX II CAS", "6.4.0.74", page=False)),
     "install-replace": dict(setupSteps=SETUP_INCOMPLETE,
-                            lastCheck=checked("CX II CAS", "6.4.0.74", page=True, pageSize=None)),
+                            lastCheck=checked("CX II CAS", "6.4.0.74", page=True,
+                                              pageSha256=EXAMPLE_OLD_PAGE_SHA256)),
+    "install-unreadable-page": dict(setupSteps=SETUP_INCOMPLETE,
+                                    lastCheck=checked("CX II CAS", "6.4.0.74", page=True, pageSha256=None)),
+    "install-recheck-page": dict(setupSteps=SETUP_INCOMPLETE),
     "install-copying": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
                             calculatorProgress=COPYING_CALCULATOR_FILES),
     "install-different-device": dict(setupSteps=SETUP_INCOMPLETE,
@@ -88,6 +95,7 @@ NOTICES = {
     "home-check-blocked-student": ("warning", "Close TI-Nspire Student Software first", ""),
     "home-check-timeout": ("warning", "The calculator did not answer in time. Check the USB cable and try again.", ""),
     "home-install-check-first": ("warning", CHECK_FIRST, ""),
+    "home-install-recheck-page": ("warning", RECHECK_PAGE, ""),
     "home-install-different-device": ("warning", DIFFERENT_CALCULATOR, ""),
     "home-check-multiple-devices": ("warning", "More than one calculator is connected; unplug the others", ""),
     "home-check-usb-busy": ("warning", "Stop the bridge first", ""),
@@ -107,6 +115,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
         steps.append((f"home-{name}", 0, state))
     steps.append(("home-setup-narrow", 0, STATES["setup-first-run"]))
     steps.append(("context", 1, STATES["stopped"]))
+    steps.append(("context-cache-limit", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
     steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
@@ -145,10 +154,14 @@ def capture(app, window, controller, folder: Path, scheme: str):
         window.setHeight(1250 if name == "settings-full" else normal_height)
         key_input.setProperty("text", "example" if name == "settings-advanced-input" else "")
         controller._set(**(defaults | state))
+        if page == 1:
+            controller._context_packs = CONTEXT_CUT_PACKS if name == "context-cache-limit" else []
+            controller.contextPacksChanged.emit()
         window.setProperty("currentPage", page)
         if page == 2:
             QTimer.singleShot(100, lambda: settings.scrollToAdvanced(name.startswith("settings-advanced")))
-        if name in ("home-install-confirm", "home-install-replace", "home-install-unsupported", "home-install-unknown"):
+        if name in ("home-install-confirm", "home-install-replace", "home-install-unreadable-page",
+                    "home-install-unsupported", "home-install-unknown"):
             with_check = controller.state["lastCheck"]
             # Screenshot mode uses a temporary profile and never contacts the calculator.
             controller.core.set_app_setting("last_calculator_check", with_check)

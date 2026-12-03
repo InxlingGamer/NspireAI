@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import json
 import tempfile
 import threading
 import time
@@ -137,6 +138,34 @@ class ToolLoopTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
+    def test_api_redirect_is_an_error_and_does_not_resend_the_request(self):
+        import httpx2
+        from unittest.mock import patch
+        from bridge.bridge import OpenAIBackend
+        from bridge.chatgpt_auth import ChatGPTError
+
+        requests = []
+
+        class RedirectBody(httpx2.SyncByteStream):
+            def __iter__(self):
+                raise AssertionError("redirect body was read")
+
+        def handler(request):
+            requests.append(request)
+            return httpx2.Response(307, headers={"Location": "https://other.invalid/v1/responses"},
+                                   stream=RedirectBody())
+
+        def client(**kwargs):
+            return httpx2.Client(transport=httpx2.MockTransport(handler), **kwargs)
+
+        with patch("openai.DefaultHttpxClient", side_effect=client):
+            backend = OpenAIBackend("model", "fake", "https://api.invalid/v1")
+            self.addCleanup(backend.client.close)
+            with self.assertRaisesRegex(ChatGPTError, "HTTP redirect \\(307\\)"):
+                backend.answer("Private question")
+        self.assertEqual([str(request.url) for request in requests], ["https://api.invalid/v1/responses"])
+        self.assertEqual(backend.messages, [])
+
     def test_sdk_completion_caps_success_and_error_before_parsing(self):
         import httpx2
         from unittest.mock import patch
@@ -203,12 +232,48 @@ class SetupTests(unittest.TestCase):
             ]))))
             backend = make_backend("openai", "api-model", "test-key", "https://api.invalid/v1", 17)
             self.assertIsInstance(backend, OpenAIBackend)
+            http.assert_called_once_with(follow_redirects=False)
             sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17,
                                         http_client=http.return_value)
             self.assertEqual(backend.answer("Question"), "API answer")
             stream.assert_called_once_with(model="api-model",
                 input=[{"role": "user", "content": "Question"}], store=False, stream=True)
             backend.reset()
+            self.assertEqual(backend.messages, [])
+
+    def test_api_stream_saves_refusals_and_marks_incomplete_answers(self):
+        from unittest.mock import Mock, patch
+        from bridge.bridge import ANSWER_CUT_NOTE, OpenAIBackend
+        from bridge.chatgpt_auth import ChatGPTError
+
+        refusal = "I cannot help with that request."
+        partial = "This is the start of the answer."
+
+        def terminal(kind, *parts):
+            return {"type": kind, "response": {"output": [{"type": "message", "content": parts}]}}
+
+        cases = (
+            ([terminal("response.completed", {"type": "refusal", "refusal": refusal})], refusal),
+            ([{"type": "response.refusal.delta", "delta": refusal}, terminal("response.completed")], refusal),
+            ([terminal("response.incomplete", {"type": "output_text", "text": partial})],
+             f"{partial}\n\n{ANSWER_CUT_NOTE}"),
+            ([{"type": "response.output_text.delta", "delta": partial}], f"{partial}\n\n{ANSWER_CUT_NOTE}"),
+            ([terminal("response.incomplete")], ANSWER_CUT_NOTE),
+        )
+        with patch("openai.OpenAI") as sdk, patch("bridge.bridge.sdk_http_client"):
+            backend = OpenAIBackend("model")
+            stream = sdk.return_value.responses.with_streaming_response.create
+            for events, expected in cases:
+                with self.subTest(events=events):
+                    backend.reset()
+                    wire = [f"data: {json.dumps(event)}\n\n".encode("utf-8") for event in events]
+                    stream.return_value = nullcontext(Mock(iter_bytes=Mock(return_value=iter(wire))))
+                    self.assertEqual(backend.answer("Question"), expected)
+                    self.assertEqual(backend.messages[-1], {"role": "assistant", "content": expected})
+            backend.reset()
+            stream.return_value = nullcontext(Mock(iter_bytes=Mock(return_value=iter(()))))
+            with self.assertRaisesRegex(ChatGPTError, "stream ended before completion"):
+                backend.answer("Question")
             self.assertEqual(backend.messages, [])
 
     def test_backend_choices_and_windows_default_helper(self):

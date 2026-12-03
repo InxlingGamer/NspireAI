@@ -1,6 +1,7 @@
 """Cached context pack text sent with every question in a bound chat."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -15,11 +16,18 @@ from .localfiles import BAD_FILE_ERRORS, MAX_CACHE_BYTES, read_object, warn_bad_
 from .wordcomplete import MAX_CONTEXT_FILE_BYTES
 
 log = logging.getLogger(__name__)
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 DEFAULT_MAX_CHARS = 240_000
 EXTRACTION_MULTIPLIER = 2
+CONTEXT_CACHE_BUDGET_BYTES = MAX_CACHE_BYTES - 1024
+MAX_JSON_BYTES_PER_CHAR = 6   # A JSON control-character escape is \u00XX.
+JSON_PAGE_OVERHEAD_BYTES = 3  # Quotes and a comma.
 CUT_NOTE = ("\n[The context pack material was cut here: the pack is larger than the "
             "NSPIREAI_PACK_MAX_CHARS limit.]")
+
+
+def _json_size(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 @dataclass
@@ -65,21 +73,20 @@ class ContextPacks:
         self.max_chars = max_chars
         self._lock = threading.RLock()
         self._files: Optional[dict] = None
-        self._formatted: dict[tuple, tuple[str, bool]] = {}
         self._warned: set[tuple[str, int]] = set()
         self._skipped: set[tuple[str, str]] = set()
 
     def list(self) -> list[Pack]:
-        """The direct context pack folders, with current text sizes."""
+        """The direct context pack folders, with estimated text sizes."""
         with self._lock:
             return [pack for pack, _ in self._scan()]
 
     def text(self, name: str) -> Optional[str]:
         """Formatted text only for an exact, currently listed context pack name."""
         with self._lock:
-            for pack, text in self._scan():
+            for pack, cut in self._scan():
                 if pack.name == name:
-                    return text or None
+                    return self._format(pack.name, pack.files, self._files, cut) or None
             return None
 
     def refresh(self) -> None:
@@ -101,12 +108,12 @@ class ContextPacks:
             warn_bad_file(log, self.cache_path)
         return {}, True
 
-    def _scan(self) -> list[tuple[Pack, str]]:
+    def _scan(self) -> list[tuple[Pack, bool]]:
         changed = False
         if self._files is None:
             self._files, changed = self._read_cache()
         seen: dict[str, dict] = {}
-        formatted: dict[tuple, tuple[str, bool]] = {}
+        cache_remaining = CONTEXT_CACHE_BUDGET_BYTES - _json_size({"version": CACHE_VERSION, "files": {}})
         result = []
         try:
             root = self.context_dir.resolve()
@@ -130,7 +137,6 @@ class ContextPacks:
             if not paths:
                 continue
             files = []
-            signature = []
             remaining = self.max_chars * EXTRACTION_MULTIPLIER
             cut = False
             for path in paths:
@@ -148,58 +154,59 @@ class ContextPacks:
                 if stat.st_size > MAX_CONTEXT_FILE_BYTES:
                     self._warn_skip(key, relative, "larger than 100 MB")
                     continue
-                if remaining <= 0:
+                target = resolved.relative_to(root).as_posix()
+                entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target, "pages": [],
+                         "cut": False, "budget": CONTEXT_CACHE_BUDGET_BYTES}
+                metadata_bytes = _json_size({key: entry}) - 1  # Include the separator between entries.
+                max_pages = wordcomplete.MAX_CONTEXT_PDF_PAGES if resolved.suffix.lower() == ".pdf" else 1
+                page_space = cache_remaining - metadata_bytes - max_pages * JSON_PAGE_OVERHEAD_BYTES
+                budget = min(remaining, page_space // MAX_JSON_BYTES_PER_CHAR)
+                if budget <= 0:
                     cut = True
                     break
-                target = resolved.relative_to(root).as_posix()
-                entry = self._files.get(key)
-                pages = entry.get("pages") if isinstance(entry, dict) else None
-                valid = (isinstance(pages, list) and len(pages) <= wordcomplete.MAX_CONTEXT_PDF_PAGES
+                cached = self._files.get(key)
+                pages = cached.get("pages") if isinstance(cached, dict) else None
+                valid = (isinstance(pages, list) and len(pages) <= max_pages
                          and all(isinstance(page, str) for page in pages)
-                         and type(entry.get("budget")) is int
-                         and type(entry.get("cut")) is bool)
-                if entry is not None and not valid:
+                         and type(cached.get("budget")) is int
+                         and type(cached.get("cut")) is bool)
+                if cached is not None and not valid:
                     warn_bad_file(log, self.cache_path)
-                if not (valid and entry.get("m") == stat.st_mtime_ns
-                        and entry.get("s") == stat.st_size
-                        and entry.get("path") == target and sum(map(len, pages)) <= remaining
-                        and (not entry["cut"] or entry.get("budget") == remaining)):
+                if (valid and cached.get("m") == stat.st_mtime_ns and cached.get("s") == stat.st_size
+                        and cached.get("path") == target and sum(map(len, pages)) <= budget
+                        and (not cached["cut"] or cached["budget"] == budget)):
+                    entry.update(pages=pages, cut=cached["cut"], budget=budget)
+                else:
                     try:
-                        # Read only through the first character beyond the remaining pack budget.
-                        pages = wordcomplete.extract_pages(resolved, max_chars=remaining + 1)
+                        # Read one extra character to detect a cut.
+                        pages = wordcomplete.extract_pages(resolved, max_chars=budget + 1)
                     except Exception as exc:  # one damaged file must not hide the context pack
                         log.warning("cannot read context pack file %s (%s)", relative, type(exc).__name__)
                         pages = []
-                    over = sum(map(len, pages)) - remaining
+                    over = sum(map(len, pages)) - budget
                     if over > 0:
                         pages[-1] = pages[-1][:-over]
                         if not pages[-1]:
                             pages.pop()
-                    entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target,
-                             "pages": pages, "cut": over > 0,
-                             "budget": remaining}
-                    changed = True
+                    entry.update(pages=pages, cut=over > 0, budget=budget)
+                changed |= entry != cached
                 seen[key] = entry
                 files.append(relative)
-                remaining -= sum(map(len, entry["pages"]))
+                chars = sum(map(len, pages))
+                remaining -= chars
+                cache_remaining -= (metadata_bytes + JSON_PAGE_OVERHEAD_BYTES * len(pages)
+                                    + MAX_JSON_BYTES_PER_CHAR * chars)
                 cut |= entry["cut"]
-                signature.append((key, target, entry["m"], entry["s"], entry["budget"], entry["cut"]))
-            if not files:
+            if not files and not cut:
                 continue
-            stamp = (cut, tuple(signature))
-            if stamp in self._formatted:
-                text, truncated = self._formatted[stamp]
-            else:
-                text, truncated = self._format(folder.name, files, seen, cut)
-            formatted[stamp] = (text, truncated)
-            result.append((Pack(folder.name, folder, files, len(text), truncated), text))
+            chars = self.max_chars * EXTRACTION_MULTIPLIER - remaining
+            result.append((Pack(folder.name, folder, files, min(chars, self.max_chars), cut or chars > self.max_chars), cut))
         if changed or set(seen) != set(self._files):
             try:
                 wordcomplete._write_json(self.cache_path, {"version": CACHE_VERSION, "files": seen})
             except OSError as exc:
                 log.warning("cannot save %s: %s", self.cache_path, exc)
         self._files = seen
-        self._formatted = formatted
         return result
 
     def _warn_skip(self, key: str, relative: str, reason: str) -> None:
@@ -207,7 +214,7 @@ class ContextPacks:
             log.warning("skipping context pack file %s: %s", relative, reason)
             self._skipped.add((key, reason))
 
-    def _format(self, name: str, files: list[str], entries: dict, cut: bool = False) -> tuple[str, bool]:
+    def _format(self, name: str, files: list[str], entries: dict, cut: bool = False) -> str:
         sections = []
         for relative in files:
             pages = entries[f"{name}/{relative}"]["pages"]
@@ -233,4 +240,4 @@ class ContextPacks:
                 self._warned.add((name, size))
         elif cut:
             text += CUT_NOTE
-        return text, truncated or cut
+        return text

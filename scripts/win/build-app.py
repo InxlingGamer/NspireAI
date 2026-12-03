@@ -37,7 +37,7 @@ SCRIPTS = ["scripts/win/run_bridge.py", "scripts/probe-nspire-usb.py", "scripts/
            "scripts/pagectl.py", "scripts/contextpacks.py"]
 HELPER_CLASSES = ("NspireNavnetHelper.class", "NspireNavnetHelper$1.class",
                   "NspireNavnetHelper$2.class", "NspireRemoteControl.class",
-                  "NspireRemoteControl$Check.class", "CalculatorInstall.class")
+                  "NspireRemoteControl$Check.class", "CalculatorInstall.class", "CalculatorInstall$FileAction.class")
 HELPER_SOURCES = ("NspireNavnetHelper.java", "NspireRemoteControl.java", "CalculatorInstall.java")
 QML_FILES = ("ContextPage.qml", "Glyph.qml", "HomePage.qml", "InfoBar.qml", "LogPage.qml",
              "Main.qml", "NavItem.qml", "PageHeader.qml", "qmldir", "SectionLabel.qml",
@@ -120,9 +120,18 @@ def bundled_packages(analysis_toc: Path) -> list[str]:
 def public_tag_commit(version: str) -> str:
     tag = f"refs/tags/v{version}"
     try:
-        output = subprocess.check_output(
-            ["git", "ls-remote", PUBLIC_REPO + ".git", tag, tag + "^{}"],
-            cwd=ROOT, text=True, timeout=PUBLIC_TAG_TIMEOUT_SECONDS)
+        # Isolate repository config, URL rewrites and home-based credentials (including netrc).
+        with tempfile.TemporaryDirectory(prefix="nspireai-public-tag-") as directory:
+            env = {name: value for name, value in os.environ.items()
+                   if not name.upper().startswith("GIT_") and name.upper() != "NETRC"}
+            env.update(HOME=directory, USERPROFILE=directory, CURL_HOME=directory,
+                       GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CEILING_DIRECTORIES=str(Path(directory).parent),
+                       GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="")
+            output = subprocess.check_output(
+                ["git", "-c", "credential.helper=", "-c", "http.followRedirects=false",
+                 "ls-remote", PUBLIC_REPO + ".git", tag, tag + "^{}"],
+                cwd=directory, env=env, text=True, timeout=PUBLIC_TAG_TIMEOUT_SECONDS)
     except (OSError, subprocess.SubprocessError):
         return ""
     refs = dict((ref, sha) for sha, ref in (line.split() for line in output.splitlines()))

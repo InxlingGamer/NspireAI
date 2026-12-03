@@ -336,10 +336,11 @@ class Controller(QObject):
             check = self.core.last_calculator_check()
             try:
                 require_install_check(check)
+                replace_page = confirm_page_replacement(check)
             except UserError as exc:
                 self.notice.emit("warning", str(exc), "")
                 return
-            self.confirmInstall.emit(confirm_page_replacement(check))
+            self.confirmInstall.emit(replace_page)
 
     @Slot(bool)
     def installCalculator(self, replace_page=False):
@@ -731,6 +732,7 @@ def run(argv: list[str]) -> int:
 
     if live is not None:
         from .shots import capture_live
+        controller.refreshContextPacks()
         QTimer.singleShot(4000, lambda: capture_live(app, window, live, scheme or "light"))
     elif shots is not None:
         from .shots import capture

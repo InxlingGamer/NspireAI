@@ -22,10 +22,10 @@ def bounded_body_chunks(response, chunks):
         yield chunk
 
 
-def sdk_http_client():
+def sdk_http_client(*, follow_redirects=True):
     """Bound the SDK's underlying stream, including its automatic error reads."""
     from httpx2 import SyncByteStream
-    from openai import DefaultHttpxClient
+    from openai import APIStatusError, DefaultHttpxClient
 
     class BoundedStream(SyncByteStream):
         def __init__(self, response):
@@ -46,6 +46,10 @@ def sdk_http_client():
         request.headers["Accept-Encoding"] = "identity"
 
     def limit_response(response):
+        if not follow_redirects and 300 <= response.status_code < 400:
+            response.close()
+            raise APIStatusError("The OpenAI API returned an HTTP redirect.", response=response, body=None)
         response.stream = BoundedStream(response)
 
-    return DefaultHttpxClient(event_hooks={"request": [request_identity], "response": [limit_response]})
+    return DefaultHttpxClient(follow_redirects=follow_redirects,
+                             event_hooks={"request": [request_identity], "response": [limit_response]})

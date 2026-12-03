@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from types import SimpleNamespace
 
-from bridge import wordcomplete
+from bridge import contextpacks, wordcomplete
 from bridge.contextpacks import CACHE_VERSION, CUT_NOTE, MAX_CONTEXT_FILE_BYTES, ContextPacks, context_instructions
 from scripts.contextpacks import main
 
@@ -52,6 +52,36 @@ class ContextPackTests(unittest.TestCase):
         entries = self.cache()["files"]
         self.assertEqual(set(entries), {"Pack/first.txt", "Pack/second.txt"})
         self.assertEqual(sum(len(page) for entry in entries.values() for page in entry["pages"]), 20)
+
+    def test_total_cache_budget_marks_later_packs_and_formats_only_the_requested_pack(self):
+        for folder in ("A", "B", "C"):
+            self.file(f"{folder}/notes.txt")
+        budget_bytes = 560
+        packs = ContextPacks(self.home, max_chars=200)
+
+        def extract_file(path, max_chars):
+            text = "a" * 45 if path.parent.name == "A" else "\x01" * 200
+            return [text[:max_chars]]
+
+        with patch.object(contextpacks, "CONTEXT_CACHE_BUDGET_BYTES", budget_bytes), \
+                patch.object(wordcomplete, "extract_pages", side_effect=extract_file) as extract, \
+                patch.object(packs, "_format", wraps=packs._format) as format_text:
+            packs.refresh()
+            self.assertEqual([(pack.name, pack.truncated) for pack in packs.list()],
+                             [("A", False), ("B", True), ("C", True)])
+            format_text.assert_not_called()
+            self.assertTrue(packs.text("C").endswith(CUT_NOTE))
+            format_text.assert_called_once()
+            self.assertEqual(format_text.call_args.args[0], "C")
+            self.assertEqual([call.args[0].parent.name for call in extract.call_args_list], ["A", "B"])
+            self.assertTrue(packs.text("B").endswith(CUT_NOTE))
+            self.assertLessEqual(packs.cache_path.stat().st_size, budget_bytes)
+            self.assertEqual(packs._files, self.cache()["files"])
+            self.assertLess(sum(len(page) for entry in packs._files.values() for page in entry["pages"]), 245)
+            extract.reset_mock()
+            reopened = ContextPacks(self.home, max_chars=200)
+            self.assertEqual(reopened.text("B"), packs.text("B"))
+            extract.assert_not_called()
 
     def test_word_scan_skips_oversize_and_rebuilds_invalid_cache(self):
         self.file("small.txt", "visible")
@@ -169,7 +199,7 @@ class ContextPackTests(unittest.TestCase):
         self.assertEqual([p.name for p in packs], ["Alpha", "zoology"])
         self.assertEqual(packs[0].files, ["nested/lect.MD"])
         self.assertEqual(packs[0].path, self.home / "context" / "Alpha")
-        self.assertEqual(packs[0].chars, len(self.packs.text("Alpha")))
+        self.assertEqual(packs[0].chars, len("pack text"))
         self.assertEqual(packs[0].tokens, -(-packs[0].chars * 10 // 33))
 
     def test_txt_md_format_and_cleaning(self):
@@ -230,7 +260,7 @@ class ContextPackTests(unittest.TestCase):
                 self.packs.list()
                 self.packs.text("Pack")
                 self.packs.refresh()
-                format_text.assert_not_called()
+                format_text.assert_called_once()
                 write.assert_not_called()
             self.assertEqual(extract.call_count, 0)
             # A fresh instance uses the on-disk extraction cache too.
@@ -313,7 +343,7 @@ class ContextPackTests(unittest.TestCase):
             packs.refresh()
         self.assertEqual(len(logs.output), 1)
         self.assertTrue(pack.truncated)
-        self.assertEqual(pack.chars, len(packs.text("Pack")))
+        self.assertEqual(pack.chars, packs.max_chars)
 
     def test_environment_cap(self):
         with patch.dict(os.environ, {"NSPIREAI_PACK_MAX_CHARS": "1234"}):

@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import Optional
 
 from .localfiles import MAX_ENV_BYTES, read_bytes, warn_bad_file
-from .model_limits import AnswerBudget
+from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 from .http_limits import sdk_http_client
 
 DEFAULT_OPENAI_MODEL = "gpt-5"
+ANSWER_CUT_NOTE = "[answer cut off]"
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ class OpenAIBackend:
         if base_url:
             kwargs["base_url"] = base_url
         kwargs["timeout"] = timeout
-        self.client = OpenAI(**kwargs, http_client=sdk_http_client())
+        self.client = OpenAI(**kwargs, http_client=sdk_http_client(follow_redirects=False))
         self.model = model
         self.messages: list[dict[str, str]] = []
         self._answer_lock = threading.Lock()
@@ -107,33 +108,51 @@ class OpenAIBackend:
         return budget.run(self._answer_lock, self._response, messages, budget)
 
     def _response(self, messages, budget):
+        from openai import APIStatusError
+
         from .chatgpt_auth import ChatGPTError
         from .chatgpt_backend import sse_events, sse_lines
 
-        with self.client.responses.with_streaming_response.create(
-                model=self.model, input=messages, store=False, stream=True) as response:
-            for event in sse_events(sse_lines(response.iter_bytes())):
-                budget.check()
-                kind = event.get("type")
-                if kind == "response.output_text.delta":
-                    budget.add(event.get("delta", ""))
-                if kind in ("response.completed", "response.incomplete"):
-                    text = []
-                    size = 0
-                    for item in event.get("response", {}).get("output", []):
-                        if item.get("type") == "message":
-                            for part in item.get("content", []):
-                                if part.get("type") == "output_text":
-                                    value = part.get("text", "")
-                                    size += len(value)
-                                    text.append(value)
-                    from .model_limits import MAX_ANSWER_CHARS
-                    if size > MAX_ANSWER_CHARS:
-                        raise ChatGPTError("ChatGPT answer was too long")
-                    return "".join(text)
-                if kind in ("response.failed", "error"):
-                    raise ChatGPTError("ChatGPT response failed; check the PC log.")
-        raise ChatGPTError("ChatGPT stream ended before completion; try again.")
+        chunks = []
+        incomplete = True
+        try:
+            with self.client.responses.with_streaming_response.create(
+                    model=self.model, input=messages, store=False, stream=True) as response:
+                for event in sse_events(sse_lines(response.iter_bytes())):
+                    budget.check()
+                    kind = event.get("type")
+                    if kind in ("response.output_text.delta", "response.refusal.delta"):
+                        delta = event.get("delta", "")
+                        if not isinstance(delta, str):
+                            raise ChatGPTError("ChatGPT returned an invalid stream.")
+                        if delta:
+                            chunks.append(budget.add(delta))
+                    elif kind in ("response.completed", "response.incomplete"):
+                        fields = {"output_text": "text", "refusal": "refusal"}
+                        final = [part.get(fields[part["type"]], "")
+                                 for item in event.get("response", {}).get("output", [])
+                                 if item.get("type") == "message"
+                                 for part in item.get("content", []) if part.get("type") in fields]
+                        if sum(map(len, final)) > MAX_ANSWER_CHARS:
+                            raise ChatGPTError("ChatGPT answer was too long")
+                        chunks = final if any(final) else chunks
+                        incomplete = kind == "response.incomplete"
+                        break
+                    elif kind in ("response.failed", "error"):
+                        raise ChatGPTError("ChatGPT response failed; check the PC log.")
+                else:
+                    if not chunks:
+                        raise ChatGPTError("ChatGPT stream ended before completion; try again.")
+        except APIStatusError as exc:
+            if 300 <= exc.status_code < 400:
+                raise ChatGPTError(f"The OpenAI API returned an HTTP redirect ({exc.status_code}).") from None
+            raise
+        answer = "".join(chunks)
+        if incomplete:
+            suffix = f"\n\n{ANSWER_CUT_NOTE}"
+            answer = answer[:MAX_ANSWER_CHARS - len(suffix)].rstrip()
+            return answer + suffix if answer else ANSWER_CUT_NOTE
+        return answer
 
 
 THINK_PREFIX = "#think:"

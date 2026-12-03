@@ -9,7 +9,7 @@ ScrollView {
     property bool active: false
     contentWidth: availableWidth
     clip: true
-    onActiveChanged: if (active) app.refreshContextPacks()
+    onActiveChanged: if (active && !screenshotMode) app.refreshContextPacks()
 
     property string addFilesTo: ""
 
@@ -82,7 +82,9 @@ ScrollView {
                 required property var modelData
                 glyph: Theme.iconContextPack
                 title: modelData.name
-                description: modelData.files.length === 0 ? "No files yet: add PDFs, txt or md files"
+                description: modelData.files.length === 0
+                    ? (modelData.cut ? "No reference text is sent (context cache size limit)."
+                                     : "No files yet: add PDFs, txt or md files")
                     : modelData.files.length + (modelData.files.length === 1 ? " file" : " files")
                       + ", about " + Math.max(1, Math.round(modelData.tokens / 1000)) + "k tokens per question"
                       + (modelData.cut ? ". Only the first part is sent (size limit)." : "")

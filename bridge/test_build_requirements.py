@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -38,6 +39,33 @@ class BuildRequirementsTests(unittest.TestCase):
             self.assertTrue(url.endswith("/tree/v2.1"))
             tag.return_value = "head"
             self.assertEqual(build.verify_public_tag("2.1", "head"), url)
+
+    def test_public_tag_lookup_uses_anonymous_git_outside_the_checkout(self):
+        build = self.load_build_script("build-app")
+        inherited = {"GIT_DIR": str(build.ROOT / ".git"), "GIT_CONFIG_COUNT": "1",
+                     "GIT_CONFIG_KEY_0": "credential.helper", "GIT_CONFIG_VALUE_0": "fake-helper",
+                     "GIT_ASKPASS": "fake-askpass", "GIT_CONFIG_GLOBAL": "fake-global",
+                     "GIT_CONFIG_SYSTEM": "fake-system", "GIT_TERMINAL_PROMPT": "1", "NETRC": "fake-netrc"}
+
+        def run(args, *, cwd, env, text, timeout):
+            self.assertEqual(args, ["git", "-c", "credential.helper=", "-c", "http.followRedirects=false",
+                                    "ls-remote", "https://github.com/InxlingGamer/NspireAI.git",
+                                    "refs/tags/v2.1", "refs/tags/v2.1^{}"])
+            self.assertEqual({key: value for key, value in env.items() if key.startswith("GIT_")},
+                             {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                              "GIT_CEILING_DIRECTORIES": str(Path(cwd).parent),
+                              "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""})
+            self.assertEqual(env["HOME"], cwd)
+            self.assertEqual(env["USERPROFILE"], cwd)
+            self.assertEqual(env["CURL_HOME"], cwd)
+            self.assertNotIn("NETRC", env)
+            self.assertFalse((Path(cwd) / ".git").exists())
+            self.assertTrue(text)
+            self.assertEqual(timeout, build.PUBLIC_TAG_TIMEOUT_SECONDS)
+            return "tag-object\trefs/tags/v2.1\ncommit\trefs/tags/v2.1^{}\n"
+
+        with mock.patch.dict(os.environ, inherited), mock.patch.object(build.subprocess, "check_output", side_effect=run):
+            self.assertEqual(build.public_tag_commit("2.1"), "commit")
 
     def test_release_verifies_hashes_and_archives_the_staged_page(self):
         build = self.load_build_script("build-app")

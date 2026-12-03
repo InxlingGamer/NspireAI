@@ -1,5 +1,6 @@
 """AppCore tests Windows start / stop / status behaviour (no USB, no real bridge)."""
 from pathlib import Path
+import hashlib
 import json
 import os
 import shutil
@@ -232,6 +233,9 @@ class DiagnosticsTests(Base):
 
 
 class CalculatorSetupTests(Base):
+    PAGE_CONTENT = b"fake TNS"
+    PAGE_HASH = hashlib.sha256(PAGE_CONTENT).hexdigest()
+    OLD_PAGE_HASH = hashlib.sha256(b"old page").hexdigest()
     INSTALLER_NAME = "ndless_installer.tns"
 
     def setUp(self):
@@ -245,7 +249,7 @@ class CalculatorSetupTests(Base):
         return dict(dict(name="My calculator", platformName="TI-Nspire CX II CAS", os="6.4.0.74",
                          id="serial:fake", nodeType=77, hardwareVersion=8, ndlessFolder=True,
                          ndlessFiles=["ndless.cfg.tns", cls.INSTALLER_NAME, core.NDLESS_RESOURCES],
-                         page=True, pageSize=8), **updates)
+                         page=True, pageSha256=cls.PAGE_HASH), **updates)
 
     def test_support_verdicts_and_unverified_ids(self):
         from desktop.support import compatibility
@@ -277,7 +281,7 @@ class CalculatorSetupTests(Base):
         self.assertTrue(result["time"])
         self.assertIsNone(result["ndlessFiles"])
         self.assertEqual(result["id"], record["id"])
-        self.assertEqual(result["pageSize"], 8)
+        self.assertEqual(result["pageSha256"], self.PAGE_HASH)
         self.assertNotIn("hardwareVersion", result)
         logged = json.loads(self.core.log_lines()[-1][6:])
         self.assertNotIn("id", logged)
@@ -379,17 +383,32 @@ class CalculatorSetupTests(Base):
             self.core.check_calculator()
         self.core.remote.assert_called_once()
 
-    def test_page_replacement_flag_requires_confirmation_and_missing_size(self):
+    def test_page_replacement_requires_confirmation_for_different_or_unreadable_hash(self):
         self.stage_calculator_files()
         after = self.record()
-        for page, size, confirm, expected in ((True, None, True, "true"), (True, None, False, "false"),
-                                              (True, 8, True, "false"), (False, None, True, "false")):
-            with self.subTest(page=page, size=size, confirm=confirm):
-                self.save_check(page=page, pageSize=size)
-                before = self.record(page=page, pageSize=size)
+        for page, page_hash, replacement in ((True, self.OLD_PAGE_HASH, True), (True, None, True),
+                                             (True, self.PAGE_HASH, False), (False, None, False)):
+            with self.subTest(page=page, page_hash=page_hash):
+                check = self.save_check(page=page, pageSha256=page_hash)
+                self.assertEqual(core.confirm_page_replacement(check), replacement)
+                before = self.record(page=page, pageSha256=page_hash)
                 self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
-                self.core.install_calculator(mock.Mock(), replace_page=confirm)
-                self.assertEqual(self.core.remote.call_args.args[0][4], expected)
+                if replacement:
+                    with self.assertRaisesRegex(UserError, core.RECHECK_PAGE):
+                        self.core.install_calculator(mock.Mock())
+                    self.core.remote.assert_not_called()
+                self.core.install_calculator(mock.Mock(), replace_page=replacement)
+                self.assertEqual(self.core.remote.call_args.args[0][4], str(replacement).lower())
+
+    def test_install_requires_the_final_page_hash_to_match_the_bundle(self):
+        self.stage_calculator_files()
+        before = self.record(page=False, pageSha256=None)
+        self.save_check(page=False, pageSha256=None)
+        after = self.record(pageSha256=self.OLD_PAGE_HASH)
+        self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
+        with self.assertRaisesRegex(UserError, "Could not confirm all the files"):
+            self.core.install_calculator(mock.Mock())
+        self.assertTrue(core.confirm_page_replacement(self.core.last_calculator_check()))
 
     def test_usb_mutex_busy_blocks_check_and_install_across_profiles(self):
         self.core.remote = mock.Mock()
@@ -410,7 +429,7 @@ class CalculatorSetupTests(Base):
         self.ndless.mkdir(parents=True)
         for path in (self.page, self.ndless / core.NDLESS_RESOURCES,
                      self.ndless / "ndless.cfg.tns", self.ndless / self.INSTALLER_NAME):
-            path.write_bytes(b"fake TNS")
+            path.write_bytes(self.PAGE_CONTENT)
         fake_files = mock.patch.object(core, "calculator_files", return_value=(self.page, self.ndless))
         fake_files.start()
         self.addCleanup(fake_files.stop)
@@ -583,10 +602,14 @@ class AccountControllerTests(Base):
         self.controller.requestInstall()
         self.assertEqual(notices[-1], ("warning", rejected["message"], ""))
         self.assertEqual(confirmations, [])
-        self.core._save_calculator_check(CalculatorSetupTests.record(pageSize=None))
-        with mock.patch.object(self.core, "install_calculator", return_value={}) as install:
-            self.controller.requestInstall()
-            self.assertEqual(confirmations, [True])
+        cases = ((False, None, False), (True, None, True), (True, CalculatorSetupTests.OLD_PAGE_HASH, True),
+                 (True, CalculatorSetupTests.PAGE_HASH, False))
+        with mock.patch.object(core, "bundled_page_hash", return_value=CalculatorSetupTests.PAGE_HASH), \
+                mock.patch.object(self.core, "install_calculator", return_value={}) as install:
+            for page, page_hash, replace in cases:
+                self.core._save_calculator_check(CalculatorSetupTests.record(page=page, pageSha256=page_hash))
+                self.controller.requestInstall()
+                self.assertEqual(confirmations[-1], replace)
             install.assert_not_called()
             self.controller.installCalculator(True)
             install.assert_called_once_with(mock.ANY, replace_page=True)

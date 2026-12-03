@@ -130,12 +130,15 @@ public final class NspireRemoteControl {
         return quoted.append('"').toString();
     }
 
-    private record Check(String id, String os, String folderName, Set<String> files,
-                         Boolean page, String pageName, Long pageSize, String json) { }
+    private record Check(String folderName, Set<String> files, Boolean page, String pageName,
+                         String pageSha256, String json) { }
 
-    private static Check check(NavNetCommProxy proxy, INodeID node) {
+    private static Check check(NavNetCommProxy proxy, INodeID node, String expectedId, String expectedOs) {
         INodeInfo info = orNull(() -> proxy.getNodeInfo(node));
         var software = orNull(() -> info.getNodeSWVersionsInfo());
+        String id = stableId(info);
+        String os = orNull(() -> version(software.getVersion()));
+        if (expectedId != null) CalculatorInstall.verifyDevice(expectedId, id, expectedOs, os);
         var platform = orNull(() -> info.getPlatformInfo());
         var documents = orNull(() -> proxy.enumDirectory(node, DOCUMENTS));
         if (documents != null && documents.stream().anyMatch(entry -> {
@@ -152,9 +155,8 @@ public final class NspireRemoteControl {
         var pageEntry = documents == null ? null : findEntry(documents, NSPIREAI_PAGE, false);
         Boolean page = documents == null ? null : pageEntry != null;
         String pageName = pageEntry == null ? NSPIREAI_PAGE : entryName(pageEntry);
-        Long pageSize = pageEntry != null && pageEntry.getSize() > 0 ? pageEntry.getSize() : null;
-        String id = stableId(info);
-        String os = orNull(() -> version(software.getVersion()));
+        String pageSha256 = pageEntry == null ? null : orNull(() -> CalculatorInstall.readbackHash(
+                local -> proxy.receiveFileFromNode(node, pageName, local)));
         String json = "{\"name\":" + jsonValue(orNull(() -> info.getName()))
                 + ",\"id\":" + jsonValue(id)
                 + ",\"nodeType\":" + jsonValue(orNull(() -> info.getNodeTypeCode()))
@@ -166,8 +168,8 @@ public final class NspireRemoteControl {
                 + ",\"ndlessFolder\":" + jsonValue(folder)
                 + ",\"ndlessFiles\":" + jsonValue(files)
                 + ",\"page\":" + jsonValue(page)
-                + ",\"pageSize\":" + jsonValue(pageSize) + "}";
-        return new Check(id, os, folderName, files, page, pageName, pageSize, json);
+                + ",\"pageSha256\":" + jsonValue(pageSha256) + "}";
+        return new Check(folderName, files, page, pageName, pageSha256, json);
     }
 
     private static void printCheck(Check check) {
@@ -184,7 +186,7 @@ public final class NspireRemoteControl {
         String expectedId = args[1];
         String expectedOs = args[2];
         File page = new File(args[3]);
-        boolean replaceUnknown = Boolean.parseBoolean(args[4]);
+        boolean replacePage = Boolean.parseBoolean(args[4]);
         if (!page.isFile() || !NSPIREAI_PAGE.equals(page.getName()))
             throw new IllegalArgumentException("install requires a bundled " + NSPIREAI_PAGE);
         List<File> files = new ArrayList<>();
@@ -195,12 +197,16 @@ public final class NspireRemoteControl {
             files.add(source);
         }
 
-        Check before = check(proxy, node);
-        CalculatorInstall.verifyDevice(expectedId, before.id(), expectedOs, before.os());
+        Check before = check(proxy, node, expectedId, expectedOs);
         printCheck(before);
         if (before.files() == null)
             throw new IllegalStateException("Could not list the calculator files. Run Check calculator.");
-        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSize(), page.length(), replaceUnknown);
+        String bundledHash = CalculatorInstall.sha256(page.toPath());
+        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSha256(), bundledHash, replacePage);
+        CalculatorInstall.FileAction deleteFailedUpload = remote -> {
+            verifyConnectedCalculator(proxy, expectedId);
+            proxy.deleteFileFromNode(node, DOCUMENTS + remote);
+        };
         boolean createNdless = before.folderName() == null;
         String folderName = createNdless ? NDLESS : before.folderName();
         Set<String> existing = new LinkedHashSet<>(before.files());
@@ -208,17 +214,15 @@ public final class NspireRemoteControl {
             String name = source.getName();
             if (!CalculatorInstall.needsNdlessFile(existing, name)) continue;
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, source.getPath(), folderName + "/" + name, createNdless);
+            put(proxy, node, source.getPath(), folderName + "/" + name, createNdless, deleteFailedUpload);
             createNdless = false;
             existing.add(name);
         }
         if (copyPage) {
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, page.getPath(), before.pageName(), false);
+            put(proxy, node, page.getPath(), before.pageName(), false, deleteFailedUpload);
         }
-        Check after = check(proxy, node);
-        CalculatorInstall.verifyDevice(expectedId, after.id(), expectedOs, after.os());
-        printCheck(after);
+        printCheck(check(proxy, node, expectedId, expectedOs));
     }
 
     private static void saveScreen(NavNetCommProxy proxy, INodeID node, String path) throws Exception {
@@ -315,24 +319,17 @@ public final class NspireRemoteControl {
             "fc7f3e32dec85b5e860cbd03e080e52d149dbabba63b552137ccf897bd063471"
     );
 
-    private static String sha256(byte[] bytes) throws Exception {
-        byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes);
-        StringBuilder hex = new StringBuilder();
-        for (byte value : digest) hex.append(String.format("%02x", value & 255));
-        return hex.toString();
-    }
-
     /* Upload a .tns and read it back; the copy on the handheld must match byte
      * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
      * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
     private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
-                            boolean createNdless) throws Exception {
+                            boolean createNdless, CalculatorInstall.FileAction deleteFailedUpload) throws Exception {
         File source = new File(local);
         if (!source.isFile() || !source.getName().endsWith(TNS)
                 || !remote.toLowerCase(java.util.Locale.ROOT).endsWith(TNS))
             throw new IllegalArgumentException("put requires an existing .tns and a .tns destination");
-        byte[] bytes = java.nio.file.Files.readAllBytes(source.toPath());
-        String want = sha256(bytes);
+        long size = source.length();
+        String want = CalculatorInstall.sha256(source.toPath());
         if (KNOWN_BAD_SHA256.contains(want))
             throw new IllegalArgumentException("refusing a build recorded as crashing or rejected: " + want);
         if (createNdless) {
@@ -341,22 +338,14 @@ public final class NspireRemoteControl {
             proxy.mkDir(node, DOCUMENTS + NDLESS);
         }
         proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
-        java.nio.file.Path back = java.nio.file.Files.createTempFile("nspireai-readback", ".tns");
-        try {
-            java.nio.file.Files.delete(back);
-            proxy.receiveFileFromNode(node, remote, back.toString());
-            String got = sha256(java.nio.file.Files.readAllBytes(back));
-            if (!got.equals(want))
-                throw new IllegalStateException("readback mismatch for " + remote + ": " + got + " != " + want);
-        } finally {
-            java.nio.file.Files.deleteIfExists(back);
-        }
-        System.out.println("PUT " + remote + " bytes=" + bytes.length + " sha256=" + want + " verified");
+        CalculatorInstall.verifyUpload(remote, want, back -> proxy.receiveFileFromNode(node, remote, back),
+                deleteFailedUpload);
+        System.out.println("PUT " + remote + " bytes=" + size + " sha256=" + want + " verified");
     }
 
     private static void usage() {
         System.err.println("usage: NspireRemoteControl info|check|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put [--create-ndless] <local.tns> <remote.tns> [...]");
-        System.err.println("install: install <expected-id> <expected-os> <nspire_ai.tns> <replace-unknown:true|false> <ndless.tns> [...]");
+        System.err.println("install: install <expected-id> <expected-os> <nspire_ai.tns> <replace-page:true|false> <ndless.tns> [...]");
         System.err.println("key names use TI tokens such as ~home~, ~menu~, ~down~, ~enter~");
         System.err.println("diagnostics: download <remote> <absolute-new-local-path>|verify-program <local.tns>|delete-legacy <approved-path>...|remove-failed-program");
     }
@@ -374,7 +363,7 @@ public final class NspireRemoteControl {
             INodeID node = waitForNode(proxy);
             String command = args[0];
             if (command.equals("check") && args.length == 1) {
-                printCheck(check(proxy, node));
+                printCheck(check(proxy, node, null, null));
                 return;
             }
             if (command.equals("install") && args.length >= 6
@@ -387,7 +376,7 @@ public final class NspireRemoteControl {
                 int first = createNdless ? 2 : 1;
                 if (args.length > first && (args.length - first) % 2 == 0) {
                     for (int i = first; i < args.length; i += 2) {
-                        put(proxy, node, args[i], args[i + 1], createNdless && i == first);
+                        put(proxy, node, args[i], args[i + 1], createNdless && i == first, null);
                     }
                     return;
                 }
