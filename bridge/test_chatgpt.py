@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import hashlib
 import io
@@ -16,7 +16,9 @@ import shutil
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
@@ -451,6 +453,38 @@ class IdentityTests(unittest.TestCase):
 
 
 class DiskStoreTests(unittest.TestCase):
+    def test_credential_files_have_independent_read_limits(self):
+        from bridge import chatgpt_auth
+
+        store = CredentialStore(self.home)
+        with patch.object(chatgpt_auth, "MAX_CREDENTIAL_METADATA_BYTES", 64):
+            (self.home / "host-id").write_bytes(b"x" * 65)
+            with self.assertRaisesRegex(ChatGPTError, "host ID"):
+                store.host_id()
+            (self.home / "active").write_bytes(b"a" * 65)
+            with self.assertRaisesRegex(ChatGPTError, "credentials"):
+                store.load()
+        (self.home / "active").write_bytes(b"a" * 64)
+        (self.home / ("a" * 64 + ".dat")).write_bytes(b"x" * 17)
+        with patch.object(chatgpt_auth, "MAX_CREDENTIAL_BLOB_BYTES", 16), \
+                patch.object(chatgpt_auth, "dpapi") as decrypt:
+            with self.assertRaisesRegex(ChatGPTError, "credentials"):
+                store.load()
+            decrypt.assert_not_called()
+
+    def test_malformed_credential_records_are_rejected(self):
+        store = CredentialStore(self.home)
+        (self.home / "active").write_bytes(b"a" * 64)
+        blob = self.home / ("a" * 64 + ".dat")
+        for record in ([], {}, {"client_id": 4}, credentials(scopes="direct"),
+                       credentials(expires_at=True), credentials(earliest_refresh_at=float("inf")),
+                       credentials(access_token=["token"])):
+            with self.subTest(record=type(record).__name__):
+                raw = json.dumps(record).encode()
+                blob.write_bytes(dpapi(raw) if os.name == "nt" else raw)
+                with self.assertRaisesRegex(ChatGPTError, "credentials"):
+                    store.load()
+
     def setUp(self):
         self.home = Path(__file__).resolve().parents[1] / "var" / ("chatgpt-test-" + uuid.uuid4().hex)
         self.home.mkdir(parents=True)
@@ -793,59 +827,83 @@ class BackendTests(unittest.TestCase):
         self.assertIsInstance(backend, ChatGPTPlanBackend)
 
 
-class SDKTransportTests(unittest.TestCase):
-    def test_installed_sdk_fallback_with_injected_transport(self):
-        from openai import OpenAI
-        try:
-            import httpx2 as sdk_http
-        except ImportError:
-            import httpx as sdk_http
-        requests = []
-
-        def handler(request):
-            requests.append(request)
-            return sdk_http.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "req-local"},
-                text='data: {"type":"response.output_text.delta","delta":"local"}\n\n'
-                     'data: {"type":"response.completed","response":{"output":[]}}\n\n')
-
-        def client(**kwargs):
-            self.assertEqual(kwargs["max_retries"], 0)
-            self.assertEqual(kwargs["timeout"], 17)
-            return OpenAI(**kwargs, http_client=sdk_http.Client(transport=sdk_http.MockTransport(handler)))
-
-        transport = InferenceHTTP(timeout=17)
-        transport.client = None
+class HTTPTransportTests(unittest.TestCase):
+    def test_inference_streaming_clients_keep_payload_status_and_request_id(self):
         body = dict(model="first", store=False, stream=True, input=[dict(role="user", content="hello")])
-        with patch("openai.OpenAI", side_effect=client):
-            with transport.stream(body, "fake-access") as (reply, events):
-                self.assertEqual(reply.status_code, 200)
-                self.assertEqual(reply.headers["x-request-id"], "req-local")
-                self.assertEqual(list(events)[0]["delta"], "local")
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(json.loads(requests[0].content), body)
-        self.assertEqual(requests[0].headers["authorization"], "Bearer fake-access")
-        self.assertEqual(str(requests[0].url), RESOURCE + "/responses")
+        for fallback in (False, True):
+            with self.subTest(httpx2=fallback):
+                client = self.fake_http_client(fallback)
+                for status, raw in [(200, b'data: {"delta":"local"}\n\n'),
+                                    (429, b'{"error":{"code":"usage_limit"}}')]:
+                    response = Mock(status_code=status, headers={"x-request-id": "req-local"})
+                    response.iter_bytes.return_value = iter([raw])
+                    client.client.stream.return_value = nullcontext(response)
+                    with client.stream(body, "fake-access") as (reply, events):
+                        self.assertEqual(reply.status_code, status)
+                        self.assertEqual(reply.headers["x-request-id"], "req-local")
+                        if status == 200:
+                            self.assertEqual(list(events), [{"delta": "local"}])
+                        else:
+                            self.assertEqual(list(events), [])
+                            self.assertEqual(reply.json()["error"]["code"], "usage_limit")
+                request = client.client.stream.call_args
+                self.assertEqual(request.args, ("POST", RESOURCE + "/responses"))
+                self.assertEqual(request.kwargs["json"], body)
+                self.assertEqual(request.kwargs["headers"]["Authorization"], "Bearer fake-access")
 
-    def test_sdk_status_preserves_error_and_request_id(self):
-        from openai import OpenAI
-        try:
-            import httpx2 as sdk_http
-        except ImportError:
-            import httpx as sdk_http
+    def test_inference_limits_error_and_total_stream_bytes_before_parsing(self):
+        from bridge import http_limits
 
-        def client(**kwargs):
-            return OpenAI(**kwargs, http_client=sdk_http.Client(transport=sdk_http.MockTransport(
-                lambda request: sdk_http.Response(429, headers={"x-request-id": "req-local"},
-                    json={"error": {"code": "subscription_sharing_usage_limit_exceeded"}}))))
+        for fallback in (False, True):
+            for status in (200, 503):
+                with self.subTest(httpx2=fallback, status=status):
+                    client = self.fake_http_client(fallback)
+                    response = Mock(status_code=status, headers={})
 
-        transport = InferenceHTTP()
-        transport.client = None
-        with patch("openai.OpenAI", side_effect=client):
-            with transport.stream(dict(model="first", store=False, stream=True, input=[]), "fake") as (reply, events):
-                self.assertEqual(reply.status_code, 429)
-                self.assertEqual(reply.headers["x-request-id"], "req-local")
-                self.assertEqual(list(events), [])
-                self.assertEqual(reply.json()["error"]["code"], "subscription_sharing_usage_limit_exceeded")
+                    def chunks():
+                        yield b"\n\n"
+                        yield b"\xff\xff"
+                        self.fail("response was read past the byte cap")
+
+                    response.iter_bytes.return_value = chunks()
+                    client.client.stream.return_value = nullcontext(response)
+                    with patch.multiple(http_limits, MAX_HTTP_ANSWER_BYTES=3, MAX_HTTP_ERROR_BYTES=3):
+                        if status == 200:
+                            with self.assertRaisesRegex(ChatGPTError, "download limit"), \
+                                    client.stream({}, "fake") as (_, events):
+                                    list(events)
+                        else:
+                            with client.stream({}, "fake") as (reply, events):
+                                self.assertEqual(reply.json(), {})
+                                self.assertEqual(list(events), [])
+
+    @staticmethod
+    def fake_http_client(fallback):
+        module = SimpleNamespace(Client=Mock(), Timeout=Mock())
+        with patch.dict(sys.modules, {"httpx": None if fallback else module, "httpx2": module}):
+            transport = InferenceHTTP(timeout=17)
+        module.Client.assert_called_once_with(timeout=module.Timeout.return_value, follow_redirects=False)
+        return transport
+
+    def test_auth_bounds_urllib_success_and_error_reads(self):
+        from bridge import chatgpt_auth
+
+        for status in (200, 400):
+            with self.subTest(status=status):
+                read = Mock(return_value=b"xxxxx")
+                if status == 200:
+                    open_request = Mock(return_value=MagicMock(code=status, read=read))
+                else:
+                    error = HTTPError(RESOURCE, status, "error", {}, io.BytesIO())
+                    error.read = read
+                    open_request = Mock(side_effect=error)
+                with patch.object(chatgpt_auth, "build_opener", return_value=Mock(open=open_request)), \
+                        patch.object(chatgpt_auth, "MAX_AUTH_BODY_BYTES", 4), \
+                        patch.object(chatgpt_auth.json, "loads") as parse:
+                    with self.assertRaisesRegex(ChatGPTError, "response was too large"):
+                        chatgpt_auth.HTTP().get(RESOURCE + "/models")
+                    read.assert_called_once_with(5)
+                    parse.assert_not_called()
 
 
 if __name__ == "__main__":

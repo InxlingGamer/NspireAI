@@ -35,6 +35,19 @@ var\lock\lock-tools\Scripts\pip-compile.exe --generate-hashes --allow-unsafe --s
 Verify the new lock in a second fresh venv with the same `--require-hashes` install
 command before building. The lock targets Windows x64 / CPython 3.12.
 
+Build the release from a clean working tree. Run `scripts\win\build-calc.cmd page`
+to build `nspire_ai.tns` and write `nspire_ai.tns.stamp` beside it. The release
+build checks the SHA-256 of the page sources and the `.tns` against this stamp.
+It also recompiles the Java helper from source with `javac --release 22` and
+the installed TI libraries. Set `NSPIRE_JAVAC` or `JAVA_HOME` if the compiler
+cannot be discovered automatically.
+
+Publish `v<VERSION>` on the public source repository at the exact build commit,
+then run `app-build\.venv\Scripts\python.exe scripts\win\build-app.py`.
+For a local release ZIP before the public tag can be verified, add
+`--allow-unpublished-tag`. Publish a ZIP only after the public tag points to its
+build commit. Development builds still use `--dev`.
+
 ## Calculator build
 
 ```bat

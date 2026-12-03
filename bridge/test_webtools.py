@@ -909,6 +909,21 @@ class BodyTests(QuietTestCase):
                     webtools.http_get(url, 5)
             self.assertEqual(opener.call_count, 1)
 
+    def test_search_http_get_skips_blocked_addresses_and_tries_public_ones_in_order(self):
+        url = "https://html.duckduckgo.com/html/"
+        with mock.patch.object(webtools, "default_resolver", return_value=[
+                "127.0.0.1", "1.1.1.1", "10.0.0.5", "8.8.8.8"]) as resolve, \
+                mock.patch.object(webtools, "_with_timeout", side_effect=lambda fn, *args: fn()), \
+                mock.patch.object(webtools, "default_opener", side_effect=[
+                    webtools._ConnectError("unreachable"), (200, {}, b"ok")]) as opener:
+            self.assertEqual(webtools.http_get(url, 10), "ok")
+            self.assertEqual([call.args[1] for call in opener.call_args_list], ["1.1.1.1", "8.8.8.8"])
+            opener.reset_mock()
+            resolve.return_value = ["::1", "192.168.1.2"]
+            with self.assertRaisesRegex(WebError, "no public address"):
+                webtools.http_get(url, 10)
+            opener.assert_not_called()
+
     def test_truncation(self):
         body = "<p>" + "word " * 5000 + "</p>"
         text = self.fetch(page(body), max_chars=1000)

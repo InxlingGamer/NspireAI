@@ -6,18 +6,22 @@ import threading
 
 MAX_ENV_BYTES = 64 * 1024
 MAX_SETTINGS_BYTES = 64 * 1024
-MAX_SESSION_BYTES = 5 * 1024 * 1024
+MAX_SESSION_BYTES = 64 * 1024 * 1024
 MAX_CACHE_BYTES = 50 * 1024 * 1024
 BAD_FILE_ERRORS = (OSError, ValueError, TypeError, RecursionError)
 _warned = set()
 _warn_lock = threading.Lock()
 
 
+class FileTooLarge(ValueError):
+    pass
+
+
 def read_bytes(path, limit):
     with path.open("rb") as handle:
         data = handle.read(limit + 1)
     if len(data) > limit:
-        raise ValueError("file exceeds byte limit")
+        raise FileTooLarge("file exceeds byte limit")
     return data
 
 

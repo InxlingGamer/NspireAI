@@ -6,6 +6,7 @@ bridge/nspire-navnet-helper/build/
 *.o
 *.elf
 *.tns
+*.tns.stamp
 !third_party/**/*.tns
 
 # Local environments, generated output and private runtime data
@@ -19,6 +20,7 @@ sessions/
 cache/
 chatgpt/
 env
+*.tmp
 bridge.token
 bridge.port
 settings.json

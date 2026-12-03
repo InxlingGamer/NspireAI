@@ -165,19 +165,18 @@ class ContextPacks:
                         and entry.get("path") == target and sum(map(len, pages)) <= remaining
                         and (not entry["cut"] or entry.get("budget") == remaining)):
                     try:
+                        # Read only through the first character beyond the remaining pack budget.
                         pages = wordcomplete.extract_pages(resolved, max_chars=remaining + 1)
                     except Exception as exc:  # one damaged file must not hide the context pack
                         log.warning("cannot read context pack file %s (%s)", relative, type(exc).__name__)
                         pages = []
-                    keep = remaining
-                    kept = []
-                    for page in pages:
-                        if keep <= 0:
-                            break
-                        kept.append(page[:keep])
-                        keep -= len(kept[-1])
+                    over = sum(map(len, pages)) - remaining
+                    if over > 0:
+                        pages[-1] = pages[-1][:-over]
+                        if not pages[-1]:
+                            pages.pop()
                     entry = {"m": stat.st_mtime_ns, "s": stat.st_size, "path": target,
-                             "pages": kept, "cut": sum(map(len, pages)) > remaining,
+                             "pages": pages, "cut": over > 0,
                              "budget": remaining}
                     changed = True
                 seen[key] = entry

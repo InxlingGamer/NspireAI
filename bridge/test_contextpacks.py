@@ -125,6 +125,24 @@ class ContextPackTests(unittest.TestCase):
                 self.assertIn(wordcomplete.PDF_CUT_NOTE, text)
                 self.assertNotIn("[p. 2001]", text)
 
+    def test_pack_scan_stops_extracting_pdf_after_cumulative_text_budget(self):
+        from unittest.mock import MagicMock, Mock
+
+        self.file("Pack/slides.pdf")
+        pages = [Mock(get_text=Mock(return_value=text)) for text in (
+            "First page words\n", "long page " * 12, "never extracted")]
+        backend = SimpleNamespace(open=Mock(return_value=MagicMock(
+            __enter__=Mock(return_value=pages))))
+        with patch.dict(sys.modules, {"pymupdf": backend}):
+            packs = ContextPacks(self.home, max_chars=40)
+            text = packs.text("Pack")
+            self.assertTrue(packs.list()[0].truncated)
+        self.assertIn("First page words", text)
+        self.assertTrue(text.endswith(CUT_NOTE))
+        pages[0].get_text.assert_called_once_with()
+        pages[1].get_text.assert_called_once_with()
+        pages[2].get_text.assert_not_called()
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

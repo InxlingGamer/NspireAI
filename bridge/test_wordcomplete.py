@@ -8,6 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import json
 import tempfile
 import unittest
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 from bridge import imagecodec
 from bridge.bridge import EchoBackend
@@ -21,6 +23,22 @@ BASE = {"more": 6.0, "model": 4.9, "modern": 5.2, "modulation": 3.3, "modulator"
 
 
 class CompleterTests(unittest.TestCase):
+    def test_word_scan_stops_extracting_pdf_after_cumulative_text_budget(self):
+        (self.home / "context").mkdir()
+        (self.home / "context/slides.pdf").write_bytes(b"fake PDF")
+        pages = [Mock(get_text=Mock(return_value=text)) for text in (
+            "alpha alpha", "beta beta " + "x" * 30, "gamma gamma")]
+        backend = SimpleNamespace(open=lambda _: nullcontext(pages))
+        engine = WordCompleter(self.home, base_words=BASE)
+        with patch.dict(sys.modules, {"pymupdf": backend}), \
+                patch("bridge.wordcomplete.MAX_WORD_PDF_CHARS", 21), \
+                self.assertLogs("bridge.wordcomplete", "WARNING") as logs:
+            counts = engine.scan_context()
+        self.assertEqual(counts, {"alpha": 2, "beta": 2})
+        self.assertIn("21-character word scan limit", logs.output[0])
+        pages[0].get_text.assert_called_once_with()
+        pages[1].get_text.assert_called_once_with()
+        pages[2].get_text.assert_not_called()
     def test_extraction_error_does_not_log_context_contents(self):
         (self.home / "context").mkdir()
         (self.home / "context/notes.txt").write_text("small")

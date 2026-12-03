@@ -2656,7 +2656,7 @@ class _Canvas:
 # ==========================================================================
 
 _FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)|~{3,}(?!~))[^`]*$")
-_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
+_HEADING = re.compile(r"^ {0,3}(#{1,6})(?=[ \t]|$)[ \t]*")
 _RULE = re.compile(r"^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$")
 _QUOTE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
 _ITEM = re.compile(r"^([ \t]*)(?:([-*+•])|(\d{1,9})([.)]))(?:[ \t]+(.*)|[ \t]*)$")
@@ -2800,7 +2800,14 @@ def _parse_blocks(lines: Sequence[str], depth: int = 0) -> list[_Block]:
                 continue
         heading = _HEADING.match(line)
         if heading:
-            blocks.append(_Block("heading", text=(heading.group(2) or "").strip(), level=len(heading.group(1))))
+            start = heading.end()
+            end = len(line.rstrip(" \t"))
+            tail = end
+            while tail > start and line[tail - 1] == "#":
+                tail -= 1
+            if tail > start and line[tail - 1] in " \t":
+                end = tail
+            blocks.append(_Block("heading", text=line[start:end].strip(), level=len(heading.group(1))))
             index += 1
             continue
         if _RULE.match(line):

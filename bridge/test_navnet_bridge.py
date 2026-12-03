@@ -51,6 +51,8 @@ def make_bridge() -> tuple[NavNetBridge, RecordingBackend, list[bytes]]:
     backend = RecordingBackend()
     sent: list[bytes] = []
     bridge.backend = backend
+    bridge._closing = threading.Event()
+    bridge._reset_pending = False
     bridge.processed = RecentRequestIds()
     bridge.canceled = RecentRequestIds()
     bridge.in_flight = set()
@@ -441,6 +443,59 @@ class PageTelemetryTests(unittest.TestCase):
 
 
 class HelperRecoveryTests(unittest.TestCase):
+    def test_close_discards_pending_answer_and_coalesced_reset_while_model_is_blocked(self):
+        from bridge.navnet_bridge import main
+
+        bridge = self.bridge()
+        started, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        def answer(prompt):
+            started.set()
+            release.wait()
+            return "Canceled answer"
+
+        bridge.backend.answer = Mock(side_effect=answer)
+        bridge.backend.reset = Mock()
+        bridge.send_message = Mock()
+        bridge.handle(OP_REQUEST, 1, 1, b"running")
+        try:
+            self.assertTrue(started.wait(1))
+            for conversation in range(2, 30):
+                bridge.handle(OP_NEW, 0, conversation, b"")
+            with patch.object(bridge.executor, "submit", wraps=bridge.executor.submit) as submit:
+                bridge.handle(OP_REQUEST, 2, 29, b"queued")
+                submit.assert_called_once()
+            self.assertEqual(bridge.executor._queue.qsize(), 2)
+
+            bridge.run = Mock(return_value=0)
+            bridge.start_control = Mock()
+            bridge._page_host = Mock()
+
+            def stop():
+                try:
+                    main(["--helper", "fake"])
+                finally:
+                    closed.set()
+
+            with patch("bridge.navnet_bridge.NavNetBridge", return_value=bridge), \
+                    patch("bridge.navnet_bridge.signal.signal"), \
+                    patch("bridge.navnet_bridge.default_home", return_value=Path("var/phase5")), \
+                    patch("bridge.winhost.require_student_closed"), \
+                    patch("bridge.hostlock.InstanceLock") as lock:
+                closer = threading.Thread(target=stop, daemon=True)
+                closer.start()
+                self.assertTrue(closed.wait(1), "shutdown waited for the blocked model")
+                lock.return_value.close.assert_called_once_with()
+            self.assertFalse(bridge._request_live((1, 1)))
+            self.assertIn((1, 1), bridge.active_cancellations)
+            self.assertFalse(bridge.in_flight)
+        finally:
+            release.set()
+            bridge.executor.shutdown(wait=True, cancel_futures=True)
+        bridge.backend.answer.assert_called_once_with("running")
+        bridge.backend.reset.assert_called_once_with()
+        bridge.send_message.assert_not_called()
+
     def helper(self, pid):
         process = Mock(pid=pid, stdin=io.StringIO(), stdout=io.StringIO())
         process.wait.return_value = 0

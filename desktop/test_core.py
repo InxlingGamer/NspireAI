@@ -136,6 +136,11 @@ class Base(unittest.TestCase):
 
 
 class StatusTests(Base):
+    def test_invalid_control_metadata_or_overflow_is_not_running(self):
+        for error in (ValueError("bad control metadata"), OverflowError("bad port")):
+            with self.subTest(error=type(error).__name__), mock.patch.object(self.core, "control", side_effect=error):
+                self.assertEqual(self.core.control_status(), {"ok": False, "unreachable": True})
+
     def test_usage_limit_status_clears_when_bridge_stops(self):
         self.replies = [{"ok": True, "chatgpt_usage_limit_at": 1700000000.5}]
         self.assertEqual(self.core.status().chatgpt_usage_limit_at, 1700000000.5)
@@ -400,6 +405,43 @@ class StopTests(Base):
 
 
 class SettingsTests(Base):
+    def test_env_limit_applies_to_final_encoded_file_before_creating_temp(self):
+        original = b"CHATGPT_MODEL=old\n"
+        self.core.env_path.write_bytes(original)
+        key = "NSPIREAI_EXTRA_PROMPT"
+        expected = original + f'{key}="\\u00e9"\n'.encode("ascii")
+        with mock.patch.object(core, "MAX_ENV_BYTES", len(expected) - 1), \
+                mock.patch("desktop.core.tempfile.mkstemp") as temporary:
+            with self.assertRaisesRegex(UserError, "^Extra instructions are too long$"):
+                self.core.set_env_value(key, "é")
+            temporary.assert_not_called()
+        self.assertEqual(self.core.env_path.read_bytes(), original)
+        with mock.patch.object(core, "MAX_ENV_BYTES", len(expected)):
+            self.core.set_env_value(key, "é")
+        self.assertEqual(self.core.env_path.read_bytes(), expected)
+
+    def test_env_uses_distinct_temp_files_and_cleans_up_after_replace_failure(self):
+        original = b"CHATGPT_MODEL=old\n"
+        self.core.env_path.write_bytes(original)
+        temporary_paths = []
+
+        def fail_replace(source, destination):
+            temporary = Path(source)
+            self.assertEqual(temporary.parent, self.core.env_path.parent)
+            self.assertEqual(temporary.suffix, ".tmp")
+            self.assertEqual(temporary.read_bytes(), b"CHATGPT_MODEL=new\n")
+            self.assertEqual(destination, self.core.env_path)
+            temporary_paths.append(temporary)
+            raise OSError("replace failed")
+
+        with mock.patch("desktop.core.os.replace", side_effect=fail_replace):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    self.core.set_env_value("CHATGPT_MODEL", "new")
+        self.assertEqual(len(set(temporary_paths)), 2)
+        self.assertFalse(any(path.exists() for path in temporary_paths))
+        self.assertEqual(self.core.env_path.read_bytes(), original)
+
     def test_web_fails_closed_and_app_settings_require_json_booleans(self):
         settings = self.home / "settings.json"
         self.assertTrue(self.core.web_enabled())

@@ -154,6 +154,28 @@ class WindowsHostTests(unittest.TestCase):
 
 
 class TCPTests(unittest.TestCase):
+    def test_invalid_or_oversize_endpoint_metadata_is_rejected_before_connecting(self):
+        from bridge import control
+
+        with tempfile.TemporaryDirectory() as directory, patch("bridge.control.socket.socket") as sock:
+            home = Path(directory)
+            port = home / "bridge.port"
+            token = home / "bridge.token"
+            token.write_bytes(b"a" * 64)
+            for value in (b"0", b"65536", b"999999999999999999", b"garbage",
+                          b"1" + b" " * control.MAX_CONTROL_METADATA_BYTES):
+                port.write_bytes(value)
+                with self.assertRaises(ValueError):
+                    call({"cmd": "status"}, home=home, tcp=True)
+            for boundary in (1, 65535):
+                port.write_bytes(str(boundary).encode())
+                self.assertEqual(control.read_port(home), boundary)
+            for value in (b"a" * 63, b"z" * 64, b"a" * 64 + b" " * control.MAX_CONTROL_METADATA_BYTES):
+                token.write_bytes(value)
+                with self.assertRaises(ValueError):
+                    call({"cmd": "status"}, home=home, tcp=True)
+            sock.assert_not_called()
+
     def test_token_required_and_pagectl_client(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)

@@ -31,6 +31,7 @@ from urllib.error import HTTPError, URLError
 from .deadlines import DeadlineReader
 from .hostconfig import default_home
 from .hostlock import InstanceLock
+from .localfiles import read_bytes
 
 ISSUER = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
@@ -45,6 +46,9 @@ log = logging.getLogger(__name__)
 
 
 CALLBACK_READ_SECONDS = 5
+MAX_AUTH_BODY_BYTES = 1024 * 1024
+MAX_CREDENTIAL_METADATA_BYTES = 256
+MAX_CREDENTIAL_BLOB_BYTES = 64 * 1024
 
 
 class ChatGPTError(RuntimeError):
@@ -123,10 +127,12 @@ class HTTP:
             except HTTPError as exc:
                 response = exc
             with response:
-                raw = response.read()
+                raw = response.read(MAX_AUTH_BODY_BYTES + 1)
+                if len(raw) > MAX_AUTH_BODY_BYTES:
+                    raise ChatGPTError("ChatGPT authentication or model-list response was too large.")
                 try:
                     body = json.loads(raw)
-                except (ValueError, UnicodeError):
+                except (ValueError, RecursionError):
                     body = {"error": {"message": "[non-JSON body omitted]"}}
                 return Reply(response.code, body, dict(response.headers))
         except (OSError, URLError):
@@ -282,19 +288,42 @@ class CredentialStore:
         path = self.home / "host-id"
         if not path.exists():
             self._write("host-id", ("urn:uuid:" + str(uuid.uuid4())).encode("ascii"))
-        return path.read_text(encoding="ascii")
+        try:
+            host_id = read_bytes(path, MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
+            if not host_id.startswith("urn:uuid:") or uuid.UUID(host_id[9:]).urn != host_id:
+                raise ValueError("invalid host ID")
+            return host_id
+        except (OSError, ValueError):
+            raise ChatGPTError("Cannot read the ChatGPT host ID; check the PC configuration.") from None
 
     def load(self):
         try:
-            name = (self.home / "active").read_text(encoding="ascii")
-            if len(name) != 64 or any(c not in "0123456789abcdef" for c in name):
+            name = read_bytes(self.home / "active", MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
+            if not re.fullmatch(r"[0-9a-f]{64}", name):
                 raise ValueError()
-            raw = (self.home / (name + ".dat")).read_bytes()
-            return json.loads(dpapi(raw, decrypt=True) if os.name == "nt" else raw)
+            raw = read_bytes(self.home / (name + ".dat"), MAX_CREDENTIAL_BLOB_BYTES)
+            record = json.loads(dpapi(raw, decrypt=True) if os.name == "nt" else raw)
+            self._validate_record(record)
+            return record
         except FileNotFoundError:
             return {}
-        except (ValueError, OSError):
+        except (ValueError, OSError, OverflowError, RecursionError):
             raise ChatGPTError("Cannot read ChatGPT credentials; check the PC configuration.") from None
+
+    @staticmethod
+    def _validate_record(record):
+        if not isinstance(record, dict) or not record.get("client_id"):
+            raise ValueError("missing credential registration")
+        for key in ("client_id", "subject", "issuer", "email", "ext_agent_host_id", "saved_at",
+                    "access_token", "refresh_token", "id_token", "token_type"):
+            if key in record and not isinstance(record[key], str):
+                raise ValueError("invalid credential field")
+        for key in ("expires_at", "earliest_refresh_at"):
+            if key in record and (type(record[key]) not in (int, float) or not math.isfinite(record[key])):
+                raise ValueError("invalid credential timestamp")
+        scopes = record.get("scopes", [])
+        if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+            raise ValueError("invalid credential scopes")
 
     def save(self, record):
         if record.get("client_id") == "dynamic_agent_client":

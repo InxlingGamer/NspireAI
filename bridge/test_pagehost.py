@@ -130,6 +130,113 @@ class HelperTests(unittest.TestCase):
 
 
 class PageHostTests(unittest.TestCase):
+    def test_api_key_backend_sends_only_each_chats_prepared_messages(self):
+        from contextlib import nullcontext
+        import json
+        from bridge.bridge import OpenAIBackend
+        from bridge.contextpacks import context_instructions
+
+        with patch("openai.OpenAI") as sdk, patch("bridge.bridge.sdk_http_client"):
+            backend = OpenAIBackend("mock-model", "fake-key")
+        response = {"type": "response.completed", "response": {"output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "model answer"}]},
+        ]}}
+        create = sdk.return_value.responses.with_streaming_response.create
+        create.side_effect = lambda **_: nullcontext(Mock(iter_bytes=Mock(
+            return_value=[f"data: {json.dumps(response)}\n\n".encode()])))
+        backend.answer("legacy chat")
+        create.reset_mock()
+        self.host.backend = backend
+        first = self.host.store.create(pack="Physics")
+        self.host.store.append(first.id, "user", "first history")
+        second = self.host.store.create(pack="Calculus")
+        self.host.store.append(second.id, "user", "second earlier question")
+        self.host.store.append(second.id, "assistant", "second history")
+        material = {"Physics": "force", "Calculus": "derivative"}
+        system = [{"role": "system", "content": SYSTEM_PROMPT}] if SYSTEM_PROMPT else []
+        with patch.object(self.host.packs, "text", side_effect=material.get):
+            self.host.on_request(1, b"second question")
+            self.host.on_action(f"session.select {first.id}".encode())
+            self.host.on_request(2, b"first question")
+        for request, pack, messages in zip(create.call_args_list, ["Calculus", "Physics"], [
+                [{"role": "user", "content": "second earlier question"},
+                 {"role": "assistant", "content": "second history"},
+                 {"role": "user", "content": "second question"}],
+                [{"role": "user", "content": "first history"},
+                 {"role": "user", "content": "first question"}],
+        ], strict=True):
+            self.assertEqual(request.kwargs["input"], system + [
+                {"role": "system", "content": context_instructions(pack, material[pack])},
+            ] + messages)
+            self.assertIs(request.kwargs["store"], False)
+        self.assertEqual([m["content"] for m in backend.messages], ["legacy chat", "model answer"])
+
+    def test_session_limit_refuses_before_model_even_when_user_turn_crosses_it(self):
+        from bridge import sessions
+
+        session = self.host.store.active()
+        path = self.host.store.directory / f"{session.id}.json"
+        initial = path.read_bytes()
+        for limit in (len(initial) - 1, len(initial)):
+            with self.subTest(limit=limit), patch.object(sessions, "MAX_REQUEST_SESSION_BYTES", limit), \
+                    patch.object(self.host.backend, "complete") as complete, \
+                    patch.object(self.host.store, "append", wraps=self.host.store.append) as append:
+                self.sent.clear()
+                self.host.on_request(1, b"Hello")
+                self.assertEqual(self.sent[-1], (OP_ERROR, 1, 0,
+                    b"This chat is too long; start a new chat (cat)"))
+                complete.assert_not_called()
+                self.assertEqual(append.call_count, int(limit == len(initial)))
+        self.assertEqual([m["role"] for m in self.host.store.active().messages], ["user"])
+
+    def test_failed_assistant_save_still_displays_answer(self):
+        from bridge.pagehost import KIND_AI
+
+        append = self.host.store.append
+
+        def save(session_id, role, content, **kwargs):
+            if role == "assistant":
+                raise OSError("disk full")
+            return append(session_id, role, content, **kwargs)
+
+        with patch.object(self.host, "_complete", return_value="Answer"), \
+                patch.object(self.host.store, "append", side_effect=save), \
+                patch.object(self.host, "send_image", wraps=self.host.send_image) as image, \
+                patch.object(self.host.render, "render_markdown", wraps=self.host.render.render_markdown) as render, \
+                self.assertLogs("nspireai.pagehost", level="WARNING") as logs:
+            self.host.on_request(1, b"Question")
+        self.assertIn("OSError: disk full", logs.output[0])
+        render.assert_any_call("Answer", self.host.cfg)
+        self.assertIn(KIND_AI, [call.args[0] for call in image.call_args_list])
+        self.assertIn(OP_RESPONSE, self.opcodes())
+        self.assertEqual([m["role"] for m in self.host.store.active().messages], ["user"])
+
+    def test_refresh_coalesces_reconnects_during_initial_scan_and_refresh(self):
+        workers = []
+        host = self.host
+
+        def initial():
+            for _ in range(3):
+                host.queue_refresh()
+
+        def refresh():
+            if refresh_mock.call_count == 1:
+                for _ in range(3):
+                    host.queue_refresh()
+
+        with patch("bridge.pagehost.threading.Thread", side_effect=lambda target, **_: Mock(
+                start=lambda: workers.append(target))) as thread, \
+                patch.object(host, "load_words", side_effect=initial) as load, \
+                patch.object(host, "_refresh_words", side_effect=refresh) as refresh_mock:
+            host.queue_refresh(initial=True)
+            self.assertEqual(len(workers), 1)
+            workers[0]()
+            thread.assert_called_once()
+            load.assert_called_once()
+            self.assertEqual(refresh_mock.call_count, 2)
+            host.queue_refresh()
+            self.assertEqual(len(workers), 2)
+
     def test_queued_question_keeps_origin_history_and_pack_across_menu_switch(self):
         from bridge.navnet_bridge import OP_ACTION, OP_REQUEST
         from bridge.test_navnet_bridge import PageDispatchTests, make_bridge
@@ -213,7 +320,7 @@ class PageHostTests(unittest.TestCase):
 
     @staticmethod
     def inline_thread(target, **kwargs):
-        return Mock(start=target)
+        return Mock(start=target, is_alive=Mock(return_value=False))
 
     def tearDown(self):
         self.home.cleanup()

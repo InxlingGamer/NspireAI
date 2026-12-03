@@ -70,6 +70,12 @@ def locate_javac():
     return next((str(p) for p in sorted(base.glob("jdk-*/bin/javac.exe"), reverse=True)), None)
 
 
+def compile_helper(javac, ti, build, sources):
+    build.mkdir(parents=True, exist_ok=True)
+    subprocess.run([javac, "--release", "22", "-cp", str(ti / "lib" / "*"),
+                    "-d", str(build), *map(str, sources)], check=True)
+
+
 def helper_command(repo: Path = None):
     repo = repo or Path(__file__).resolve().parents[1]
     ti = locate_ti_home()
@@ -85,8 +91,7 @@ def helper_command(repo: Path = None):
     if stale:
         javac = locate_javac()
         if javac and sources:
-            build.mkdir(parents=True, exist_ok=True)
-            subprocess.run([javac, "--release", "22", "-cp", str(ti / "lib" / "*"), "-d", str(build), *map(str, sources)], check=True)
+            compile_helper(javac, ti, build, sources)
         elif not usable:
             raise RuntimeError("No prebuilt Java helper classes and no javac found; set NSPIRE_JAVAC or JAVA_HOME to a JDK (22 or newer)")
     return [str(java.resolve()), "-cp", str(build) + ";" + str(ti / "lib" / "*"), "NspireNavnetHelper", "--stdio"], ti / "lib"

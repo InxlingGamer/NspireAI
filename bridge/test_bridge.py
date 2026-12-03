@@ -137,6 +137,43 @@ class ToolLoopTests(unittest.TestCase):
 
 
 class SetupTests(unittest.TestCase):
+    def test_sdk_completion_caps_success_and_error_before_parsing(self):
+        import httpx2
+        from unittest.mock import patch
+        from bridge import http_limits
+        from bridge.bridge import ChatCompletionsBackend, OpenAIBackend
+
+        class Body(httpx2.SyncByteStream):
+            closed = False
+
+            def __iter__(self):
+                yield b"\n\n"
+                yield b"\xff\xff"
+                raise AssertionError("response was read past the byte cap")
+
+            def close(self):
+                self.closed = True
+
+        for backend_class in (ChatCompletionsBackend, OpenAIBackend):
+            for status in (200, 400):
+                with self.subTest(backend=backend_class.__name__, status=status):
+                    body = Body()
+
+                    def handler(request):
+                        self.assertEqual(request.headers["accept-encoding"], "identity")
+                        return httpx2.Response(status, stream=body)
+
+                    def client(**kwargs):
+                        return httpx2.Client(transport=httpx2.MockTransport(handler), **kwargs)
+
+                    with patch("openai.DefaultHttpxClient", side_effect=client), \
+                            patch.multiple(http_limits, MAX_HTTP_ANSWER_BYTES=3, MAX_HTTP_ERROR_BYTES=3):
+                        backend = backend_class("model", "fake", "https://example.invalid")
+                        self.addCleanup(backend.client.close)
+                        with self.assertRaisesRegex(http_limits.ResponseLimitError, "download limit"):
+                            backend.complete([{"role": "user", "content": "Question"}])
+                    self.assertTrue(body.closed)
+
     def test_failed_api_response_disables_storage_and_removes_failed_turn(self):
         from unittest.mock import Mock
         from bridge.bridge import OpenAIBackend
@@ -158,7 +195,7 @@ class SetupTests(unittest.TestCase):
         from unittest.mock import Mock, patch
         from bridge.bridge import OpenAIBackend, make_backend
 
-        with patch("openai.OpenAI") as sdk:
+        with patch("openai.OpenAI") as sdk, patch("bridge.bridge.sdk_http_client") as http:
             stream = sdk.return_value.responses.with_streaming_response.create
             stream.return_value = nullcontext(Mock(iter_bytes=Mock(return_value=iter([
                 b'data: {"type":"response.completed","response":{"output":[{"type":"message",'
@@ -166,7 +203,8 @@ class SetupTests(unittest.TestCase):
             ]))))
             backend = make_backend("openai", "api-model", "test-key", "https://api.invalid/v1", 17)
             self.assertIsInstance(backend, OpenAIBackend)
-            sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17)
+            sdk.assert_called_once_with(api_key="test-key", base_url="https://api.invalid/v1", timeout=17,
+                                        http_client=http.return_value)
             self.assertEqual(backend.answer("Question"), "API answer")
             stream.assert_called_once_with(model="api-model",
                 input=[{"role": "user", "content": "Question"}], store=False, stream=True)

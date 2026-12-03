@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
 from .chatgpt_auth import ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, HTTP, RESOURCE, Reply, log_error
+from .http_limits import ResponseLimitError, bounded_body_chunks
 from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 
 USAGE_LIMIT_PAUSE_SECONDS = 60
@@ -23,57 +24,33 @@ class InferenceHTTP(HTTP):
         try:
             import httpx
         except ImportError:
-            self.client = None
-        else:
-            # Reasoning can stay silent for over a minute before the first
-            # text; the page itself gives up after 240 s.
-            read = max(timeout, float(os.environ.get("CHATGPT_READ_TIMEOUT_SECONDS", "180")))
-            self.client = httpx.Client(timeout=httpx.Timeout(timeout, read=read), follow_redirects=False)
+            import httpx2 as httpx
+        # Reasoning can stay silent for over a minute before the first text.
+        read = max(timeout, float(os.environ.get("CHATGPT_READ_TIMEOUT_SECONDS", "180")))
+        self.client = httpx.Client(timeout=httpx.Timeout(timeout, read=read), follow_redirects=False)
 
     @contextmanager
     def stream(self, body, token):
-        if self.client is not None:
-            try:
-                with self.client.stream("POST", RESOURCE + "/responses", json=body,
-                        headers={"Authorization": "Bearer " + token,
-                                 "Content-Type": "application/json",
-                                 "Accept-Encoding": "identity"}) as response:
-                    if response.status_code != 200:
-                        raw = bytearray()
-                        for chunk in response.iter_bytes():
-                            if len(raw) + len(chunk) > MAX_SSE_EVENT_BYTES:
-                                break
-                            raw.extend(chunk)
-                        try:
-                            payload = json.loads(raw)
-                        except (ValueError, TypeError, RecursionError):
-                            payload = {}
-                        yield Reply(response.status_code, payload, response.headers), ()
-                    else:
-                        yield response, sse_events(sse_lines(response.iter_bytes()))
-            except ChatGPTError:
-                raise
-            except Exception:
-                raise ChatGPTError("ChatGPT stream interrupted; try again later.") from None
-        else:
-            # The installed SDK may depend on httpx2 rather than importable httpx.
-            from openai import OpenAI, APIStatusError
-            with OpenAI(api_key=token, base_url=RESOURCE, max_retries=0,
-                        timeout=self.timeout) as client:
-                try:
-                    with client.responses.with_streaming_response.create(**body) as response:
-                        yield response, sse_events(sse_lines(response.iter_bytes()))
-                except APIStatusError as exc:
+        try:
+            with self.client.stream("POST", RESOURCE + "/responses", json=body,
+                    headers={"Authorization": "Bearer " + token,
+                             "Content-Type": "application/json",
+                             "Accept-Encoding": "identity"}) as response:
+                chunks = bounded_body_chunks(response, response.iter_bytes())
+                if response.status_code != 200:
                     try:
-                        payload = exc.response.json()
-                    except ValueError:
-                        payload = {"error": {"message": "[non-JSON body omitted]"}}
-                    yield Reply(exc.status_code, payload, exc.response.headers), ()
-                    return
-                except ChatGPTError:
-                    raise
-                except Exception:
-                    raise ChatGPTError("ChatGPT stream interrupted; try again later.") from None
+                        payload = json.loads(b"".join(chunks))
+                    except (ValueError, RecursionError):
+                        payload = {}
+                    yield Reply(response.status_code, payload, response.headers), ()
+                else:
+                    yield response, sse_events(sse_lines(chunks))
+        except ChatGPTError:
+            raise
+        except ResponseLimitError as exc:
+            raise ChatGPTError(str(exc)) from None
+        except Exception:
+            raise ChatGPTError("ChatGPT stream interrupted; try again later.") from None
 
 
 def sse_lines(chunks):

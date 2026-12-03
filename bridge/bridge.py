@@ -14,6 +14,7 @@ from typing import Optional
 
 from .localfiles import MAX_ENV_BYTES, read_bytes, warn_bad_file
 from .model_limits import AnswerBudget
+from .http_limits import sdk_http_client
 
 log = logging.getLogger(__name__)
 
@@ -78,7 +79,7 @@ class OpenAIBackend:
         if base_url:
             kwargs["base_url"] = base_url
         kwargs["timeout"] = timeout
-        self.client = OpenAI(**kwargs)
+        self.client = OpenAI(**kwargs, http_client=sdk_http_client())
         self.model = model
         self.messages: list[dict[str, str]] = []
         self._answer_lock = threading.Lock()
@@ -89,14 +90,19 @@ class OpenAIBackend:
     def answer(self, prompt: str) -> str:
         self.messages.append({"role": "user", "content": prompt})
         try:
-            budget = AnswerBudget()
-            answer = budget.run(self._answer_lock, self._response, list(self.messages), budget)
+            answer = self.complete(list(self.messages))
         except Exception:
             # Keep the failed user turn out of the next retry's context.
             self.messages.pop()
             raise
         self.messages.append({"role": "assistant", "content": answer})
         return answer
+
+    def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
+                 progress=None) -> str:
+        """Complete the page host's prepared messages without changing legacy history."""
+        budget = AnswerBudget()
+        return budget.run(self._answer_lock, self._response, messages, budget)
 
     def _response(self, messages, budget):
         from .chatgpt_auth import ChatGPTError
@@ -167,7 +173,7 @@ class ChatCompletionsBackend:
             kwargs["api_key"] = api_key
         if base_url:
             kwargs["base_url"] = base_url
-        self.client = OpenAI(**kwargs)
+        self.client = OpenAI(**kwargs, http_client=sdk_http_client())
         self.model = model
         self.messages: list[dict[str, str]] = []
         self._answer_lock = threading.Lock()

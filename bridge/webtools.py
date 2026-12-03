@@ -924,10 +924,20 @@ def http_get(url: str, timeout: float) -> str:
     addresses = _with_timeout(lambda: default_resolver(parts.hostname, 443), timeout, "search lookup")
     if not addresses:
         raise WebError("search provider has no address")
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise WebError("the page took too long to download")
-    status, headers, body = default_opener(url, addresses[0], remaining, deadline=deadline)
+    last_error = None
+    for address in addresses:
+        if blocked_reason(address):
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WebError("the page took too long to download")
+        try:
+            status, headers, body = default_opener(url, address, remaining, deadline=deadline)
+            break
+        except _ConnectError as exc:
+            last_error = exc
+    else:
+        raise last_error or WebError("search provider has no public address")
     content_type = headers.get("content-type", "")
     encoding = headers.get("content-encoding", "")
     if status != 200:

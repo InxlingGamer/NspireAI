@@ -77,10 +77,20 @@ report() {
   for f in "$@"; do printf '%s  %6d bytes  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(wc -c < "$f")" "${f#$ROOT/}"; done
 }
 build_page() {
-  make -C "$ROOT/src/page" clean all -s NAVNET_INCLUDE="$SDK/NavNet/include" \
-    FONT_INCLUDE="$SDK/thirdparty/nspire-io/common" 2>&1 | grep -v 'RWX permissions' || true
-  [ -f "$ROOT/src/page/nspire_ai.tns" ] || { echo "page build failed" >&2; exit 1; }
+  local stamp_tool sources output
+  stamp_tool="$(cygpath -w "$ROOT/scripts/win/page-stamp.py")"
+  rm -f "$ROOT/src/page/nspire_ai.tns.stamp"
+  sources="$(py -3 "$stamp_tool" sources)"
+  sources="${sources%$'\r'}"  # Windows Python stdout uses CRLF.
+  make -C "$ROOT/src/page" clean -s
+  if ! output="$(make -C "$ROOT/src/page" all -s NAVNET_INCLUDE="$SDK/NavNet/include" \
+                    FONT_INCLUDE="$SDK/thirdparty/nspire-io/common" 2>&1)"; then
+    printf '%s\n' "$output" >&2
+    return 1
+  fi
+  if [ -n "$output" ]; then printf '%s\n' "$output" | grep -v 'RWX permissions' || true; fi
   report "$ROOT/src/page/nspire_ai.tns" "$ROOT/src/page/nspire_ai_dev.tns"
+  py -3 "$stamp_tool" write "$sources"
 }
 build_osdump() {
   make -C "$ROOT/src/probes/osdump" clean all -s NAVNET_INCLUDE="$SDK/NavNet/include" 2>&1 |

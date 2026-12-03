@@ -22,9 +22,10 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from collections import OrderedDict
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Optional
 
 from .bridge import make_backend, split_think_prefix
@@ -123,6 +124,51 @@ class BoundedControlHandlers:
             self.slots.release()
 
 
+class DaemonWorker:
+    """A serial executor whose blocked calls cannot keep the bridge alive."""
+
+    def __init__(self, name):
+        self._queue = Queue()
+        self._lock = threading.Lock()
+        self._stopped = False
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def submit(self, function, *args):
+        future = Future()
+        with self._lock:
+            if self._stopped:
+                future.cancel()
+            else:
+                self._queue.put((future, function, args))
+        return future
+
+    def _run(self):
+        while (work := self._queue.get()) is not None:
+            future, function, args = work
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(function(*args))
+                except BaseException as exc:
+                    future.set_exception(exc)
+            del work, future, function, args
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        with self._lock:
+            if not self._stopped:
+                self._stopped = True
+                if cancel_futures:
+                    while True:
+                        try:
+                            future, _, _ = self._queue.get_nowait()
+                        except Empty:
+                            break
+                        future.cancel()
+                self._queue.put(None)
+        if wait:
+            self._thread.join()
+
+
 class NavNetBridge:
     def __init__(self, helper: str, backend_name: str, model: str, base_url: Optional[str], timeout: float):
         # Backend configuration can fail (for example, a missing OpenAI key).
@@ -158,7 +204,8 @@ class NavNetBridge:
         self.fragments = FragmentReassembler(PAGE_PAYLOAD_LIMITS)
         self.send_lock = threading.Lock()
         self.message_lock = threading.Lock()
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ai")
+        self.executor = DaemonWorker("nspire-ai")
+        self._reset_pending = False
         self.in_flight: set[tuple[int, int]] = set()
         self.active_cancellations: set[tuple[int, int]] = set()
         self.request_lock = threading.Lock()
@@ -171,7 +218,7 @@ class NavNetBridge:
         self.page_host_lock = threading.Lock()
         # Menu and session actions must stay responsive while a model call
         # occupies the answer worker.
-        self.ui_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ui")
+        self.ui_executor = DaemonWorker("nspire-ui")
         self.ui_slots = threading.BoundedSemaphore(MAX_PENDING_MENU_ACTIONS)
         self.page_host_error: Optional[str] = None
         self.page_conversation: Optional[int] = None
@@ -317,6 +364,8 @@ class NavNetBridge:
         if not hasattr(self, "message_lock"):
             self.message_lock = threading.Lock()
         with self.message_lock:
+            if self._closing.is_set():
+                return
             started = time.monotonic()
             count = 0
             for frame in fragment(opcode, request_id, conversation_id, payload):
@@ -406,6 +455,12 @@ class NavNetBridge:
         if self._closed:
             return
         self._closed = True
+        with self.request_lock:
+            self.active_cancellations.update(self.in_flight)
+            self.in_flight.clear()
+            self._reset_pending = False
+        self.ui_executor.shutdown(wait=False, cancel_futures=True)
+        self.executor.shutdown(wait=False, cancel_futures=True)
         if self.control is not None:
             server, path = self.control
             server.shutdown()
@@ -419,8 +474,6 @@ class NavNetBridge:
         with self._helper_lock:
             self.helper_state = "restarting"
             self._retire_helper(self.process)
-        self.ui_executor.shutdown(wait=False, cancel_futures=True)
-        self.executor.shutdown(wait=True, cancel_futures=False)
 
     def stop(self) -> None:
         """Clean shutdown entry point for embedders and console controls."""
@@ -440,14 +493,14 @@ class NavNetBridge:
         self.handle(opcode, request_id, conversation_id, payload)
 
     def handle(self, opcode: int, request_id: int, conversation_id: int, payload: bytes) -> None:
-        if opcode == OP_IME_PICK:
+        if self._closing.is_set() or opcode == OP_IME_PICK:
             return  # Old pages only. Word suggestions no longer send picks.
         if opcode not in PAGE_PAYLOAD_LIMITS or len(payload) > PAGE_PAYLOAD_LIMITS[opcode]:
             return
         if not hasattr(self, "in_flight"):
             self.in_flight = set()
         if not hasattr(self, "executor"):
-            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nspire-ai")
+            self.executor = DaemonWorker("nspire-ai")
         if not hasattr(self, "backend_lock"):
             self.backend_lock = threading.Lock()
         key = (conversation_id, request_id)
@@ -507,10 +560,8 @@ class NavNetBridge:
             # must never be displayed in the new chat.
             with self.request_lock:
                 self.active_cancellations.update(self.in_flight)
-            reset = getattr(self.backend, "reset", None)
-            if reset is not None:
-                self.executor.submit(self._reset_backend, reset)
             self.conversation_id = conversation_id
+            self._queue_backend_reset()
             return
         if opcode != OP_REQUEST:
             return
@@ -524,10 +575,8 @@ class NavNetBridge:
             self.send_message(OP_ERROR, request_id, conversation_id, b"Bridge is busy; try again.")
             return
         if self.conversation_id != conversation_id:
-            reset = getattr(self.backend, "reset", None)
-            if reset is not None:
-                self.executor.submit(self._reset_backend, reset)
             self.conversation_id = conversation_id
+            self._queue_backend_reset()
         if self.page_conversation == conversation_id:
             # Serialize session binding with earlier menu actions on arrival.
             # Only the bound question waits behind earlier model calls.
@@ -551,7 +600,7 @@ class NavNetBridge:
                 host.render.warm_up(host.cfg)
                 host.build_screens()
                 self.page_host = host
-                threading.Thread(target=host.load_words, name="nspire-words", daemon=True).start()
+                host.queue_refresh(initial=True)
             except Exception as exc:
                 self.page_host_error = f"{type(exc).__name__}: {exc}"
                 print(f"page host unavailable, using plain text: {self.page_host_error}",
@@ -595,7 +644,7 @@ class NavNetBridge:
 
     def _request_live(self, key: tuple[int, int]) -> bool:
         with self.request_lock:
-            return key not in self.active_cancellations and key not in self.canceled \
+            return not self._closing.is_set() and key not in self.active_cancellations and key not in self.canceled \
                 and key[0] == self.conversation_id
 
     def _finish_request(self, key: tuple[int, int]) -> None:
@@ -823,10 +872,20 @@ class NavNetBridge:
             server.server_close()
             raise
 
+    def _queue_backend_reset(self):
+        reset = getattr(self.backend, "reset", None)
+        with self.request_lock:
+            if reset is not None and not self._reset_pending and not self._closing.is_set():
+                self._reset_pending = True
+                self.executor.submit(self._reset_backend, reset)
+
     def _reset_backend(self, reset) -> None:
         # Run after earlier answers, without blocking the USB receive loop.
+        with self.request_lock:
+            self._reset_pending = False
         with self.backend_lock:
-            reset()
+            if not self._closing.is_set():
+                reset()
 
     def _answer(self, key: tuple[int, int], payload: bytes) -> None:
         conversation_id, request_id = key

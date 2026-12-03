@@ -51,6 +51,30 @@ class HomeTests(unittest.TestCase):
 
 
 class SessionStoreTests(StoreTestCase):
+    def test_oversized_chats_stay_listed_reserved_and_untouched(self):
+        original = self.store.create("Existing chat")
+        path = self.session_file(original.id)
+        raw = path.read_bytes()
+        with mock.patch.object(sessions, "MAX_SESSION_BYTES", len(raw) - 1):
+            self.assertEqual(self.store.active().id, original.id)
+            self.assertEqual(self.store.list()[0].title, "(too large to open)")
+            for mutation in (lambda: self.store.append(original.id, "user", "question"),
+                             lambda: self.store.rename(original.id, "Changed"),
+                             lambda: self.store.clear(original.id), lambda: self.store.delete(original.id)):
+                with self.assertRaises(sessions.FileTooLarge):
+                    mutation()
+            self.assertNotEqual(self.store.create().id, original.id)
+            self.assertEqual(self.store.select(original.id).title, "(too large to open)")
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(self.store.active().title, "Existing chat")
+
+    def test_write_can_cross_read_cap(self):
+        session = self.store.create()
+        path = self.session_file(session.id)
+        with mock.patch.object(sessions, "MAX_SESSION_BYTES", path.stat().st_size):
+            self.store.append(session.id, "assistant", "Preserve this answer")
+            self.assertEqual(self.store.active().title, "(too large to open)")
+        self.assertEqual(self.store.get(session.id).messages[-1]["content"], "Preserve this answer")
     def test_pack_round_trip_and_summary(self):
         session = self.store.create(pack="Physics")
         self.assertEqual(session.pack, "Physics")

@@ -41,7 +41,7 @@ MAX_WORD = 24
 MAX_USER_WORDS = 20000
 CONTEXT_SUFFIXES = (".pdf", ".txt", ".md")
 CONTEXT_MIN_COUNT = 1   # every word of the context files is offered (user request)
-CACHE_VERSION = 3       # resolved file paths and validated word counts
+CACHE_VERSION = 4       # bounded PDF text for word counts
 USER_MIN_COUNT = 2      # a word in no list (maybe a typo) must be sent twice first
 # Names often followed by a number (log2, qam16): no suggestions for exactly
 # these letters, so the digit after them is typed, not a pick.  (After a
@@ -102,24 +102,24 @@ def _words_in(text: str, shortest: int = 3) -> Iterable[str]:
 
 MAX_CONTEXT_FILE_BYTES = 100_000_000
 MAX_CONTEXT_PDF_PAGES = 2_000
+MAX_WORD_PDF_CHARS = 1024 * 1024
 PDF_CUT_NOTE = "[The context file was cut here: the PDF exceeds the 2,000-page limit.]"
 
 
 def _pdf_pages(count, get_text, max_chars):
     pages = []
     remaining = max_chars
-    for index in range(min(count, MAX_CONTEXT_PDF_PAGES)):
+    page_limit = min(count, MAX_CONTEXT_PDF_PAGES)
+    for index in range(page_limit):
+        if remaining == 0:
+            break
         page = get_text(index) or ""
+        pages.append(page[:remaining])
         if remaining is not None:
-            pages.append(page[:remaining])
             remaining -= len(pages[-1])
-            if not remaining:
-                return pages
-        else:
-            pages.append(page)
-    if count > MAX_CONTEXT_PDF_PAGES:
+    if count > page_limit and len(pages) == page_limit:
         note = "\n" + PDF_CUT_NOTE
-        pages[-1] += note if remaining is None else note[:remaining]
+        pages[-1] += note[:remaining]
     return pages
 
 
@@ -149,7 +149,15 @@ def extract_pages(path: Path, max_chars: Optional[int] = None) -> list[str]:
 
 def extract_text(path: Path) -> str:
     """The text of a context file; empty when it cannot be read."""
-    return "\n".join(extract_pages(path))
+    if path.suffix.lower() != ".pdf":
+        return "\n".join(extract_pages(path))
+    pages = extract_pages(path, max_chars=MAX_WORD_PDF_CHARS + 1)
+    if sum(map(len, pages)) > MAX_WORD_PDF_CHARS:
+        pages[-1] = pages[-1][:-1]
+        log.warning("context file %s was cut: PDF text exceeds the %d-character word scan limit",
+                    path.name, MAX_WORD_PDF_CHARS)
+    # Preserve dehyphenation across page boundaries within the budget.
+    return "\n".join(pages)
 
 
 def context_file(path: Path, root: Path):

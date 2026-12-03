@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_TITLE = "New chat"
 MAX_TITLE_CHARS = 24
+MAX_REQUEST_SESSION_BYTES = 32 * 1024 * 1024
+OVERSIZE_TITLE = "(too large to open)"
 ROLES = ("user", "assistant")
 INDEX_VERSION = 1
 SESSION_VERSION = 1
@@ -34,10 +36,10 @@ SESSION_VERSION = 1
 
 try:
     from .hostconfig import default_home
-    from .localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, read_object, warn_bad_file
+    from .localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, FileTooLarge, read_object, warn_bad_file
 except ImportError:  # direct scripts supported by the existing tools
     from hostconfig import default_home
-    from localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, read_object, warn_bad_file
+    from localfiles import BAD_FILE_ERRORS, MAX_SESSION_BYTES, FileTooLarge, read_object, warn_bad_file
 
 
 def make_title(text: str, limit: int = MAX_TITLE_CHARS) -> str:
@@ -56,6 +58,7 @@ class Session:
     # False once the title was chosen by the user (create(title=...) or rename()).
     auto_title: bool = True
     pack: Optional[str] = None
+    too_large: bool = False
 
     def to_json(self) -> dict:
         return {
@@ -196,6 +199,12 @@ class SessionStore:
                 raise KeyError(session_id)
             return session
 
+    def too_large_for_request(self, session_id: int) -> bool:
+        try:
+            return self._session_path(session_id).stat().st_size > MAX_REQUEST_SESSION_BYTES
+        except FileNotFoundError:
+            return False
+
     def active(self) -> Session:
         """The active session; the first session is created when none exists."""
         with self._lock:
@@ -234,6 +243,7 @@ class SessionStore:
             path = self._session_path(session_id)
             if not path.exists():
                 raise KeyError(session_id)
+            self._check_read_size(path)
             index = self._load_index()
             path.unlink()
             remaining = self._load_all()
@@ -338,6 +348,7 @@ class SessionStore:
         except KeyError:
             return None
         try:
+            self._check_read_size(path)
             data = read_object(path, MAX_SESSION_BYTES)
             session = Session.from_json(data, expected_id=session_id)
             if len(session.messages) != len(data.get("messages", [])):
@@ -345,9 +356,16 @@ class SessionStore:
             return session
         except FileNotFoundError:
             return None
+        except FileTooLarge:
+            return Session(id=session_id, title=OVERSIZE_TITLE, too_large=True)
         except BAD_FILE_ERRORS:
             warn_bad_file(log, path)
             return None
+
+    @staticmethod
+    def _check_read_size(path: Path) -> None:
+        if path.stat().st_size > MAX_SESSION_BYTES:
+            raise FileTooLarge("chat is too large to open")
 
     def _load_all(self) -> list[Session]:
         """All readable sessions, most recently updated first."""
@@ -405,8 +423,12 @@ class SessionStore:
         return session
 
     def _touch(self, session: Session) -> Session:
+        path = self._session_path(session.id)
+        self._check_read_size(path)
+        if session.too_large:
+            raise FileTooLarge("chat is too large to open")
         session.updated = self._now()
-        self._write_json(self._session_path(session.id), session.to_json())
+        self._write_json(path, session.to_json())
         index = self._load_index()
         self._save_index(index, self._load_all(), active=index["active"])
         return session
@@ -420,8 +442,6 @@ class SessionStore:
                 json.dump(data, stream, ensure_ascii=False, indent=1)
                 stream.write("\n")
                 stream.flush()
-                if stream.tell() > MAX_SESSION_BYTES:
-                    raise ValueError("session storage limit reached")
                 os.fsync(stream.fileno())
             os.replace(temporary, path)
         except BaseException:

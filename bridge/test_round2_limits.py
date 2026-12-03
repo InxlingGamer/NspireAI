@@ -25,6 +25,14 @@ from bridge.test_navnet_bridge import make_bridge
 
 
 class RendererLimitsTests(unittest.TestCase):
+    def test_heading_with_long_internal_space_run_renders_in_linear_time(self):
+        cfg = render.RenderConfig(max_height=300)
+        render.render_markdown("# Warm up", cfg)
+        start = time.perf_counter()
+        image = render.render_markdown("# Start" + " " * 50_000 + "end ###", cfg)
+        self.assertLess(time.perf_counter() - start, 0.75)
+        self.assertGreater(image.height, 1)
+
     def test_malformed_markup_and_ragged_table_finish_with_bounded_images(self):
         cfg = render.RenderConfig(max_height=300)
         render.render_markdown("warm up", cfg)
@@ -257,6 +265,8 @@ class LocalFilesAndReleaseTests(unittest.TestCase):
                 redirect_stderr(io.StringIO()) as stderr:
             build["verify_public_tag"]("2.1", "commit")
             self.assertEqual(stderr.getvalue(), "")
-            build["verify_public_tag"]("2.1", "different")
+            with self.assertRaisesRegex(SystemExit, "must point to build commit different"):
+                build["verify_public_tag"]("2.1", "different")
+            build["verify_public_tag"]("2.1", "different", allow_unpublished_tag=True)
             self.assertIn("must point to build commit different", stderr.getvalue())
         self.assertEqual(git.call_args.args[0][-2:], ["refs/tags/v2.1", "refs/tags/v2.1^{}"])

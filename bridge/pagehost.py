@@ -326,6 +326,9 @@ class PageHost:
             self.home / "commands.json")
         self.page: Optional[PageInfo] = None
         self.lock = threading.RLock()
+        self._refresh_lock = threading.Lock()
+        self._refresh_running = False
+        self._refresh_pending = False
         self._ids = itertools.count(1)
         self._screens: Optional[list[bytes]] = None
         self.words = None                   # bridge/wordcomplete.py, loaded by load_words()
@@ -565,7 +568,35 @@ class PageHost:
             self.send_screens()
             self.send_history()
         # Context files added since the last open feed the word suggestions.
-        threading.Thread(target=self._refresh_words, name="nspire-words", daemon=True).start()
+        self.queue_refresh()
+
+    def queue_refresh(self, *, initial: bool = False) -> None:
+        with self._refresh_lock:
+            if self._refresh_running:
+                self._refresh_pending = True
+                return
+            self._refresh_running = True
+        try:
+            threading.Thread(target=lambda: self._run_refresh(initial),
+                             name="nspire-words", daemon=True).start()
+        except BaseException:
+            with self._refresh_lock:
+                self._refresh_running = False
+                self._refresh_pending = False
+            raise
+
+    def _run_refresh(self, initial: bool) -> None:
+        while True:
+            if initial:
+                self.load_words()
+                initial = False
+            else:
+                self._refresh_words()
+            with self._refresh_lock:
+                if not self._refresh_pending:
+                    self._refresh_running = False
+                    return
+                self._refresh_pending = False
 
     def _refresh_words(self) -> None:
         words = self.words
@@ -667,6 +698,13 @@ class PageHost:
         text = text.strip()
         effort = tags.get("think")
         command = tags.get("cmd") or None
+
+        def chat_too_long() -> bool:
+            if not self.store.too_large_for_request(session_id):
+                return False
+            self._send(OP_ERROR, b"This chat is too long; start a new chat (cat)", request_id)
+            return True
+
         with self.lock:
             if not current_page():
                 return
@@ -677,6 +715,8 @@ class PageHost:
             if session is None or session.created != created:
                 if current_page():
                     self._send(OP_RESPONSE, b"", request_id)
+                return
+            if chat_too_long():
                 return
             label = self.commands.label(command) if command else None
             if not current_page():
@@ -693,6 +733,8 @@ class PageHost:
             if visible():
                 self.send_image(KIND_USER, self.render.render_user_turn(shown, self.cfg),
                                 request_id, live=current_page)
+            if chat_too_long():
+                return
             messages = self._context(session_id, command, text, visible)
             tools = self.web.session(text) if self.web_enabled else None
         notes = itertools.count()
@@ -727,24 +769,37 @@ class PageHost:
                     self._send(OP_ERROR, reason.encode("ascii", "replace")[:200], request_id)
             return
         with self.lock:
+            if not current_page():
+                return
             try:
                 current = self.store.get(session.id)
             except KeyError:
                 current = None
-            if not current_page():
-                return
             if current is None or current.created != created:
                 # Deleted while the model was thinking; the same number may
                 # already belong to a new chat, which must not get the answer.
                 self.send_info("That chat was deleted; its answer was dropped.", live=current_page)
             else:
-                self.store.append(session_id, "assistant", answer)
-                if visible():
+                show_answer = visible()
+                saved = False
+                try:
+                    self.store.append(session_id, "assistant", answer)
+                    saved = True
+                except Exception as exc:
+                    log.warning("could not save answer in chat %s (%s: %s)",
+                                session_id, type(exc).__name__, exc)
+                if show_answer:
                     self.send_image(KIND_AI, self.render.render_markdown(answer, self.cfg),
                                     request_id, live=current_page)
-                elif current_page():
+                    if not saved:
+                        self.send_info("This answer could not be saved.", live=current_page)
+                elif saved:
                     # The user switched chats while the model was thinking.
                     self.send_info(f"The answer was saved in chat {session_id}.", live=current_page)
+                elif current_page():
+                    self.send_info(f"The answer for chat {session_id} could not be saved.", live=current_page)
+                    self.send_image(KIND_INFO, self.render.render_markdown(answer, self.cfg),
+                                    request_id, live=current_page)
             if not current_page():
                 return
             self._send(OP_RESPONSE, b"", request_id)
@@ -785,7 +840,7 @@ class PageHost:
     def _complete(self, messages: list[dict], effort: Optional[str], tools=None,
                   progress: Optional[Callable[[str], None]] = None) -> str:
         complete = getattr(self.backend, "complete", None)
-        if complete is None:
+        if not callable(complete):
             return self.backend.answer(messages[-1]["content"])
         if tools is not None:
             return complete(messages, effort=effort, tools=tools, progress=progress)

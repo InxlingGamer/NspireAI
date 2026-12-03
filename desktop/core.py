@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Callable, Optional
@@ -34,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from bridge.control import call as control_call  # noqa: E402
+from bridge.control import call as control_call, read_port  # noqa: E402
 from bridge.hostconfig import default_home  # noqa: E402
 from bridge.localfiles import (BAD_FILE_ERRORS, MAX_ENV_BYTES, MAX_SETTINGS_BYTES,  # noqa: E402
                                read_bytes, read_object, read_web_settings, warn_bad_file)
@@ -171,7 +172,7 @@ class AppCore:
         try:
             reply = self.control({"cmd": "status"}, timeout=5, home=self.home, tcp=True)
             return reply if isinstance(reply, dict) else {"ok": False}
-        except (OSError, ValueError):
+        except (OSError, OverflowError, ValueError):
             return {"ok": False, "unreachable": True}
 
     def status(self) -> Status:
@@ -300,8 +301,8 @@ class AppCore:
                     return self._cancel_start(child)
                 return "Bridge is not running."
             try:
-                port = int((self.home / "bridge.port").read_text(encoding="ascii").strip())
-            except (OSError, ValueError):
+                port = read_port(self.home)
+            except (OSError, OverflowError, ValueError):
                 raise UserError("Cannot identify the bridge process. Try Stop again.")
             pid = self.winapi.listening_pid(port)
             if not pid:
@@ -310,7 +311,7 @@ class AppCore:
             with self.winapi.ProcessHandle(pid) as process:
                 try:
                     reply = self.control({"cmd": "stop"}, timeout=5, home=self.home, tcp=True)
-                except (OSError, ValueError):
+                except (OSError, OverflowError, ValueError):
                     raise UserError("The bridge did not answer. Try Stop again.")
                 if not reply.get("ok"):
                     raise UserError("The calculator page may still be open. Press Esc on the calculator "
@@ -398,10 +399,23 @@ class AppCore:
         kept = [line for line in lines if not pattern.match(line)]
         if value is not None:
             kept.append(f"{key}={value}")
+        encoded = "".join(line + "\n" for line in kept).encode("utf-8")
+        if len(encoded) > MAX_ENV_BYTES:
+            raise UserError("Extra instructions are too long")
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_name(path.name + ".tmp")
-        temporary.write_text("".join(line + "\n" for line in kept), encoding="utf-8", newline="\n")
-        os.replace(temporary, path)
+        fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
 
     # ----- bridge settings.json (menu 7 on the calculator writes the same key) ----
 

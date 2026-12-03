@@ -1,5 +1,6 @@
 @echo off
 rem Build the calculator programs with MSYS2 UCRT64 (see build-calc.sh).
+rem The page target also writes nspire_ai.tns.stamp for the release build.
 setlocal
 set MSYSTEM=UCRT64
 set CHERE_INVOKING=1

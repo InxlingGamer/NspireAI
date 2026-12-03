@@ -126,24 +126,28 @@ def public_tag_commit(version: str) -> str:
     return refs.get(tag + "^{}") or refs.get(tag, "")
 
 
-def verify_public_tag(version: str, sha: str) -> str:
+def verify_public_tag(version: str, sha: str, *, allow_unpublished_tag: bool = False) -> str:
     release_url = f"{PUBLIC_REPO}/tree/v{version}"
     remote = public_tag_commit(version)
     if remote != sha:
         status = f"points to {remote}" if remote else "could not be verified"
-        print(f"WARNING: public tag v{version} {status}; it must point to build commit {sha} "
-              "before publishing.", file=sys.stderr)
+        message = (f"Public tag v{version} {status}; it must point to build commit {sha} "
+                   "before publishing. Use --allow-unpublished-tag for a local build.")
+        if not allow_unpublished_tag:
+            raise SystemExit(message)
+        print(f"WARNING: {message}", file=sys.stderr)
     return release_url
 
 
-def component_sources(version: str, sha: str) -> str:
+def component_sources(version: str, sha: str, release_url: str = "") -> str:
     """Resolve exact source downloads using this build interpreter's versions."""
     from PySide6.QtCore import qVersion
     versions = {name: metadata.version(dist) for name, dist in (
         ("PyMuPDF", "PyMuPDF"), ("PyInstaller", "PyInstaller"),
         ("PySide6", "PySide6-Essentials"), ("shiboken6", "shiboken6"))}
     versions["Qt"] = qVersion()
-    release_url = verify_public_tag(version, sha)
+    if not release_url:
+        release_url = verify_public_tag(version, sha, allow_unpublished_tag=True)
     downloads = json.loads(subprocess.check_output(
         ["node", str(ROOT / "scripts/win/source-downloads.mjs"), json.dumps(versions)],
         text=True, encoding="utf-8"))
@@ -178,7 +182,7 @@ def wordfreq_notice() -> str:
 
 
 def generate_third_party_licenses(destination: Path, analysis_toc: Path,
-                                  version: str, sha: str) -> list[str]:
+                                  version: str, sha: str, release_url: str = "") -> list[str]:
     """Generate release notices with this interpreter; never starts the app or TI tools."""
     packages = bundled_packages(analysis_toc)
     report = subprocess.check_output(
@@ -189,7 +193,7 @@ def generate_third_party_licenses(destination: Path, analysis_toc: Path,
         "NspireAI - third-party licenses\n"
         "Generated from the build interpreter's installed metadata and PyInstaller Analysis.\n"
         "NspireAI itself is GPL-3.0; see LICENSE and NOTICE.md.\n"
-        + component_sources(version, sha) + "\n"
+        + component_sources(version, sha, release_url) + "\n"
         "Bundled Python distributions: " + ", ".join(packages) + "\n\n" + report,
     ]
 
@@ -265,9 +269,46 @@ def bundle_files(directory: Path, names: tuple[str, ...]) -> list[Path]:
     return paths
 
 
+def release_preflight(version, sha, dirty, zip_path, *, allow_unpublished_tag=False):
+    if dirty:
+        raise SystemExit("The working tree is not clean; commit first (or use --dev).")
+    if zip_path.exists():
+        raise SystemExit(f"{zip_path.name} already exists. Bump VERSION for a new package.")
+    tagged = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}^{{commit}}"],
+                            cwd=ROOT, text=True, capture_output=True).stdout.strip()
+    if tagged and tagged != sha:
+        raise SystemExit(f"Tag v{version} is on {tagged[:8]}, not HEAD. Bump VERSION.")
+    if subprocess.run([sys.executable, str(ROOT / "scripts/win/page-stamp.py"), "verify"]).returncode:
+        raise SystemExit("Page provenance check failed. Run scripts\\win\\build-calc.cmd page.")
+    return verify_public_tag(version, sha, allow_unpublished_tag=allow_unpublished_tag)
+
+
+def release_helper_classes(helper: Path, build: Path) -> list[Path]:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from bridge.winhost import compile_helper, locate_javac, locate_ti_home
+
+    sources = bundle_files(helper, HELPER_SOURCES)
+    javac = locate_javac()
+    compiler_error = "Release build needs javac from a JDK (22 or newer). Set NSPIRE_JAVAC or JAVA_HOME."
+    try:
+        ti = locate_ti_home()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc) if javac else f"{compiler_error}\n{exc}") from None
+    if not javac:
+        bundled_compiler = ti / "jre/bin/javac.exe"
+        if not bundled_compiler.is_file():
+            raise SystemExit(compiler_error)
+        javac = str(bundled_compiler)
+    compile_helper(javac, ti, build, sources)
+    return bundle_files(build, HELPER_CLASSES)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dev", action="store_true", help="build from the working tree, no zip or tag")
+    parser.add_argument("--allow-unpublished-tag", action="store_true",
+                        help="allow a local release ZIP before the matching public tag exists")
     args = parser.parse_args()
     check_lock_versions(dev=args.dev)
 
@@ -277,22 +318,16 @@ def main():
     sha = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
     zip_path = ROOT / "dist" / f"NspireAI-{version}.zip"
-    if not args.dev:
-        if dirty:
-            raise SystemExit("The working tree is not clean; commit first (or use --dev).")
-        if zip_path.exists():
-            raise SystemExit(f"{zip_path.name} already exists. Bump VERSION for a new package.")
-        tagged = subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}^{{commit}}"],
-                                cwd=ROOT, text=True, capture_output=True).stdout.strip()
-        if tagged and tagged != sha:
-            raise SystemExit(f"Tag v{version} is on {tagged[:8]}, not HEAD. Bump VERSION.")
+    release_url = "" if args.dev else release_preflight(
+        version, sha, dirty, zip_path, allow_unpublished_tag=args.allow_unpublished_tag)
 
     helper = ROOT / "bridge" / "nspire-navnet-helper"
-    classes = bundle_files(helper / "build", HELPER_CLASSES)
-    sources = bundle_files(helper, HELPER_SOURCES)
-    if min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
-        raise SystemExit("Java helper classes are missing or older than the sources; "
-                         "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
+    if args.dev:
+        classes = bundle_files(helper / "build", HELPER_CLASSES)
+        sources = bundle_files(helper, HELPER_SOURCES)
+        if min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
+            raise SystemExit("Java helper classes are missing or older than the sources; "
+                             "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
     page = ROOT / "src" / "page" / "nspire_ai.tns"
     subprocess.run([sys.executable, str(ROOT / "scripts" / "check-zehn.py"), str(page)], check=True)
     page_sha = hashlib.sha256(page.read_bytes()).hexdigest()
@@ -305,6 +340,8 @@ def main():
     stage = WORK / "stage"
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir()
+    if not args.dev:
+        classes = release_helper_classes(helper, stage / "helper")
     now = datetime.now().astimezone()
     info = dict(version=version, git_sha=sha, dirty=dirty, build_date=now.isoformat(timespec="seconds"),
                 page_sha256=page_sha)
@@ -361,7 +398,7 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
         shutil.copyfile(ROOT / name, folder / name)
     shutil.copyfile(ROOT / "docs/PRIVACY.md", folder / "PRIVACY.md")
     generate_third_party_licenses(folder / "THIRD-PARTY-LICENSES.txt",
-                                  WORK / "work/NspireAI/Analysis-00.toc", version, sha)
+                                  WORK / "work/NspireAI/Analysis-00.toc", version, sha, release_url)
     # Not needed: Qt's software OpenGL fallback (Qt Quick uses Direct3D 11) and Qt's translations.
     for extra in ("_internal/PySide6/opengl32sw.dll", "_internal/PySide6/translations", "_internal/PySide6/qml/QtTest"):
         target = folder / extra
@@ -376,6 +413,7 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
     # The release zip: the app folder + calculator files + README.
     readme = ROOT / "packaging" / "app" / "README-FIRST.txt"
     top = f"NspireAI-{version}/"  # extract to C:\\NspireAI -> C:\\NspireAI\\NspireAI-<version>
+    zip_path.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(folder.rglob("*")):
             if path.is_file():
