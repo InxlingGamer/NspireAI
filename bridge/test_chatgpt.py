@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -497,7 +498,7 @@ class DiskStoreTests(unittest.TestCase):
                     store.load()
 
     def setUp(self):
-        self.home = Path(__file__).resolve().parents[1] / "var" / ("chatgpt-test-" + uuid.uuid4().hex)
+        self.home = Path(tempfile.gettempdir()) / ("chatgpt-test-" + uuid.uuid4().hex)
         self.home.mkdir(parents=True)
         self.addCleanup(lambda: shutil.rmtree(self.home))
         # Disk tests exercise DPAPI, but never change real ACLs.
@@ -542,7 +543,7 @@ class DiskStoreTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "Windows ACLs only")
 class CredentialACLTests(unittest.TestCase):
     def setUp(self):
-        self.home = Path(__file__).resolve().parents[1] / "var" / ("acl-test-" + uuid.uuid4().hex)
+        self.home = Path(tempfile.gettempdir()) / ("acl-test-" + uuid.uuid4().hex)
         self.home.mkdir(parents=True)
         self.addCleanup(lambda: shutil.rmtree(self.home))
 

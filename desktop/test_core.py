@@ -136,6 +136,19 @@ class Base(unittest.TestCase):
 
 
 class StatusTests(Base):
+    def test_page_hint_at_one_minute_and_only_until_hello_or_disconnect(self):
+        reply = dict(ok=True, calculator_connected=True, page_seen=False, calculator_connected_age=59.9)
+        self.replies = [reply]
+        self.assertFalse(self.core.status().show_page_hint)
+        reply["calculator_connected_age"] = 60
+        self.assertTrue(self.core.status().show_page_hint)
+        reply["page_seen"] = True
+        self.assertFalse(self.core.status().show_page_hint)
+        reply.update(calculator_connected=False, page_seen=False, calculator_connected_age=None)
+        self.assertFalse(self.core.status().show_page_hint)
+        self.replies = [OSError()]
+        self.assertFalse(self.core.status().show_page_hint)
+
     def test_invalid_control_metadata_or_overflow_is_not_running(self):
         for error in (ValueError("bad control metadata"), OverflowError("bad port")):
             with self.subTest(error=type(error).__name__), mock.patch.object(self.core, "control", side_effect=error):
@@ -218,6 +231,219 @@ class DiagnosticsTests(Base):
             self.assertIn(url, text)
 
 
+class CalculatorSetupTests(Base):
+    @staticmethod
+    def record(**updates):
+        return dict(dict(name="My calculator", platformName="TI-Nspire CX II CAS", os="6.4.0.74",
+                         nodeType=77, hardwareVersion=8, ndlessFolder=True, ndlessResources=True,
+                         page=True), **updates)
+
+    def test_support_verdicts_and_unverified_ids(self):
+        from desktop.support import compatibility
+
+        for record, expected, phrase in (
+            (self.record(), "supported", "CX II CAS, OS 6.4.0.74: supported"),
+            (self.record(os="6.2.0.333"), "untested", "should work"),
+            (self.record(os="6.4.0.100"), "unsupported", "Don't update your calculator's OS."),
+            (self.record(os="6.4.0.9"), "unsupported", "Not supported yet: CX II CAS 6.4.0.9"),
+            (self.record(platformName="TI-Nspire CX II-T"), "unsupported", "CX II-T"),
+            (self.record(name="TI-Nspire CX II", platformName="CX II CAS"), "supported", "CX II CAS"),
+            (self.record(platformName="TI-Nspire CX II non-CAS"), "unsupported", "CX II"),
+            (self.record(platformName="TI-Nspire CX CAS"), "unsupported", "CX CAS"),
+            (self.record(platformName=None), "unknown", "Could not identify"),
+            (self.record(os=None), "unknown", "Could not identify"),
+        ):
+            with self.subTest(record=record):
+                result = compatibility(record)
+                self.assertEqual(result["verdict"], expected)
+                self.assertIn(phrase, result["message"])
+
+    def test_check_persists_summary_and_logs_raw_record(self):
+        record = self.record(name='Test "calc" ✓', ndlessResources=None)
+        self.core.remote = mock.Mock(return_value="Java output\nCHECK " + json.dumps(record) + "\n")
+        result = self.core.check_calculator()
+        self.assertEqual(result, self.core.last_calculator_check())
+        self.assertEqual(result["model"], "CX II CAS")
+        self.assertEqual(result["os"], "6.4.0.74")
+        self.assertTrue(result["time"])
+        self.assertIsNone(result["ndlessResources"])
+        self.assertNotIn("hardwareVersion", result)
+        self.assertEqual(json.loads(self.core.log_lines()[-1][6:]), record)
+        self.core.remote.assert_called_once_with(("check",), timeout=60)
+
+    def test_check_and_install_guard_active_bridge_student_and_lock(self):
+        self.core.remote = mock.Mock()
+        operations = (self.core.check_calculator, lambda: self.core.install_calculator(mock.Mock()))
+        for operation in operations:
+            self.replies = [{"ok": True}]
+            with self.assertRaisesRegex(UserError, "Stop the bridge first"):
+                operation()
+            self.replies = []
+            self.win.names = ["TI-Nspire CX Student Software.exe"]
+            with self.assertRaisesRegex(UserError, "Close TI-Nspire Student Software first"):
+                operation()
+            self.win.names = []
+            with core.InstanceLock(self.home / "bridge.lock"):
+                with self.assertRaisesRegex(UserError, "Stop the bridge first"):
+                    operation()
+        self.core.remote.assert_not_called()
+
+    def test_check_timeout_keeps_last_result(self):
+        last = self.record()
+        self.core.set_app_setting("last_calculator_check", last)
+        self.core.remote = mock.Mock(side_effect=subprocess.TimeoutExpired("check", 60))
+        with self.assertRaisesRegex(UserError, "did not answer in time"):
+            self.core.check_calculator()
+        self.assertEqual(self.core.last_calculator_check(), last)
+
+    def test_checklist_unknown_missing_and_done(self):
+        def states(**changes):
+            values = dict(ti_found=True, student_running=False, connected=None,
+                          check={}, signed_in=None, api_key_saved=False)
+            values.update(changes)
+            return [step["state"] for step in core.setup_steps(**values)]
+
+        self.assertEqual(states(), ["done", "unknown", "unknown", "unknown", "unknown"])
+        self.assertEqual(states(student_running=True, connected=True, signed_in=False,
+                                check=self.record(ndlessResources=False, page=False)),
+                         ["to do", "done", "to do", "to do", "to do"])
+        self.assertEqual(states(ti_found=False, connected=False, api_key_saved=True),
+                         ["to do", "to do", "unknown", "unknown", "done"])
+        self.assertEqual(states(check=self.record(), api_key_saved=True), ["done"] * 5)
+        self.assertEqual(states(check=self.record(ndlessResources=None), signed_in=True),
+                         ["done", "done", "unknown", "done", "done"])
+
+    def test_install_batches_verified_put_and_checks_again(self):
+        self.stage_calculator_files()
+        for folder, resources in ((True, True), (False, False), (True, False)):
+            with self.subTest(folder=folder, resources=resources):
+                before = self.record(ndlessFolder=folder, ndlessResources=resources, page=False)
+                self.core.remote = mock.Mock(side_effect=["CHECK " + json.dumps(before), "",
+                                                          "CHECK " + json.dumps(self.record())])
+                progress = mock.Mock()
+                result = self.core.install_calculator(progress)
+                args = self.core.remote.call_args_list[1].args[0]
+                expected = ["put"]
+                if not resources:
+                    if not folder:
+                        expected.append("--create-ndless")
+                    expected += [str(self.ndless / "ndless.cfg.tns"), "ndless/ndless.cfg.tns",
+                                 str(self.ndless / core.NDLESS_RESOURCES), "ndless/" + core.NDLESS_RESOURCES]
+                expected += [str(self.page), "nspire_ai.tns"]
+                self.assertEqual(args, tuple(expected))
+                self.assertEqual(self.core.remote.call_args_list[0].args[0], ("check",))
+                self.core.remote.assert_called_with(("check",), timeout=60)
+                self.assertEqual(result, self.core.last_calculator_check())
+                self.assertTrue(result["page"])
+                self.assertEqual(progress.call_count, 3)
+
+    def test_install_rechecks_after_partial_failure(self):
+        self.stage_calculator_files()
+        check = "CHECK " + json.dumps(self.record(page=False))
+        self.core.remote = mock.Mock(side_effect=[check, subprocess.CalledProcessError(1, "put"), check])
+        with self.assertRaisesRegex(UserError, "Could not copy all the files"):
+            self.core.install_calculator(mock.Mock())
+        self.assertEqual(self.core.remote.call_count, 3)
+        self.assertFalse(self.core.last_calculator_check()["page"])
+
+    def test_install_refuses_to_guess_when_ndless_presence_is_unknown(self):
+        self.stage_calculator_files()
+        self.core.remote = mock.Mock(return_value="CHECK " + json.dumps(self.record(ndlessResources=None)))
+        with self.assertRaisesRegex(UserError, "Could not check for Ndless"):
+            self.core.install_calculator(mock.Mock())
+        self.core.remote.assert_called_once_with(("check",), timeout=60)
+
+    def stage_calculator_files(self):
+        bundle = self.home / "App folder with spaces" / "calculator"
+        self.page, self.ndless = bundle / core.PAGE_NAME, bundle / "ndless"
+        self.ndless.mkdir(parents=True)
+        for path in (self.page, self.ndless / core.NDLESS_RESOURCES, self.ndless / "ndless.cfg.tns"):
+            path.write_bytes(b"fake TNS")
+        fake_files = mock.patch.object(core, "calculator_files", return_value=(self.page, self.ndless))
+        fake_files.start()
+        self.addCleanup(fake_files.stop)
+
+    def test_calculator_paths_follow_executable_or_checkout(self):
+        folder = self.home / "App folder with spaces"
+        with mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", str(folder / "NspireAI.exe")):
+            self.assertEqual(core.calculator_files(), (folder / "calculator/nspire_ai.tns",
+                                                        folder / "calculator/ndless"))
+        self.assertEqual(core.calculator_files(), (core.ROOT / "src/page/nspire_ai.tns",
+                                                   core.ROOT / "third_party/ndless-r2022"))
+
+
+class ApiKeyTests(Base):
+    KEY = "sk-proj-" + "A" * 32
+
+    @staticmethod
+    def fake_dpapi(data, decrypt=False):
+        return data[::-1]
+
+    def setUp(self):
+        super().setUp()
+        protection = mock.patch("bridge.chatgpt_auth.dpapi", side_effect=self.fake_dpapi)
+        self.dpapi = protection.start()
+        self.addCleanup(protection.stop)
+        acl = mock.patch("bridge.chatgpt_auth.CredentialStore._secure_folder")
+        acl.start()
+        self.addCleanup(acl.stop)
+
+    def test_key_round_trip_validation_and_removal(self):
+        self.assertIsNone(self.core.api_key_stamp())
+        for invalid in ("xyz", self.KEY + "\n", self.KEY + "é", " " + self.KEY, self.KEY * 20):
+            with self.assertRaisesRegex(UserError, "valid OpenAI API key"):
+                self.core.save_api_key(invalid)
+        self.dpapi.assert_not_called()
+        self.core.save_api_key(self.KEY)
+        self.assertEqual(self.core.api_key_path.read_bytes(), self.KEY.encode("ascii")[::-1])
+        store = core.CredentialStore(self.core.api_key_path.parent)
+        self.assertEqual(store.load_api_key(), self.KEY)
+        self.assertFalse(self.core.env_path.exists())
+        self.assertFalse(self.core.app_settings_path.exists())
+        self.core.remove_api_key()
+        self.assertIsNone(store.load_api_key())
+        self.core.remove_api_key()
+
+    def test_child_gets_saved_key_only_in_api_mode(self):
+        self.core.save_api_key(self.KEY)
+        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "inherited"}):
+            for api in (False, True):
+                self.core.set_app_setting("use_api_key", api)
+                self.replies = [OSError(), {"ok": True}]
+                self.core.start()
+                self.win.processes.clear()
+                command, kwargs = self.launched[-1]
+                self.assertEqual(command[-2:], ["--bridge", "openai" if api else "chatgpt"])
+                child = kwargs["env"]
+                self.assertEqual(child.get("OPENAI_API_KEY"), self.KEY if api else None)
+                if api:
+                    self.assertEqual(child["OPENAI_MODEL"], core.DEFAULT_OPENAI_MODEL)
+                self.assertEqual(os.environ["OPENAI_API_KEY"], "inherited")
+        self.assertNotIn(self.KEY, self.core.log_path.read_text())
+        self.assertNotIn(self.KEY, self.core.app_settings_path.read_text())
+
+    def test_missing_key_refuses_start_and_model_is_validated(self):
+        self.core.set_app_setting("use_api_key", True)
+        with self.assertRaisesRegex(UserError, "Save an OpenAI API key"):
+            self.core.start()
+        self.assertEqual(self.launched, [])
+        with self.assertRaisesRegex(UserError, "valid OpenAI model"):
+            self.core.set_api_model("invalid model")
+        self.core.set_api_model("gpt-test")
+        self.core.save_api_key(self.KEY)
+        self.assertEqual(self.core._bridge_backend()[1]["OPENAI_MODEL"], "gpt-test")
+
+    def test_diagnostics_expose_only_whether_the_key_is_saved(self):
+        with mock.patch.object(self.core, "chat_status", return_value=core.ChatStatus()):
+            self.assertIn("api key: not set", self.core.diagnostics({}))
+            self.core.save_api_key(self.KEY)
+            self.core.log_path.write_text("old error " + self.KEY)
+            report = self.core.diagnostics({})
+        self.assertIn("api key: set", report)
+        self.assertNotIn(self.KEY, report)
+
+
 class AccountControllerTests(Base):
     def test_copy_diagnostics_notice_requests_review_before_posting(self):
         notices = []
@@ -276,6 +502,32 @@ class AccountControllerTests(Base):
             self.controller.signOut()
         self.assertEqual(notices, [("info", message, "")])
         self.controller.refresh_chat.assert_called_once()
+
+    def test_api_mode_hides_plan_notice_and_marks_running_bridge_for_restart(self):
+        self.controller._set(bridge="running", backend="chatgpt", planNoticePending=True)
+        self.controller._applied_env = self.controller._env_snapshot()
+        # Use the real settings reader for this transition.
+        self.controller.setApiMode(True)
+        self.assertTrue(self.controller.state["useApiKey"])
+        self.assertTrue(self.controller.state["restartPending"])
+        self.assertFalse(self.controller.state["planNoticePending"])
+        with mock.patch.object(self.core, "chat_status") as status:
+            self.controller.refresh_chat()
+            status.assert_not_called()
+            status.return_value = core.ChatStatus()
+            self.controller.setApiMode(False)
+            status.assert_called_once()
+        self.assertFalse(self.controller.state["restartPending"])
+
+    def test_install_confirmation_requests_confirmation_before_copy(self):
+        confirmations = []
+        self.controller.confirmInstall.connect(lambda: confirmations.append(True))
+        with mock.patch.object(self.core, "install_calculator", return_value={}) as install:
+            self.controller.requestInstall()
+            self.assertEqual(confirmations, [True])
+            install.assert_not_called()
+            self.controller.installCalculator()
+            install.assert_called_once()
 
 
 class StartTests(Base):
@@ -629,6 +881,34 @@ class ContextPackTests(Base):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_desktop_bridge_consumes_secret_before_probing_and_pins_openai_endpoint(self):
+        from scripts.win import run_bridge
+
+        key = ApiKeyTests.KEY
+        legacy = {"OPENAI_API_KEY": "legacy", "OPENAI_MODEL": "legacy-model",
+                  "OPENAI_BASE_URL": "https://example.invalid/v1", "OPENAI_LOG": "debug"}
+        child_env = {"OPENAI_API_KEY": key, "OPENAI_MODEL": "gpt-example",
+                     "NSPIRE_SKIP_USB_GATE": "1"}
+
+        def fake_bridge(argv, *, api_key):
+            self.assertNotIn("OPENAI_API_KEY", os.environ)
+            self.assertNotIn("OPENAI_LOG", os.environ)
+            self.assertEqual(api_key, key)
+            self.assertEqual(argv, ["--backend", "openai", "--model", "gpt-example",
+                                    "--base-url", "https://api.openai.com/v1"])
+            return 0
+
+        with mock.patch.dict(os.environ, child_env, clear=True), \
+                mock.patch.object(run_bridge, "read_env_file", return_value=legacy), \
+                mock.patch.object(run_bridge, "env_file_path", return_value=core.ROOT / "unused"), \
+                mock.patch.object(run_bridge, "default_home", return_value=core.ROOT), \
+                mock.patch.object(run_bridge, "InstanceLock"), \
+                mock.patch("bridge.winhost.require_student_closed") as student, \
+                mock.patch("bridge.navnet_bridge.main", side_effect=fake_bridge) as bridge:
+            self.assertEqual(run_bridge.main(["--desktop", "openai"]), 0)
+            student.assert_called_once()
+            bridge.assert_called_once()
+
     def test_cancel_exits_only_before_the_usb_gate(self):
         gate = runner.StartGate()
         with mock.patch("desktop.runner.os._exit") as exit_, mock.patch.dict(sys.modules):

@@ -1,23 +1,23 @@
 """NspireAI desktop app core: no Qt here, so every rule is unit-tested.
 
 Start, Stop and Status preserve the Windows launcher behaviour:
-  - the bridge is the same code (scripts/win/run_bridge.py, run as
-    "<bridge runner> --bridge chatgpt"), with the same environment
+  - the bridge runs scripts/win/run_bridge.py with the selected backend
+    and the launcher environment
     (PYTHONUNBUFFERED=1, NSPIREAI_NO_TAKEOVER=1, NSPIREAI_FORCE_TAKEOVER=0,
     NSPIREAI_HOME), output appended to <home>/bridge.log, no window;
   - the app talks to it only through the control endpoint (bridge.port +
     bridge.token: "status" and "stop");
   - Stop asks the bridge to stop and waits for it; the bridge refuses while
     the calculator page is open or silent. Nothing is ever killed.
-The only new thing: a start that is still waiting for USB (before the
-bridge has opened anything) can be cancelled; the runner itself checks that
+While a start is still waiting for USB (before the bridge has opened
+anything), it can be cancelled; the runner itself checks that
 it has not got past the USB wait (desktop/runner.py).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime
-import fnmatch
 import json
 import logging
 import os
@@ -31,23 +31,43 @@ import threading
 import time
 from typing import Callable, Optional
 
+from .support import compatibility
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from bridge.control import call as control_call, read_port  # noqa: E402
+from bridge.bridge import DEFAULT_OPENAI_MODEL  # noqa: E402
+from bridge.chatgpt_auth import API_KEY_FILE, ChatGPTError, CredentialStore  # noqa: E402
 from bridge.hostconfig import default_home  # noqa: E402
+from bridge.hostlock import InstanceLock  # noqa: E402
 from bridge.localfiles import (BAD_FILE_ERRORS, MAX_ENV_BYTES, MAX_SETTINGS_BYTES,  # noqa: E402
                                read_bytes, read_object, read_web_settings, warn_bad_file)
+from bridge.winhost import CLOSE_STUDENT, is_student, run_remote  # noqa: E402
 
 log = logging.getLogger(__name__)
-APP_BOOLEAN_SETTINGS = ("start_bridge_on_open", "tray_hint_shown")
+APP_BOOLEAN_SETTINGS = ("start_bridge_on_open", "tray_hint_shown", "use_api_key")
 
 LOG_ROTATE_BYTES = 20 * 1024 * 1024
 START_TIMEOUT = 60.0
 STOP_TIMEOUT = 30.0
+CHECK_TIMEOUT = 60.0
+INSTALL_TIMEOUT = 180.0
+PAGE_WAIT_SECONDS = 60.0
 WAIT_LINE = "waiting for a TI-Nspire CX II on USB"
-STUDENT_PATTERN = "ti-nspire*student software.exe"
+SETUP_HELP_URL = "https://github.com/InxlingGamer/NspireAI/blob/main/docs/INSTALL.md#"
+SETUP_STEPS = (
+    ("TI-Nspire Student Software installed and closed", "install-ti-student-software"),
+    ("Calculator connected", "connect-the-calculator"),
+    ("Ndless installed", "install-ndless"),
+    ("NspireAI on the calculator", "copy-nspireai-to-the-calculator"),
+    ("Signed in to ChatGPT or API key saved", "sign-in"),
+)
+PAGE_NAME = "nspire_ai.tns"
+NDLESS_RESOURCES = "ndless_resources.tns"
+CHECK_FILE_FIELDS = ("ndlessFolder", "ndlessResources", "page")
+API_MODEL_FORMAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 PROBLEM = re.compile(r"SEVERE|Traceback|ERR |ERROR|DISCONNECTED|Exception|refus|failed", re.I)
 ENV_KEYS = ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT")
 CREATE_NO_WINDOW = 0x08000000
@@ -87,11 +107,21 @@ class Status:
     reachable: bool = False          # control endpoint answered
     detail: str = ""
     chatgpt_usage_limit_at: Optional[float] = None
+    calculator_connected: Optional[bool] = None
+    page_seen: bool = False
+    calculator_connected_age: Optional[float] = None
+    backend: str = ""
 
     @property
     def page_may_be_open(self) -> bool:
         # HANDOFF §6: "silent" is never "closed".
         return self.bridge == "running" and self.page_state in ("open", "silent")
+
+    @property
+    def show_page_hint(self) -> bool:
+        age = self.calculator_connected_age
+        return bool(self.calculator_connected and not self.page_seen
+                    and type(age) in (int, float) and age >= PAGE_WAIT_SECONDS)
 
 
 @dataclass
@@ -131,9 +161,39 @@ def script_command(script: str, *args: str) -> list[str]:
     return runner_command()[:1] + [str(path), *args]
 
 
+def calculator_files() -> tuple[Path, Path]:
+    if frozen():
+        bundle = Path(sys.executable).resolve().parent / "calculator"
+        return bundle / PAGE_NAME, bundle / "ndless"
+    return ROOT / "src" / "page" / PAGE_NAME, ROOT / "third_party" / "ndless-r2022"
+
+
+def ndless_present(check: dict) -> Optional[bool]:
+    folder, resources = check.get("ndlessFolder"), check.get("ndlessResources")
+    if folder is False or resources is False:
+        return False
+    return True if folder is True and resources is True else None
+
+
+def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: Optional[bool],
+                check: dict, signed_in: Optional[bool], api_key_saved: bool) -> list[dict]:
+    software = False if not ti_found else None if student_running is None else not student_running
+    values = (software, True if check else connected, ndless_present(check), check.get("page"),
+              True if api_key_saved else signed_in)
+    return [dict(title=title, anchor=anchor, state="done" if value is True else
+                 "to do" if value is False else "unknown")
+            for (title, anchor), value in zip(SETUP_STEPS, values)]
+
+
+def bridge_restart_pending(bridge: str, backend: str, desired_backend: str, applied, desired) -> bool:
+    backend_changed = bool(backend) and backend != desired_backend
+    settings_changed = applied is not None and applied != desired
+    return bridge == "running" and (backend_changed or settings_changed)
+
+
 class AppCore:
     def __init__(self, home: Optional[Path] = None, *, control=control_call, winapi=None,
-                 popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep):
+                 popen=subprocess.Popen, clock=time.monotonic, sleep=time.sleep, remote=run_remote):
         self.home = Path(home) if home else default_home()
         self.control = control
         if winapi is None:
@@ -143,7 +203,9 @@ class AppCore:
         self.popen = popen
         self.clock = clock
         self.sleep = sleep
+        self.remote = remote
         self._lock = threading.Lock()
+        self._settings_lock = threading.Lock()
 
     # ----- paths ---------------------------------------------------------
 
@@ -181,7 +243,11 @@ class AppCore:
             return Status("running", str(reply.get("page_state") or "none"),
                           str(reply.get("helper_state") or "running"),
                           int(reply.get("helper_restarts") or 0), True,
-                          chatgpt_usage_limit_at=reply.get("chatgpt_usage_limit_at"))
+                          chatgpt_usage_limit_at=reply.get("chatgpt_usage_limit_at"),
+                          calculator_connected=reply.get("calculator_connected"),
+                          page_seen=reply.get("page_seen") is True,
+                          calculator_connected_age=reply.get("calculator_connected_age"),
+                          backend=reply.get("backend") or "")
         child = self.tracked_child()
         if child:
             waiting = self._waiting_since(child.get("marker", ""))
@@ -189,8 +255,103 @@ class AppCore:
         return Status("stopped")
 
     def student_running(self) -> bool:
-        # Both editions, like common.ps1's Test-StudentRunning.
-        return any(fnmatch.fnmatch(name.casefold(), STUDENT_PATTERN) for name in self.winapi.process_names())
+        return any(is_student(name) for name in self.winapi.process_names())
+
+    @contextmanager
+    def _calculator_access(self):
+        with self._lock:
+            if self.control_status().get("ok") or self.tracked_child():
+                raise UserError("Stop the bridge first")
+            if self.student_running():
+                raise UserError(CLOSE_STUDENT)
+            try:
+                lock = InstanceLock(self.home / "bridge.lock")
+            except BlockingIOError:
+                raise UserError("Stop the bridge first") from None
+            with lock:
+                yield
+
+    def _calculator_command(self, *args, timeout):
+        if self.student_running():
+            raise UserError(CLOSE_STUDENT)
+        try:
+            return self.remote(args, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise UserError("The calculator did not answer in time. Check the USB cable and try again.") from None
+        except subprocess.CalledProcessError:
+            if args[0] == "check":
+                raise UserError("Could not check the calculator. Check the USB cable and try again.") from None
+            raise UserError("Could not copy all the files. Check the USB cable and try again.") from None
+        except (OSError, RuntimeError) as exc:
+            raise UserError(str(exc)) from None
+
+    def _check_calculator(self) -> dict:
+        output = self._calculator_command("check", timeout=CHECK_TIMEOUT)
+        try:
+            line, = (line[6:] for line in output.splitlines() if line.startswith("CHECK "))
+            record = json.loads(line)
+            if not isinstance(record, dict):
+                raise ValueError("invalid CHECK record")
+        except (ValueError, RecursionError):
+            raise UserError("The calculator check returned no result. Try again.") from None
+        self.home.mkdir(parents=True, exist_ok=True)
+        with self.log_path.open("a", encoding="utf-8") as stream:
+            stream.write("CHECK " + json.dumps(record, ensure_ascii=True) + "\n")
+        result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
+        result.update({field: record[field] if type(record.get(field)) is bool else None
+                       for field in CHECK_FILE_FIELDS})
+        self.set_app_setting("last_calculator_check", result)
+        return result
+
+    def last_calculator_check(self) -> dict:
+        check = self.app_settings().get("last_calculator_check")
+        return check if isinstance(check, dict) else {}
+
+    def check_calculator(self) -> dict:
+        with self._calculator_access():
+            return self._check_calculator()
+
+    def install_calculator(self, progress: Callable[[str], None]) -> dict:
+        with self._calculator_access():
+            page, ndless = calculator_files()
+            if not page.is_file():
+                raise UserError("The NspireAI calculator file is missing.")
+            progress("Checking the calculator…")
+            check = self._check_calculator()
+            installed = ndless_present(check)
+            if installed is None:
+                raise UserError("Could not check for Ndless. Check the USB cable and try again.")
+            args = ["put"]
+            if not installed:
+                files = sorted(path for path in ndless.glob("*.tns") if path.is_file())
+                resources = ndless / NDLESS_RESOURCES
+                if resources not in files:
+                    raise UserError("The bundled Ndless files are missing.")
+                if check["ndlessFolder"] is False:
+                    args.append("--create-ndless")
+                # Upload resources last so an interrupted copy can be retried.
+                files.remove(resources)
+                for path in [*files, resources]:
+                    args.extend((str(path), f"ndless/{path.name}"))
+            args.extend((str(page), PAGE_NAME))
+            progress("Copying files to the calculator…")
+            try:
+                self._calculator_command(*args, timeout=INSTALL_TIMEOUT)
+            except UserError:
+                progress("Checking what was copied…")
+                try:
+                    self._check_calculator()
+                except UserError:
+                    pass
+                raise
+            progress("Checking the copied files…")
+            try:
+                result = self._check_calculator()
+            except UserError:
+                raise UserError("The files were copied, but the final check failed. Run Check calculator.") from None
+            if result["page"] is False or ndless_present(result) is False:
+                raise UserError("Some files are missing after the copy. Run Check calculator.")
+            return result
 
     # ----- the launcher we started (kept across app restarts) ---------------
 
@@ -258,7 +419,8 @@ class AppCore:
             if self.tracked_child():
                 return StartResult("waiting", "The bridge is already starting.")
             if self.student_running():
-                raise UserError("Close TI-Nspire Student Software first.")
+                raise UserError(CLOSE_STUDENT + ".")
+            backend, api_env = self._bridge_backend()
             self.home.mkdir(parents=True, exist_ok=True)
             try:
                 if self.log_path.stat().st_size > LOG_ROTATE_BYTES:
@@ -270,8 +432,11 @@ class AppCore:
                 stream.write(marker + "\n")
             env = dict(os.environ, PYTHONUNBUFFERED="1", NSPIREAI_NO_TAKEOVER="1",
                        NSPIREAI_FORCE_TAKEOVER="0", NSPIREAI_HOME=str(self.home))
+            env = {key: value for key, value in env.items()
+                   if key.upper() not in ("OPENAI_API_KEY", "OPENAI_LOG")}
+            env.update(api_env)
             with self.log_path.open("ab") as output:
-                process = self.popen(runner_command("--bridge", "chatgpt"), cwd=str(ROOT), env=env,
+                process = self.popen(runner_command("--bridge", backend), cwd=str(ROOT), env=env,
                                      stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                      close_fds=True, **hidden_console())
             self._remember_child(process.pid, marker)
@@ -367,6 +532,51 @@ class AppCore:
         backend = ChatGPTPlanBackend(auth=ChatGPTAuth(store=CredentialStore(self.home / "chatgpt")))
         return [(m["display_name"], m["slug"]) for m in backend.list_models()]
 
+    # ----- OpenAI API credentials and desktop backend selection -----------------
+
+    @property
+    def api_key_path(self) -> Path:
+        return self.home / "chatgpt" / API_KEY_FILE
+
+    def api_key_stamp(self) -> Optional[int]:
+        try:
+            return self.api_key_path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def save_api_key(self, key: str) -> None:
+        try:
+            CredentialStore(self.api_key_path.parent).save_api_key(key)
+        except (ChatGPTError, ValueError) as exc:
+            raise UserError(str(exc)) from None
+
+    def remove_api_key(self) -> None:
+        try:
+            CredentialStore(self.api_key_path.parent).remove_api_key()
+        except ChatGPTError as exc:
+            raise UserError(str(exc)) from None
+
+    def set_api_model(self, model: str) -> None:
+        if model and not API_MODEL_FORMAT.fullmatch(model):
+            raise UserError("Enter a valid OpenAI model name.")
+        self.set_app_setting("api_model", model)
+
+    def api_model(self, settings: dict) -> str:
+        model = settings.get("api_model")
+        return model if isinstance(model, str) and API_MODEL_FORMAT.fullmatch(model) else DEFAULT_OPENAI_MODEL
+
+    def _bridge_backend(self) -> tuple[str, dict]:
+        settings = self.app_settings()
+        if not settings.get("use_api_key"):
+            return "chatgpt", {}
+        try:
+            key = CredentialStore(self.api_key_path.parent).load_api_key()
+        except ChatGPTError as exc:
+            raise UserError(str(exc)) from None
+        if not key:
+            raise UserError("Save an OpenAI API key in Settings first.")
+        return "openai", {"OPENAI_API_KEY": key, "OPENAI_MODEL": self.api_model(settings)}
+
     # ----- env file settings (read by the bridge when it starts) -----------------
 
     def env_values(self) -> dict[str, str]:
@@ -458,12 +668,13 @@ class AppCore:
             return {}
 
     def set_app_setting(self, key: str, value) -> None:
-        settings = self.app_settings()
-        settings[key] = value
-        self.home.mkdir(parents=True, exist_ok=True)
-        temporary = self.app_settings_path.with_name("app.json.tmp")
-        temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
-        os.replace(temporary, self.app_settings_path)
+        with self._settings_lock:
+            settings = self.app_settings()
+            settings[key] = value
+            self.home.mkdir(parents=True, exist_ok=True)
+            temporary = self.app_settings_path.with_name("app.json.tmp")
+            temporary.write_text(json.dumps(settings, indent=1, sort_keys=True), encoding="utf-8")
+            os.replace(temporary, self.app_settings_path)
 
     # ----- context packs ---------------------------------------------------------------
 
@@ -570,6 +781,7 @@ class AppCore:
             "version: " + json.dumps(version),
             "bridge status: " + json.dumps(status),
             "chatgpt: " + json.dumps(dict(signed_in=chat.signed_in, plan_usage=chat.plan_usage, error=chat.error)),
+            "api key: " + ("set" if self.api_key_stamp() is not None else "not set"),
             "env keys set: " + (", ".join(sorted(self.env_values())) or "none"),
             "log: " + str(self.log_path),
             "--- last 200 log lines ---",

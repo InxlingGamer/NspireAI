@@ -28,7 +28,7 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Optional
 
-from .bridge import make_backend, split_think_prefix
+from .bridge import DEFAULT_OPENAI_MODEL, make_backend, split_think_prefix
 from .deadlines import DeadlineReader
 from .protocol import (
     OP_ACTION,
@@ -170,11 +170,14 @@ class DaemonWorker:
 
 
 class NavNetBridge:
-    def __init__(self, helper: str, backend_name: str, model: str, base_url: Optional[str], timeout: float):
+    def __init__(self, helper: str, backend_name: str, model: str, base_url: Optional[str], timeout: float,
+                 *, api_key: Optional[str] = None):
         # Backend configuration can fail (for example, a missing OpenAI key).
         # Do that before opening the USB helper so a startup error cannot leave
         # a Java process holding the calculator interface.
-        self.backend = make_backend(backend_name, model, os.environ.get("OPENAI_API_KEY"), base_url, timeout)
+        self.backend = make_backend(backend_name, model, api_key or os.environ.get("OPENAI_API_KEY"),
+                                    base_url, timeout)
+        self.backend_name = backend_name
         self.server_owner = None
         if os.name == "nt" and helper == "java":
             from .winhost import helper_command, require_student_closed, ServerOwner
@@ -226,6 +229,7 @@ class NavNetBridge:
         self.latest_input = {}
         self.input_lock = threading.Lock()
         self.page_lifecycle = "none"
+        self._node_presence = (None, False)  # monotonic connection time, HELLO received
         self.last_rx_at: Optional[float] = None
         self.telemetry = ""
         self.telemetry_at = 0.0
@@ -300,6 +304,7 @@ class NavNetBridge:
                 return
             print("TI NavNet server exited; restarting helper", file=sys.stderr, flush=True)
             self.helper_state = "restarting"
+            self._node_presence = (None, False)
             # Unblock the stdout reader; it owns cleanup and the restart loop.
             self._stop_helper(process)
 
@@ -317,6 +322,7 @@ class NavNetBridge:
             if self._closing.is_set():
                 return False
             self.helper_state = "restarting"
+            self._node_presence = (None, False)
             if time.monotonic() - self._started_at >= 300:
                 self._failures = 0
             self.page_conversation = None
@@ -407,6 +413,10 @@ class NavNetBridge:
             line = line.strip()
             if line == "NODE 1":
                 self._failures = 0
+                if self._node_presence[0] is None:
+                    self._node_presence = (time.monotonic(), False)
+            elif line == "NODE 0":
+                self._node_presence = (None, False)
             if not line:
                 continue
             if not line.startswith("RX "):
@@ -522,6 +532,9 @@ class NavNetBridge:
             self.helper_command(f"IDLE {PAGE_CLOSE_QUIET_MS}")
             return
         if opcode == OP_HELLO:
+            connected_at = getattr(self, "_node_presence", (None, False))[0]
+            if connected_at is not None:
+                self._node_presence = (connected_at, True)
             if not self.ui_slots.acquire(blocking=False):
                 return
             self.page_conversation = conversation_id
@@ -774,12 +787,16 @@ class NavNetBridge:
             now = time.monotonic()
             state = self.page_state(now)
             age = now - self.telemetry_at if self.telemetry_at else None
+            connected_at, page_seen = getattr(self, "_node_presence", (None, False))
             return {"ok": True, "telemetry": self.telemetry, "telemetry_age": age,
                     "page": state == "open", "page_state": state,
+                    "calculator_connected": connected_at is not None, "page_seen": page_seen,
+                    "calculator_connected_age": now - connected_at if connected_at is not None else None,
                     "last_rx_age": now - self.last_rx_at if self.last_rx_at is not None else None,
                     "page_host": self.page_host is not None,
                     "page_host_error": self.page_host_error,
                     "helper_restarts": getattr(self, "helper_restarts", 0),
+                    "backend": getattr(self, "backend_name", ""),
                     "chatgpt_usage_limit_at": getattr(self.backend, "usage_limit_at", None),
                     "helper_state": getattr(self, "helper_state", "running")}
         if command == "inject":
@@ -920,13 +937,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Persistent Ndless NavNet AI bridge")
     parser.add_argument("--helper", default=os.environ.get("NSPIRE_USB_HELPER", "java"))
     parser.add_argument("--backend", choices=("echo", "openai", "chatgpt"), default="echo")
-    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", "gpt-5"))
+    parser.add_argument("--model", default=os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL))
     parser.add_argument("--base-url", default=os.environ.get("OPENAI_BASE_URL"))
     parser.add_argument("--api-timeout", type=float, default=float(os.environ.get("OPENAI_TIMEOUT_SECONDS", "180")))
     return parser.parse_args(argv)
 
 
-def main(argv: Optional[list[str]] = None) -> int:
+def main(argv: Optional[list[str]] = None, *, api_key: Optional[str] = None) -> int:
     args = parse_args(argv or sys.argv[1:])
     from .hostlock import InstanceLock
     home = default_home()
@@ -941,7 +958,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if os.name == "nt":
             from .winhost import require_student_closed
             require_student_closed()
-        bridge = NavNetBridge(args.helper, args.backend, args.model, args.base_url, args.api_timeout)
+        bridge = NavNetBridge(args.helper, args.backend, args.model, args.base_url, args.api_timeout,
+                              api_key=api_key)
         threading.Thread(target=bridge._page_host, name="nspire-warmup", daemon=True).start()
         bridge.start_control(home / "bridge.sock")
         def stop(_signum, _frame):

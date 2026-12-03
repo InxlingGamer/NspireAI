@@ -2,7 +2,9 @@ import com.ti.et.education.commproxy.ICommproxyNodeScreen;
 import com.ti.et.education.commproxy.IEvent;
 import com.ti.et.education.commproxy.INodeID;
 import com.ti.et.education.commproxy.INodeInfo;
+import com.ti.et.education.commproxy.ISoftwareVersion;
 import com.ti.et.education.commproxy.NspireVirtualKeyStroke;
+import com.ti.et.navnetcommproxy.FileAttributesProxy;
 import com.ti.et.navnetcommproxy.NavNetCommProxy;
 
 import javax.imageio.ImageIO;
@@ -18,6 +20,10 @@ import java.util.concurrent.TimeoutException;
 
 /** Diagnostic/control client for TI's standard NavNet event and screen APIs. */
 public final class NspireRemoteControl {
+    private static final String DOCUMENTS = "/";
+    private static final String NDLESS = "ndless";
+    private static final String NDLESS_RESOURCES = "ndless_resources.tns";
+    private static final String NSPIREAI_PAGE = "nspire_ai.tns";
     private static final int WAIT_MS = positiveEnv("NSPIRE_NODE_WAIT_MS", 30000);
     private static final int POLL_MS = 250;
     private static final int KEY_TIMEOUT_MS = positiveEnv("NSPIRE_KEY_TIMEOUT_MS", 10000);
@@ -54,6 +60,72 @@ public final class NspireRemoteControl {
                 + " electronicId=" + info.getElectronicId()
                 + " runLevel=" + info.getRunLevel()
                 + " connectionType=" + info.getConnectionType());
+    }
+
+    private static String version(ISoftwareVersion value) {
+        return value == null ? null : value.getMajor() + "." + value.getMinor() + "."
+                + value.getPatch() + "." + value.getBuild();
+    }
+
+    private static <T> T orNull(Callable<T> read) {
+        try {
+            return read.call();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String entryName(FileAttributesProxy entry) {
+        String name = entry.getName();
+        if (name == null && entry.getNameAsBytes() != null) {
+            name = new String(entry.getNameAsBytes(), java.nio.charset.StandardCharsets.UTF_8)
+                    .replace("\u0000", "");
+        }
+        return name;
+    }
+
+    private static Boolean hasEntry(Iterable<FileAttributesProxy> entries, String name, boolean directory) {
+        if (entries == null) return null;
+        for (FileAttributesProxy entry : entries) {
+            if (name.equals(entryName(entry)) && entry.isDirectory() == directory) return true;
+        }
+        return false;
+    }
+
+    private static String jsonValue(Object value) {
+        if (value == null || value instanceof Number || value instanceof Boolean) {
+            return String.valueOf(value);
+        }
+        StringBuilder quoted = new StringBuilder("\"");
+        for (char ch : value.toString().toCharArray()) {
+            if (ch == '"' || ch == '\\') quoted.append('\\').append(ch);
+            else if (ch < ' ' || ch > '~') quoted.append(String.format("\\u%04x", (int) ch));
+            else quoted.append(ch);
+        }
+        return quoted.append('"').toString();
+    }
+
+    private static void check(NavNetCommProxy proxy, INodeID node) {
+        INodeInfo info = orNull(() -> proxy.getNodeInfo(node));
+        var software = orNull(() -> info.getNodeSWVersionsInfo());
+        var platform = orNull(() -> info.getPlatformInfo());
+        var documents = orNull(() -> proxy.enumDirectory(node, DOCUMENTS));
+        Boolean folder = orNull(() -> hasEntry(documents, NDLESS, true));
+        Boolean resources = folder;
+        if (Boolean.TRUE.equals(folder)) {
+            resources = orNull(() -> hasEntry(proxy.enumDirectory(node, DOCUMENTS + NDLESS),
+                                              NDLESS_RESOURCES, false));
+        }
+        System.out.println("CHECK {\"name\":" + jsonValue(orNull(() -> info.getName()))
+                + ",\"nodeType\":" + jsonValue(orNull(() -> info.getNodeTypeCode()))
+                + ",\"hardwareVersion\":" + jsonValue(orNull(() -> info.getHardwareVersion()))
+                + ",\"os\":" + jsonValue(orNull(() -> version(software.getVersion())))
+                + ",\"boot2\":" + jsonValue(orNull(() -> version(software.getBoot2Version())))
+                + ",\"platformName\":" + jsonValue(orNull(() -> platform.getName()))
+                + ",\"platformVersion\":" + jsonValue(orNull(() -> version(platform.getVersion())))
+                + ",\"ndlessFolder\":" + jsonValue(folder)
+                + ",\"ndlessResources\":" + jsonValue(resources)
+                + ",\"page\":" + jsonValue(orNull(() -> hasEntry(documents, NSPIREAI_PAGE, false))) + "}");
     }
 
     private static void saveScreen(NavNetCommProxy proxy, INodeID node, String path) throws Exception {
@@ -160,7 +232,8 @@ public final class NspireRemoteControl {
     /* Upload a .tns and read it back; the copy on the handheld must match byte
      * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
      * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
-    private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote) throws Exception {
+    private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
+                            boolean createNdless) throws Exception {
         File source = new File(local);
         if (!source.isFile() || !source.getName().endsWith(".tns") || !remote.endsWith(".tns"))
             throw new IllegalArgumentException("put requires an existing .tns and a .tns destination");
@@ -168,6 +241,11 @@ public final class NspireRemoteControl {
         String want = sha256(bytes);
         if (KNOWN_BAD_SHA256.contains(want))
             throw new IllegalArgumentException("refusing a build recorded as crashing or rejected: " + want);
+        if (createNdless) {
+            if (!remote.startsWith(NDLESS + "/"))
+                throw new IllegalArgumentException("--create-ndless requires an ndless destination first");
+            proxy.mkDir(node, DOCUMENTS + NDLESS);
+        }
         proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
         java.nio.file.Path back = java.nio.file.Files.createTempFile("nspireai-readback", ".tns");
         try {
@@ -183,7 +261,7 @@ public final class NspireRemoteControl {
     }
 
     private static void usage() {
-        System.err.println("usage: NspireRemoteControl info|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put <local.tns> <remote.tns>");
+        System.err.println("usage: NspireRemoteControl info|check|screen <png>|key <key>...|type <text>|list <dir>|upload <local.tns> <remote.tns>|put [--create-ndless] <local.tns> <remote.tns> [...]");
         System.err.println("key names use TI tokens such as ~home~, ~menu~, ~down~, ~enter~");
         System.err.println("diagnostics: download <remote> <absolute-new-local-path>|verify-program <local.tns>|delete-legacy <approved-path>...|remove-failed-program");
     }
@@ -199,8 +277,22 @@ public final class NspireRemoteControl {
         int exitCode = 0;
         try {
             INodeID node = waitForNode(proxy);
-            printInfo(proxy, node);
             String command = args[0];
+            if (command.equals("check") && args.length == 1) {
+                check(proxy, node);
+                return;
+            }
+            if (command.equals("put") && args.length >= 3) {
+                boolean createNdless = args[1].equals("--create-ndless");
+                int first = createNdless ? 2 : 1;
+                if (args.length > first && (args.length - first) % 2 == 0) {
+                    for (int i = first; i < args.length; i += 2) {
+                        put(proxy, node, args[i], args[i + 1], createNdless && i == first);
+                    }
+                    return;
+                }
+            }
+            printInfo(proxy, node);
             if (command.equals("info")) return;
             if (command.equals("download") && args.length == 3) {
                 java.nio.file.Path destination = new File(args[2]).toPath();
@@ -269,14 +361,9 @@ public final class NspireRemoteControl {
                 return;
             }
             if (command.equals("list") && args.length == 2) {
-                for (com.ti.et.navnetcommproxy.FileAttributesProxy entry : proxy.enumDirectory(node, args[1])) {
-                    String name = entry.getName();
-                    if (name == null && entry.getNameAsBytes() != null) {
-                        name = new String(entry.getNameAsBytes(), java.nio.charset.StandardCharsets.UTF_8)
-                                .replace("\u0000", "");
-                    }
+                for (FileAttributesProxy entry : proxy.enumDirectory(node, args[1])) {
                     System.out.println((entry.isDirectory() ? "DIR " : "FILE ")
-                            + entry.getSize() + " " + name);
+                            + entry.getSize() + " " + entryName(entry));
                 }
                 return;
             }
@@ -444,10 +531,6 @@ public final class NspireRemoteControl {
                     throw new IllegalArgumentException("refusing NGC lcd_init stage candidate without explicit upload confirmation");
                 proxy.sendFileToNode(node, source.getAbsolutePath(), args[2]);
                 System.out.println("UPLOADED " + args[2] + " bytes=" + source.length());
-                return;
-            }
-            if (command.equals("put") && args.length == 3) {
-                put(proxy, node, args[1], args[2]);
                 return;
             }
             if (command.equals("screen") && args.length == 2) {

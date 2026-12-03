@@ -379,7 +379,27 @@ class PageStateTests(unittest.TestCase):
                     "page_host": False, "page_host_error": None,
                     "helper_restarts": 0, "helper_state": "running",
                     "chatgpt_usage_limit_at": None,
+                    "backend": "", "calculator_connected": False,
+                    "calculator_connected_age": None, "page_seen": False,
                 })
+
+    def test_status_tracks_node_and_latches_hello_until_disconnect(self):
+        self.bridge._node_presence = (None, False)
+
+        def node(line, now):
+            with patch("bridge.navnet_bridge.time.monotonic", return_value=now):
+                self.bridge._read_helper(Mock(stdout=io.StringIO(line)))
+                status = self.bridge.control_command({"cmd": "status"})
+                return status["calculator_connected"], status["page_seen"], status["calculator_connected_age"]
+
+        self.receive(OP_HELLO, 0)
+        self.assertEqual(node("NODE 1\n", 1), (True, False, 0))
+        self.assertEqual(node("NODE 1\n", 61), (True, False, 60))
+        self.receive(OP_HELLO, 62)
+        self.receive(OP_BYE, 63)
+        self.assertEqual(node("NODE 1\n", 70), (True, True, 69))
+        self.assertEqual(node("NODE 0\n", 71), (False, False, None))
+        self.assertEqual(node("NODE 1\n", 72), (True, False, 0))
 
     def test_status_reports_shared_backend_usage_limit(self):
         self.bridge.backend.usage_limit_at = 1700000000.5

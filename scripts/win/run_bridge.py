@@ -7,15 +7,31 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from bridge.bridge import env_file_path, read_env_file
+from bridge.bridge import DEFAULT_OPENAI_MODEL, env_file_path, read_env_file
 from bridge.hostconfig import default_home
 from bridge.hostlock import InstanceLock
 from bridge.control import call
 
+OPENAI_API_URL = "https://api.openai.com/v1"
+
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    apply_env(read_env_file(env_file_path()))
+    desktop = argv[:1] == ["--desktop"]
+    api_key = None
+    model = DEFAULT_OPENAI_MODEL
+    values = read_env_file(env_file_path())
+    if desktop:
+        argv = argv[1:]
+        api_key = os.environ.pop("OPENAI_API_KEY", None)
+        if argv == ["openai"]:
+            model = os.environ.get("OPENAI_MODEL") or DEFAULT_OPENAI_MODEL
+            if not api_key:
+                raise RuntimeError("Save an OpenAI API key in Settings first.")
+        # Use only the saved desktop credentials and the OpenAI endpoint.
+        values = {key: value for key, value in values.items()
+                  if key.upper() not in ("OPENAI_API_KEY", "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_LOG")}
+    apply_env(values)
     backend = argv[0] if argv else os.environ.get("NSPIRE_AI_BACKEND", "echo")
     if len(argv) > 1 or backend not in ("echo", "openai", "chatgpt"):
         print("usage: run-bridge.cmd [echo|openai|chatgpt]", file=sys.stderr)
@@ -79,6 +95,8 @@ def main(argv=None):
     if os.environ["NSPIRE_CLIENT_SERVICE_ID"] != "0":
         os.environ.setdefault("NSPIRE_NAVNET_INITIAL_READ_DELAY_MS", "0")
     from bridge.navnet_bridge import main as run
+    if desktop and backend == "openai":
+        return run(["--backend", backend, "--model", model, "--base-url", OPENAI_API_URL], api_key=api_key)
     return run(["--backend", backend])
 
 

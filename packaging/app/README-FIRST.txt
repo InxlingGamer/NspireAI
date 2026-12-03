@@ -7,9 +7,9 @@ shows the chat. Everything is in one program: NspireAI.exe.
 
 You need:
   - this folder (NspireAI-<version>), on the PC
-  - TI-Nspire CX CAS Student Software installed (for its USB driver)
+  - TI-Nspire CX or CX CAS Student Software installed (for its USB driver)
   - an internet connection, the calculator and its USB cable
-  - a ChatGPT account on an eligible plan (Plus verified)
+  - a ChatGPT account on an eligible plan (Plus verified) or an OpenAI API key
 No Python and no Setup are needed any more.
 
 
@@ -18,22 +18,24 @@ INSTALL (once per version)
 
 1. If an older NspireAI is running: close nspire_ai on the calculator
    (Esc), then stop it (NspireAI Stop shortcut, or Stop in the old app).
-2. Copy the NspireAI-<version>.zip to the PC. Right-click it -> Extract
-   All... -> change the folder to C:\NspireAI and click Extract. You get
-   C:\NspireAI\NspireAI-<version> (each version in its own folder).
-   Do not run it from inside the zip.
+2. Right-click NspireAI-<version>.zip and select Extract All. Pick a folder
+   you can access and open the extracted NspireAI-<version> folder.
 3. Open that folder and double-click NspireAI.exe.
    Windows may say "Windows protected your PC" the first time (the app
    is not signed): click "More info", then "Run anyway".
 4. NspireAI adds itself to the Start menu and the desktop, and removes
    the old NspireAI Start / Stop / Status shortcuts. Your chats, context packs
    and ChatGPT sign-in (in %APPDATA%\NspireAI) are kept.
-5. Not signed in yet? Home -> ChatGPT -> Sign in. Your browser opens;
-   sign in with your ChatGPT Plus account and allow access.
+5. Follow Get set up on Home. Check calculator shows the model, OS and
+   required files. Install on calculator copies the bundled files. To
+   activate Ndless, open its installer on the calculator (see below).
+6. Choose Continue with ChatGPT on Home, then sign in in your browser.
+   To use an API key, enable it in Settings -> Advanced and save your key.
+   Windows protects the saved key for your user. OpenAI bills API use separately.
 
-TI-Nspire CX CAS Student Software: if it is not installed, download it
-from education.ti.com, install it, open it once with the calculator
-plugged in, then close it. It must be CLOSED whenever NspireAI runs.
+Download Student Software from education.ti.com, install it, open it once
+with the calculator plugged in, then close it before checking, copying files
+or starting the bridge.
 
 
 EVERY DAY

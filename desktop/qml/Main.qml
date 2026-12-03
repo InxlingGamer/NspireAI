@@ -23,6 +23,7 @@ ApplicationWindow {
     // ----- notices (InfoBars above the page) -----
     ListModel { id: notices }
     property int noticeSerial: 0
+    function clearNotices() { notices.clear() }
     function addNotice(severity, title, message) {
         for (let i = 0; i < notices.count; i++)
             if (notices.get(i).title === title) notices.remove(i)
@@ -33,10 +34,39 @@ ApplicationWindow {
     Connections {
         target: app
         function onNotice(severity, title, message) { window.addNotice(severity, title, message) }
+        function onConfirmInstall() { installNotice.open() }
         function onStateChanged() {
             if (app.state.planNoticePending && !planNotice.opened) planNotice.open()
             else if (!app.state.planNoticePending && planNotice.opened) planNotice.close()
         }
+    }
+
+    Dialog {
+        id: installNotice
+        objectName: "installNotice"
+        anchors.centerIn: Overlay.overlay
+        popupType: Popup.Item
+        width: Math.min(460, window.width - 48)
+        modal: true
+        title: "Copy NspireAI to the calculator?"
+        contentItem: Label {
+            text: "Close NspireAI on the calculator first."
+            wrapMode: Text.Wrap
+        }
+        footer: DialogButtonBox {
+            Button {
+                text: "Copy"
+                highlighted: true
+                DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole
+            }
+            Button {
+                text: "Cancel"
+                DialogButtonBox.buttonRole: DialogButtonBox.RejectRole
+            }
+            onAccepted: installNotice.accept()
+            onRejected: installNotice.reject()
+        }
+        onAccepted: app.installCalculator()
     }
 
     Dialog {
@@ -71,7 +101,7 @@ ApplicationWindow {
     Shortcut { sequence: "Ctrl+4"; onActivated: window.goTo(3) }
 
     onClosing: app.windowClosed()
-    onActiveChanged: if (active) { app.poll(); if (currentPage === 1) app.refreshContextPacks() }
+    onActiveChanged: if (active && !screenshotMode) { app.poll(); if (currentPage === 1) app.refreshContextPacks() }
 
     RowLayout {
         anchors.fill: parent
@@ -164,14 +194,35 @@ ApplicationWindow {
                 }
             }
 
+            InfoBar {
+                Layout.fillWidth: true
+                Layout.leftMargin: 36
+                Layout.rightMargin: 36
+                Layout.topMargin: 8
+                visible: app.state.calculatorProgress !== ""
+                severity: "info"
+                closable: false
+                title: app.state.calculatorProgress
+            }
+
             StackLayout {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.topMargin: 12
                 currentIndex: window.currentPage
-                HomePage { onOpenPage: (index) => window.goTo(index) }
+                HomePage {
+                    onOpenPage: (index) => window.goTo(index)
+                    onOpenAdvanced: {
+                        window.goTo(2)
+                        Qt.callLater(() => settingsPage.scrollToAdvanced(true))
+                    }
+                }
                 ContextPage { active: window.currentPage === 1 }
-                SettingsPage { active: window.currentPage === 2 }
+                SettingsPage {
+                    id: settingsPage
+                    active: window.currentPage === 2
+                    onSetupRequested: window.goTo(0)
+                }
                 LogPage { active: window.currentPage === 3 }
             }
         }

@@ -39,7 +39,7 @@ HELPER_CLASSES = ("NspireNavnetHelper.class", "NspireNavnetHelper$1.class",
 HELPER_SOURCES = ("NspireNavnetHelper.java", "NspireRemoteControl.java")
 QML_FILES = ("ContextPage.qml", "Glyph.qml", "HomePage.qml", "InfoBar.qml", "LogPage.qml",
              "Main.qml", "NavItem.qml", "PageHeader.qml", "qmldir", "SectionLabel.qml",
-             "SettingsCard.qml", "SettingsPage.qml", "StateText.qml", "Theme.qml")
+             "SettingsCard.qml", "SettingsPage.qml", "SetupChecklist.qml", "StateText.qml", "Theme.qml")
 PUBLIC_REPO = "https://github.com/InxlingGamer/NspireAI"
 PUBLIC_TAG_TIMEOUT_SECONDS = 30
 
@@ -436,24 +436,27 @@ COLLECT(window, runner, a.binaries, a.datas, name='NspireAI', upx=False)
             shutil.rmtree(target)
         elif target.exists():
             target.unlink()
+    calculator = folder / "calculator"
+    ndless = calculator / "ndless"
+    ndless.mkdir(parents=True)
+    shutil.copyfile(page, calculator / "nspire_ai.tns")
+    (calculator / "nspire_ai.tns.sha256").write_text(page_sha + "  nspire_ai.tns\n", encoding="ascii", newline="\n")
+    for path in sorted((ROOT / "third_party" / "ndless-r2022").iterdir()):
+        if path.suffix == ".tns" or path.name in ("README.md", "LICENSE-MPL-1.1.html"):
+            shutil.copyfile(path, ndless / path.name)
     print("Built", folder)
     if args.dev:
         return
 
-    # The release zip: the app folder + calculator files + README.
+    # The release zip: the app folder (including the calculator files) + README.
     readme = ROOT / "packaging" / "app" / "README-FIRST.txt"
-    top = f"NspireAI-{version}/"  # extract to C:\\NspireAI -> C:\\NspireAI\\NspireAI-<version>
+    top = f"NspireAI-{version}/"
     zip_path.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         for path in sorted(folder.rglob("*")):
             if path.is_file():
                 archive.write(path, top + path.relative_to(folder).as_posix())
         archive.write(readme, top + "README-FIRST.txt")
-        archive.write(page, top + "calculator/nspire_ai.tns")
-        archive.writestr(top + "calculator/nspire_ai.tns.sha256", page_sha + "  nspire_ai.tns\n")
-        for path in sorted((ROOT / "third_party" / "ndless-r2022").iterdir()):
-            if path.suffix == ".tns" or path.name in ("README.md", "LICENSE-MPL-1.1.html"):
-                archive.write(path, top + "calculator/ndless/" + path.name)
         archive.writestr(top + "VERSION.txt", json.dumps(info, indent=2) + "\n")
     if not subprocess.run(["git", "rev-parse", "-q", "--verify", f"refs/tags/v{version}"], cwd=ROOT,
                           capture_output=True).stdout.strip():

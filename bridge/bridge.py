@@ -16,6 +16,8 @@ from .localfiles import MAX_ENV_BYTES, read_bytes, warn_bad_file
 from .model_limits import AnswerBudget
 from .http_limits import sdk_http_client
 
+DEFAULT_OPENAI_MODEL = "gpt-5"
+
 log = logging.getLogger(__name__)
 
 

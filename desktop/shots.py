@@ -7,7 +7,26 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer
+
+from .core import setup_steps
+from .support import compatibility
+
+FILES_READY = dict(ndlessFolder=True, ndlessResources=True, page=True)
+SETUP_DONE = setup_steps(ti_found=True, student_running=False, connected=True, check=FILES_READY,
+                         signed_in=True, api_key_saved=False)
+SETUP_INCOMPLETE = setup_steps(ti_found=True, student_running=False, connected=None, check={},
+                               signed_in=False, api_key_saved=False)
+SETUP_MISSING_TI = setup_steps(ti_found=False, student_running=None, connected=None, check={},
+                               signed_in=None, api_key_saved=False)
+SETUP_STUDENT_OPEN = setup_steps(ti_found=True, student_running=True, connected=None, check={},
+                                  signed_in=False, api_key_saved=False)
+
+
+def checked(model, version, **files):
+    record = dict(platformName=model, os=version, **files)
+    return dict(compatibility(record), **files, time="2026-12-03T12:00:00-05:00")
+
 
 STATES = {
     "stopped": dict(bridge="stopped", bridgeText="Stopped", pageState="", helperState="", pageMayBeOpen=False,
@@ -23,8 +42,49 @@ STATES = {
     "usage-limit": dict(bridge="running", bridgeText="Running", pageState="none", pageMayBeOpen=False,
                         restartPending=False, signedIn=True, email="student@example.com", planUsage=True,
                         chatgptUsageLimitAt=1700000000.0),
+    "setup-first-run": dict(setupSteps=SETUP_INCOMPLETE, signedIn=False, planUsage=False),
+    "setup-missing-ti": dict(setupSteps=SETUP_MISSING_TI, tiFound=False, signedIn=False, planUsage=False),
+    "setup-reopened": dict(forceSetup=True, lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
+    "check-running": dict(setupSteps=SETUP_INCOMPLETE, busy="check-calculator",
+                          calculatorProgress="Checking the calculator…"),
+    "check-supported": dict(lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
+    "check-untested": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked("CX II CAS", "6.2.0.333")),
+    "check-unsupported": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked("CX II CAS", "6.5.0.1")),
+    "check-unsupported-model": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked("CX II-T", "6.4.0.74")),
+    "check-unknown": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked(None, None)),
+    "check-timeout": dict(setupSteps=SETUP_INCOMPLETE),
+    "check-blocked-bridge": dict(bridge="running", bridgeText="Running", calculatorConnected=True),
+    "check-blocked-student": dict(setupSteps=SETUP_STUDENT_OPEN, studentRunning=True),
+    "page-never-opened": dict(bridge="running", bridgeText="Running", pageState="none",
+                              calculatorConnected=True, showPageHint=True),
+    "install-confirm": dict(setupSteps=SETUP_INCOMPLETE),
+    "install-copying": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
+                            calculatorProgress="Copying files to the calculator…"),
+    "install-checking": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
+                             calculatorProgress="Checking the copied files…"),
+    "install-checking-partial": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
+                                     calculatorProgress="Checking what was copied…"),
+    "install-success": dict(lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
+    "install-failed": dict(setupSteps=SETUP_INCOMPLETE),
+    "api-ready": dict(useApiKey=True, apiKeySaved=True, signedIn=False, planUsage=False),
+    "api-no-key": dict(useApiKey=True, setupSteps=SETUP_INCOMPLETE, signedIn=False, planUsage=False),
+    "api-restart": dict(bridge="running", bridgeText="Running", useApiKey=True, apiKeySaved=True,
+                        backend="chatgpt", restartPending=True),
+    "api-restart-needs-key": dict(bridge="running", bridgeText="Running", useApiKey=True,
+                                  setupSteps=SETUP_INCOMPLETE, backend="chatgpt", restartPending=True),
 }
 
+NOTICES = {
+    "notice": ("warning", "Close TI-Nspire Student Software first.", ""),
+    "home-check-blocked-bridge": ("warning", "Stop the bridge first", ""),
+    "home-check-blocked-student": ("warning", "Close TI-Nspire Student Software first", ""),
+    "home-check-timeout": ("warning", "The calculator did not answer in time. Check the USB cable and try again.", ""),
+    "home-install-success": ("success", "Files copied and verified.", ""),
+    "home-install-failed": ("warning", "Could not copy all the files. Check the USB cable and try again.", ""),
+    "settings-advanced-invalid": ("warning", "Enter a valid OpenAI API key.", ""),
+    "settings-advanced-saved": ("success", "OpenAI API key saved.", ""),
+    "settings-advanced-removed": ("success", "OpenAI API key removed.", ""),
+}
 
 def capture(app, window, controller, folder: Path, scheme: str):
     folder.mkdir(parents=True, exist_ok=True)
@@ -33,36 +93,52 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps = []
     for name, state in STATES.items():
         steps.append((f"home-{name}", 0, state))
+    steps.append(("home-setup-narrow", 0, STATES["setup-first-run"]))
     steps.append(("context", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
     steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
+    steps.append(("settings-advanced-off", 2, STATES["stopped"]))
+    steps.append(("settings-advanced-empty", 2, STATES["api-no-key"]))
+    steps.append(("settings-advanced-input", 2, STATES["api-no-key"]))
+    steps.append(("settings-advanced-invalid", 2, STATES["api-no-key"]))
+    steps.append(("settings-advanced-saved", 2, STATES["api-ready"]))
+    steps.append(("settings-advanced-removed", 2, STATES["api-no-key"]))
     steps.append(("log", 3, STATES["stopped"]))
     steps.append(("notice", 0, STATES["stopped"]))
     steps.append(("plan-welcome", 0, dict(STATES["stopped"], planNoticePending=True)))
 
-    normal_height = window.height()
+    normal_width, normal_height = window.width(), window.height()
+    defaults = dict(controller.state, **STATES["stopped"])
+    defaults.update(setupSteps=SETUP_DONE, tiFound=True, studentRunning=False)
+    settings = window.findChild(QObject, "settingsPage")
+    key_input = window.findChild(QObject, "apiKeyInput")
+    install_notice = window.findChild(QObject, "installNotice")
 
     def run(index=0):
-        nonlocal normal_height
         if index > 0:
             image = window.grabWindow()
-            image.save(str(folder / f"{scheme}-{steps[index - 1][0]}.png"))
+            path = folder / f"{scheme}-{steps[index - 1][0]}.png"
+            if not image.save(str(path)):
+                raise RuntimeError(f"Could not save {path}")
         if index == len(steps):
             app.quit()
             return
         name, page, state = steps[index]
-        if name == "settings-full":
-            normal_height = window.height()
-            window.setHeight(1250)
-        elif index > 0 and steps[index - 1][0] == "settings-full":
-            window.setHeight(normal_height)
-        controller._set(chatgptUsageLimitAt=None, planNoticePending=False)
-        controller._set(**state)
+        window.clearNotices()
+        install_notice.close()
+        window.setWidth(window.minimumWidth() if name == "home-setup-narrow" else normal_width)
+        window.setHeight(1250 if name == "settings-full" else normal_height)
+        key_input.setProperty("text", "example" if name == "settings-advanced-input" else "")
+        controller._set(**(defaults | state))
         window.setProperty("currentPage", page)
-        if name == "notice":
-            controller.notice.emit("warning", "Close TI-Nspire Student Software first.", "")
-        QTimer.singleShot(1500 if name == "plan-welcome" else 900, lambda: run(index + 1))
+        if page == 2:
+            QTimer.singleShot(100, lambda: settings.scrollToAdvanced(name.startswith("settings-advanced")))
+        if name == "home-install-confirm":
+            install_notice.open()
+        if name in NOTICES:
+            controller.notice.emit(*NOTICES[name])
+        QTimer.singleShot(700, lambda: run(index + 1))
     run()
 
 

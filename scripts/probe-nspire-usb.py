@@ -123,8 +123,8 @@ def main(argv: list[str]) -> int:
         student_running = False
         if system == "Windows":
             devices = windows_devices()
-            from bridge.winhost import processes, STUDENT
-            student_running = any(p.get("Name", "").casefold() == STUDENT.casefold() for p in processes())
+            from bridge.winhost import is_student, processes
+            student_running = any(is_student(str(p.get("Name", ""))) for p in processes())
         else:
             devices = macos_devices() if system == "Darwin" else linux_devices()
     except Exception as exc:  # a probe must never crash its caller
@@ -136,7 +136,7 @@ def main(argv: list[str]) -> int:
         print(json.dumps({"handhelds": handhelds, "other_ti_devices": others, "student_software_running": student_running}, indent=1))
         return 0 if handhelds else 1
     if student_running:
-        print("STUDENT_SOFTWARE=running; close TI-Nspire CX CAS Student Software.exe before starting the bridge (exclusive USB ownership)", file=sys.stderr)
+        print("STUDENT_SOFTWARE=running; close TI-Nspire Student Software before starting the bridge (exclusive USB ownership)", file=sys.stderr)
     if not handhelds:
         if not devices:
             print("STATE=NO_USB_TREE")

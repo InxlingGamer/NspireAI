@@ -1,4 +1,5 @@
 """Host-only Windows regressions: no real helper or USB operations."""
+from contextlib import nullcontext
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -73,6 +74,79 @@ class WindowsHostTests(unittest.TestCase):
         self.assertIn(';', command[2])
         self.assertEqual(command[0], str((self.ti / 'jre/bin/java.exe').resolve()))
 
+    def test_non_cas_default_under_program_files(self):
+        os.environ.pop("NSPIRE_TI_HOME")
+        os.environ["ProgramFiles"] = str(self.root / "Program Files")
+        os.environ["ProgramFiles(x86)"] = str(self.root / "Program Files (x86)")
+        expected = Path(os.environ["ProgramFiles(x86)"]) / "TI Education/TI-Nspire CX Student Software"
+        expected.parent.mkdir(parents=True)
+        self.ti.rename(expected)
+        with patch.object(winhost, "registry_installs", side_effect=AssertionError("unexpected registry lookup")):
+            self.assertEqual(winhost.locate_ti_home(), expected.resolve())
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows registry")
+    def test_user_registry_accepts_versioned_non_cas_display_name(self):
+        import winreg
+
+        os.environ.pop("NSPIRE_TI_HOME")
+        os.environ["ProgramFiles"] = str(self.root / "Program Files")
+        parent = self.root / "Custom TI Education"
+        edition = "TI-Nspire CX Student Software"
+        expected = parent / edition
+        parent.mkdir()
+        self.ti.rename(expected)
+        root, item = object(), object()
+
+        def open_key(hive, name, *args):
+            if hive == winreg.HKEY_CURRENT_USER:
+                return nullcontext(root)
+            if hive is root and name == "entry":
+                return nullcontext(item)
+            raise FileNotFoundError(name)
+
+        values = {"DisplayName": edition + " 6.4", "InstallLocation": f'"{parent}"'}
+        with patch.object(winreg, "OpenKey", side_effect=open_key), \
+                patch.object(winreg, "QueryInfoKey", return_value=(1, 0, 0)), \
+                patch.object(winreg, "EnumKey", return_value="entry"), \
+                patch.object(winreg, "QueryValueEx", side_effect=lambda _, key: (values[key], 0)):
+            self.assertEqual(winhost.locate_ti_home(), expected.resolve())
+
+    def test_frozen_uses_bundled_classes_from_read_only_layout(self):
+        source = self.helper_tree()
+        self.prebuilt(source)
+        for path in source.glob("*.java"):
+            os.utime(path, (2000000000, 2000000000))
+        os.environ["NSPIRE_NAVNET_JAVA_HELPER"] = str(self.root / "unused developer build")
+        with patch.object(sys, "frozen", True, create=True), \
+                patch.object(winhost, "locate_javac", side_effect=AssertionError("frozen javac")), \
+                patch.object(winhost, "compile_helper", side_effect=AssertionError("frozen write")):
+            command, cwd = winhost.helper_command(self.root, remote_args=("check",))
+            self.assertEqual(command[2], f"{source / 'build'};{self.ti / 'lib' / '*'}")
+            self.assertEqual(command[-2:], ["NspireRemoteControl", "check"])
+            (source / "build" / "NspireRemoteControl.class").unlink()
+            with self.assertRaisesRegex(RuntimeError, "Bundled Java helper files are missing"):
+                winhost.helper_command(self.root)
+        self.assertEqual(cwd, self.ti / "lib")
+
+    def test_remote_timeout_reaps_the_owned_process(self):
+        command = ["TI Java/java.exe", "-cp", "App Folder/classes;TI Java/lib/*",
+                   "NspireRemoteControl", "check"]
+        timed_out = subprocess.TimeoutExpired(command, 60)
+        process = Mock(pid=77, returncode=None)
+        process.wait.side_effect = [timed_out, 1]
+        with patch.object(winhost, "helper_command", return_value=(command, self.ti / "lib")), \
+                patch.object(winhost, "ServerOwner") as owner, \
+                patch.object(winhost.subprocess, "Popen") as launch:
+            launch.return_value.__enter__.return_value = process
+            os.environ["OPENAI_API_KEY"] = "fake"
+            with self.assertRaises(subprocess.TimeoutExpired):
+                winhost.run_remote(("check",), timeout=60)
+            self.assertEqual(launch.call_args.args[0], command)
+            self.assertNotIn("OPENAI_API_KEY", launch.call_args.kwargs["env"])
+            process.kill.assert_called_once()
+            self.assertEqual(process.wait.call_args_list, [unittest.mock.call(timeout=60), unittest.mock.call()])
+            owner.return_value.cleanup.assert_called_once_with(77)
+
     def test_missing_and_stale_classes(self):
         source = self.helper_tree()
         with patch.object(winhost, 'locate_javac', return_value=None):
@@ -116,8 +190,9 @@ class WindowsHostTests(unittest.TestCase):
             self.assertEqual(default_home(), self.root / 'custom')
 
     def test_student_software_refusal(self):
-        with self.assertRaisesRegex(RuntimeError, 'exclusively'):
-            winhost.require_student_closed([{'Name': winhost.STUDENT}])
+        for edition in winhost.STUDENT_EDITIONS:
+            with self.assertRaisesRegex(RuntimeError, 'exclusively'):
+                winhost.require_student_closed([{'Name': (edition + ".exe").upper()}])
         winhost.require_student_closed([{'Name': 'java.exe'}])
         from bridge.navnet_bridge import main
         with patch('bridge.navnet_bridge.os.name', 'nt'), patch('bridge.navnet_bridge.default_home', return_value=self.root), patch.object(winhost, 'require_student_closed', side_effect=RuntimeError('exclusive USB')), patch('bridge.navnet_bridge.subprocess.Popen') as popen:
@@ -309,12 +384,16 @@ class WindowsEntrypointTests(unittest.TestCase):
         probe = self.load_script('probe_usb_win_test', 'scripts/probe-nspire-usb.py')
         rows = [{'Name': 'CX II', 'PNPDeviceID': r'USB\VID_0451&PID_E022\123'},
                 {'Name': 'dock', 'PNPDeviceID': r'USB\VID_0451&PID_ACE1\456'}]
-        with patch.object(winhost, 'powershell_json', return_value=rows), patch.object(winhost, 'processes', return_value=[{'Name': winhost.STUDENT}]), patch.object(probe.platform, 'system', return_value='Windows'), patch('sys.stdout', new_callable=io.StringIO) as out:
-            self.assertEqual(probe.main(['--json']), 0)
-            report = json.loads(out.getvalue())
-        self.assertTrue(report['student_software_running'])
-        self.assertEqual([d['product'] for d in report['handhelds']], [0xE022])
-        self.assertEqual([d['product'] for d in report['other_ti_devices']], [0xACE1])
+        for edition in winhost.STUDENT_EDITIONS:
+            with patch.object(winhost, 'powershell_json', return_value=rows), \
+                    patch.object(winhost, 'processes', return_value=[{'Name': edition + '.exe'}]), \
+                    patch.object(probe.platform, 'system', return_value='Windows'), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out:
+                self.assertEqual(probe.main(['--json']), 0)
+                report = json.loads(out.getvalue())
+            self.assertTrue(report['student_software_running'])
+            self.assertEqual([d['product'] for d in report['handhelds']], [0xE022])
+            self.assertEqual([d['product'] for d in report['other_ti_devices']], [0xACE1])
 
 
 class ServerWatchTests(unittest.TestCase):

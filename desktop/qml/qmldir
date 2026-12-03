@@ -9,4 +9,5 @@ PageHeader 1.0 PageHeader.qml
 HomePage 1.0 HomePage.qml
 ContextPage 1.0 ContextPage.qml
 SettingsPage 1.0 SettingsPage.qml
+SetupChecklist 1.0 SetupChecklist.qml
 LogPage 1.0 LogPage.qml

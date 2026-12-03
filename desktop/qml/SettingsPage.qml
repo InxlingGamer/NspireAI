@@ -5,12 +5,17 @@ import "."
 
 ScrollView {
     id: page
+    objectName: "settingsPage"
+    signal setupRequested()
     property bool active: false
     contentWidth: availableWidth
     clip: true
     readonly property var s: app.state
     readonly property bool bridgeOff: s.bridge === "stopped"
-    onActiveChanged: if (active && app.models.length === 0) app.loadModels()
+    onActiveChanged: if (active && !screenshotMode && app.models.length === 0) app.loadModels()
+    function scrollToAdvanced(show) {
+        contentItem.contentY = show ? Math.min(advanced.y, Math.max(0, contentHeight - availableHeight)) : 0
+    }
 
     ColumnLayout {
         width: Math.min(page.availableWidth - 72, 1000)
@@ -23,17 +28,19 @@ ScrollView {
             Layout.bottomMargin: 12
             severity: "info"
             title: "Restart the bridge to use your new settings"
-            message: s.pageMayBeOpen ? "Close NspireAI on the calculator first (Esc)." : ""
+            message: s.useApiKey && !s.apiKeySaved ? "Save an OpenAI API key below."
+                   : s.pageMayBeOpen ? "Close NspireAI on the calculator first (Esc)." : ""
             action: Button {
                 text: "Restart"
-                enabled: !s.pageMayBeOpen && s.busy === ""
+                enabled: !s.pageMayBeOpen && s.busy === "" && (!s.useApiKey || s.apiKeySaved)
                 onClicked: app.restart()
             }
         }
 
-        SectionLabel { text: "ChatGPT"; Layout.topMargin: 0 }
+        SectionLabel { visible: !s.useApiKey; text: "ChatGPT"; Layout.topMargin: 0 }
 
         SettingsCard {
+            visible: !s.useApiKey
             glyph: Theme.iconAccount
             title: s.signedIn && s.planUsage ? "Using ChatGPT plan" : "Use your ChatGPT plan"
             description: s.signedIn ? (s.planUsage ? s.email : "ChatGPT plan use isn't enabled")
@@ -59,6 +66,7 @@ ScrollView {
         }
 
         SettingsCard {
+            visible: !s.useApiKey
             glyph: Theme.iconModel
             title: "Model"
             description: "Default is the first model your plan lists."
@@ -84,6 +92,7 @@ ScrollView {
         }
 
         SettingsCard {
+            visible: !s.useApiKey
             glyph: Theme.iconReasoning
             title: "Reasoning"
             description: "How long the model thinks before it answers. High is slower and more careful."
@@ -197,6 +206,104 @@ ScrollView {
                 onClicked: app.openFolder("")
             }
         }
+
+        SectionLabel { text: "Calculator" }
+
+        SettingsCard {
+            glyph: Theme.iconCalculator
+            title: "Calculator setup"
+            extra: RowLayout {
+                Layout.topMargin: 6
+                Button {
+                    text: "Show setup checklist"
+                    flat: true
+                    onClicked: {
+                        app.showSetupChecklist()
+                        page.setupRequested()
+                    }
+                }
+                Button {
+                    text: "Install on calculator"
+                    enabled: s.busy === ""
+                    onClicked: app.requestInstall()
+                }
+            }
+        }
+
+        SectionLabel { id: advanced; text: "Advanced" }
+
+        SettingsCard {
+            glyph: Theme.iconAccount
+            title: "Use an OpenAI API key instead of ChatGPT sign-in"
+            wrapTitle: true
+            description: "OpenAI bills API use separately."
+            Switch {
+                checked: s.useApiKey
+                enabled: s.busy === ""
+                Accessible.name: "Use an OpenAI API key instead of ChatGPT sign-in"
+                onToggled: app.setApiMode(checked)
+            }
+        }
+
+        SettingsCard {
+            visible: s.useApiKey || s.apiKeySaved
+            glyph: Theme.iconAccount
+            title: "OpenAI API key"
+            description: s.apiKeySaved ? "Key saved" : "No key saved"
+            extra: RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                TextField {
+                    id: apiKey
+                    objectName: "apiKeyInput"
+                    Layout.fillWidth: true
+                    echoMode: TextInput.Password
+                    inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                    placeholderText: "Enter API key"
+                    Accessible.name: "OpenAI API key"
+                    onEditingFinished: if (!page.active) clear()
+                }
+                Button {
+                    text: "Save"
+                    enabled: apiKey.text.length > 0 && s.busy === ""
+                    onClicked: {
+                        app.saveApiKey(apiKey.text)
+                        apiKey.clear()
+                    }
+                }
+                Button {
+                    text: "Remove"
+                    enabled: s.apiKeySaved && s.busy === ""
+                    onClicked: {
+                        apiKey.clear()
+                        app.removeApiKey()
+                    }
+                }
+            }
+        }
+
+        SettingsCard {
+            visible: s.useApiKey
+            glyph: Theme.iconModel
+            title: "OpenAI model"
+            description: "Default is " + s.defaultApiModel + ". Enter a model your API key can use."
+            extra: RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: 6
+                TextField {
+                    id: apiModel
+                    Layout.fillWidth: true
+                    text: s.apiModel
+                    Accessible.name: "OpenAI model"
+                }
+                Button {
+                    text: "Save"
+                    enabled: apiModel.text !== s.apiModel && s.busy === ""
+                    onClicked: app.setApiModel(apiModel.text)
+                }
+            }
+        }
+
         SectionLabel { text: "About" }
 
         SettingsCard {

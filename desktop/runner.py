@@ -1,8 +1,6 @@
 """Console-side modes of the app (nspireai-bridge.exe when frozen).
 
-  --bridge chatgpt        run scripts/win/run_bridge.py exactly as
-                          "run-bridge.cmd chatgpt" ran it (same file, run as
-                          __main__, same arguments, same exit codes)
+  --bridge <backend>      run scripts/win/run_bridge.py for the desktop app
   <bundled script.py> ... run a bundled script as __main__; run_bridge.py's
                           USB probe calls "sys.executable probe-nspire-usb.py
                           --json", and sys.executable is this runner when frozen
@@ -85,7 +83,7 @@ def bridge_mode(args: list[str]) -> None:
     sys.meta_path.insert(0, gate)
     threading.Thread(target=_watch_cancel, args=(default_home(), gate), daemon=True,
                      name="cancel-watch").start()
-    run_script(BRIDGE_SCRIPT, args)
+    run_script(BRIDGE_SCRIPT, ["--desktop", *args])
 
 
 def script_mode(argv: list[str]) -> bool:

@@ -16,7 +16,9 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .core import AppCore, CREATE_NO_WINDOW, ROOT, UserError, is_problem, license_file, script_command
+from .core import (AppCore, CREATE_NO_WINDOW, DEFAULT_OPENAI_MODEL, ROOT, SETUP_HELP_URL, UserError,
+                   bridge_restart_pending, is_problem, license_file, script_command, setup_steps)
+from bridge.winhost import CLOSE_STUDENT
 
 HERE = Path(__file__).resolve().parent
 ICON = ROOT / "packaging" / "app" / "icon" / "NspireAI.ico"
@@ -44,6 +46,15 @@ def version_info() -> dict:
     return info
 
 
+def ti_status() -> tuple[bool, str]:
+    from bridge.winhost import locate_ti_home
+    try:
+        locate_ti_home()
+        return True, ""
+    except (OSError, RuntimeError) as exc:
+        return False, str(exc)
+
+
 class Controller(QObject):
     """Everything QML sees. Slow calls run on worker threads; results come back as signals."""
 
@@ -55,6 +66,7 @@ class Controller(QObject):
     showWindow = Signal()
     windowHidden = Signal()               # the window was closed (QML onClosing)
     quitRequested = Signal()
+    confirmInstall = Signal()
     _result = Signal(object)
 
     def __init__(self, core: AppCore):
@@ -65,7 +77,11 @@ class Controller(QObject):
                        "pageMayBeOpen": False, "busy": "", "signedIn": False,
                        "email": "", "planUsage": False, "chatError": "", "signingIn": False,
                        "model": "", "reasoning": "high", "keepAwake": "display", "web": True,
-                       "extraPrompt": "", "autoStart": False, "restartPending": False, "tiFound": True, "tiError": ""}
+                       "extraPrompt": "", "autoStart": False, "restartPending": False, "tiFound": True, "tiError": "",
+                       "backend": "", "calculatorConnected": None, "showPageHint": False, "lastCheck": {},
+                       "calculatorProgress": "", "studentRunning": None, "chatChecked": False,
+                       "setupSteps": [], "forceSetup": False, "useApiKey": False, "apiKeySaved": False,
+                       "apiModel": DEFAULT_OPENAI_MODEL, "defaultApiModel": DEFAULT_OPENAI_MODEL}
         self._log: list[str] = []
         self._log_size = -1
         self._context_packs: list = []
@@ -73,6 +89,7 @@ class Controller(QObject):
         self._applied_env = None
         self._version = version_info()
         self._polling = False
+        self._launching_env = None
         self._result.connect(lambda fn: fn())
         self.timer = QTimer(self, interval=1500, timeout=self.poll)
         self.chat_timer = QTimer(self, interval=15000, timeout=self.refresh_chat)
@@ -154,72 +171,107 @@ class Controller(QObject):
         if self._polling:
             return
         self._polling = True
+        ti_found = self._state["tiFound"]
 
         def work():
-            return self.core.status()
+            status = self.core.status()
+            try:
+                student_running = self.core.student_running()
+            except OSError:
+                student_running = None
+            return status, student_running, None if ti_found else ti_status()
 
-        def done(status):
+        def done(status, student_running, ti):
             self._set(bridge=status.bridge, bridgeText=BRIDGE_TEXT[status.bridge], pageState=status.page_state,
                       helperState=status.helper_state, helperRestarts=status.helper_restarts,
                       chatgptUsageLimitAt=status.chatgpt_usage_limit_at if status.bridge == "running" else None,
-                      pageMayBeOpen=status.page_may_be_open, web=self.core.web_enabled())
+                      pageMayBeOpen=status.page_may_be_open, web=self.core.web_enabled(),
+                      backend=status.backend, calculatorConnected=status.calculator_connected,
+                      showPageHint=status.show_page_hint, studentRunning=student_running)
+            if ti is not None:
+                self._set(tiFound=ti[0], tiError=ti[1])
             if status.bridge == "running" and self._applied_env is None:
-                self._applied_env = self._env_snapshot()
+                self._applied_env = self._launching_env or self._env_snapshot()
             if status.bridge == "stopped":
                 self._applied_env = None
+                self._launching_env = None
             self._update_restart_pending()
+            self._update_setup()
 
         def target():
             try:
-                status = work()
-                self._result.emit(lambda: done(status))
+                result = work()
+                self._result.emit(lambda: done(*result))
             finally:
                 self._polling = False
         threading.Thread(target=target, daemon=True).start()
 
     @Slot()
     def refresh_chat(self):
+        if self._state["useApiKey"]:
+            return
+
         def done(chat):
-            self._set(signedIn=chat.signed_in, email=chat.email, planUsage=chat.plan_usage, chatError=chat.error)
-            self._set(planNoticePending=bool(chat.signed_in and chat.plan_usage
+            using_api = self._state["useApiKey"]
+            self._set(signedIn=chat.signed_in, email=chat.email, planUsage=chat.plan_usage,
+                      chatError=chat.error, chatChecked=not chat.error,
+                      planNoticePending=bool(not using_api and chat.signed_in and chat.plan_usage
                       and not self.core.app_settings().get("plan_notice_shown", False)))
-            if chat.signed_in and chat.plan_usage and not self._models:
+            self._update_setup()
+            if not using_api and chat.signed_in and chat.plan_usage and not self._models:
                 self.loadModels()
         self._run(self.core.chat_status, done)
 
     def _read_settings(self, *, force=False):
         env = self.core.env_values()
-        try:
-            from bridge.winhost import locate_ti_home
-            locate_ti_home()
-            ti = (True, "")
-        except Exception as exc:
-            ti = (False, str(exc))
+        settings = self.core.app_settings()
+        ti = ti_status()
+        use_api_key = settings.get("use_api_key", False)
         self._set(force=force, model=env.get("CHATGPT_MODEL", ""),
                   reasoning=env.get("CHATGPT_REASONING", "high").lower(),
                   keepAwake=env.get("NSPIREAI_KEEP_AWAKE", "display").lower(), web=self.core.web_enabled(),
                   extraPrompt=env.get("NSPIREAI_EXTRA_PROMPT", ""),
-                  autoStart=self.core.app_settings().get("start_bridge_on_open") is True,
-                  tiFound=ti[0], tiError=ti[1])
+                  autoStart=settings.get("start_bridge_on_open") is True,
+                  tiFound=ti[0], tiError=ti[1], lastCheck=self.core.last_calculator_check(),
+                  useApiKey=use_api_key, apiKeySaved=self.core.api_key_stamp() is not None,
+                  apiModel=self.core.api_model(settings),
+                  planNoticePending=False if use_api_key else self._state["planNoticePending"])
+        self._update_setup()
+
+    def _update_setup(self):
+        s = self._state
+        signed_in = s["signedIn"] and s["planUsage"] if s["chatChecked"] else None
+        self._set(setupSteps=setup_steps(ti_found=s["tiFound"], student_running=s["studentRunning"],
+                                        connected=s["calculatorConnected"], check=s["lastCheck"],
+                                        signed_in=False if s["useApiKey"] else signed_in,
+                                        api_key_saved=s["apiKeySaved"]))
 
     def _env_snapshot(self):
         env = self.core.env_values()
-        return tuple(env.get(key, "") for key in ("CHATGPT_MODEL", "CHATGPT_REASONING", "NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT"))
+        common = tuple(env.get(key, "") for key in ("NSPIREAI_KEEP_AWAKE", "NSPIREAI_EXTRA_PROMPT"))
+        if self._state["useApiKey"]:
+            return ("openai", self._state["apiModel"], self.core.api_key_stamp(), *common)
+        return ("chatgpt", env.get("CHATGPT_MODEL", ""), env.get("CHATGPT_REASONING", ""), *common)
 
     def _update_restart_pending(self):
-        pending = (self._state["bridge"] == "running" and self._applied_env is not None
-                   and self._applied_env != self._env_snapshot())
-        self._set(restartPending=pending)
+        desired = self._env_snapshot()
+        self._set(restartPending=bridge_restart_pending(
+            self._state["bridge"], self._state["backend"], desired[0], self._applied_env, desired))
 
     # ----- actions -------------------------------------------------------------
 
     @Slot()
     def start(self):
+        if self._state["busy"]:
+            return
+        self._launching_env = self._env_snapshot()
+
         def progress(stage):
             self._result.emit(lambda: self._set(bridge=stage, bridgeText=BRIDGE_TEXT[stage]))
 
         def done(result):
-            self._applied_env = self._env_snapshot() if result.outcome in ("running", "already") else None
+            if result.outcome == "running":
+                self._applied_env = self._launching_env
             if result.outcome == "starting":
                 self.notice.emit("info", "The bridge is still starting", "Check the log if this takes long.")
         self._set(bridge="starting", bridgeText=BRIDGE_TEXT["starting"])
@@ -245,8 +297,63 @@ class Controller(QObject):
         """Quit = Stop's rules first (refused while the calculator page may be open).
         Always the real Stop flow, never the last polled state: it answers "not
         running" at once when there is no bridge."""
+        if self._state["busy"] in ("check-calculator", "install-calculator"):
+            self.showWindow.emit()
+            return
         self._run(self.core.stop, lambda _message: self.quitRequested.emit(),
                   failed=self.showWindow.emit, busy="quit")
+
+    # ----- calculator setup ----------------------------------------------------
+
+    def _calculator_task(self, work, *, busy, message, success):
+        if self._state["busy"]:
+            return
+        self._set(calculatorProgress=message)
+
+        def finish(result=None):
+            self._set(lastCheck=self.core.last_calculator_check(), calculatorProgress="")
+            self._update_setup()
+            if result is not None and success:
+                self.notice.emit("success", success, "")
+
+        self._run(work, finish, failed=finish, busy=busy)
+
+    @Slot()
+    def checkCalculator(self):
+        self._calculator_task(self.core.check_calculator, busy="check-calculator",
+                              message="Checking the calculator…", success="")
+
+    @Slot()
+    def requestInstall(self):
+        if self._state["busy"]:
+            return
+        if self._state["bridge"] != "stopped":
+            self.notice.emit("warning", "Stop the bridge first", "")
+        elif self._state["studentRunning"]:
+            self.notice.emit("warning", CLOSE_STUDENT, "")
+        else:
+            self.confirmInstall.emit()
+
+    @Slot()
+    def installCalculator(self):
+        def progress(message):
+            self._result.emit(lambda: self._set(calculatorProgress=message))
+
+        self._calculator_task(lambda: self.core.install_calculator(progress), busy="install-calculator",
+                              message="Checking the calculator…", success="Files copied and verified.")
+
+    @Slot()
+    def showSetupChecklist(self):
+        self._read_settings()
+        self._set(forceSetup=True)
+
+    @Slot()
+    def hideSetupChecklist(self):
+        self._set(forceSetup=False)
+
+    @Slot(str)
+    def openSetupHelp(self, anchor):
+        QDesktopServices.openUrl(QUrl(SETUP_HELP_URL + anchor))
 
     @Slot()
     def signIn(self):
@@ -294,7 +401,8 @@ class Controller(QObject):
 
         def failed():
             self._loading_models = False
-        if self._state["signedIn"] and not getattr(self, "_loading_models", False):
+        if (not self._state["useApiKey"] and self._state["signedIn"]
+                and not getattr(self, "_loading_models", False)):
             self._loading_models = True
             self._run(self.core.models, done, failed=failed, quiet=True)
 
@@ -322,6 +430,45 @@ class Controller(QObject):
     def setAutoStart(self, enabled):
         self.core.set_app_setting("start_bridge_on_open", bool(enabled))
         self._read_settings()
+
+    @Slot(bool)
+    def setApiMode(self, enabled):
+        if self._state["busy"]:
+            self._read_settings(force=True)
+            return
+        self.core.set_app_setting("use_api_key", enabled)
+        self._read_settings()
+        self._update_restart_pending()
+        if not enabled:
+            self.refresh_chat()
+
+    @Slot(str)
+    def saveApiKey(self, key):
+        self._change_api_key(lambda: self.core.save_api_key(key), "OpenAI API key saved.")
+
+    @Slot()
+    def removeApiKey(self):
+        self._change_api_key(self.core.remove_api_key, "OpenAI API key removed.")
+
+    def _change_api_key(self, work, message):
+        if self._state["busy"]:
+            return
+
+        def done(_):
+            self._read_settings()
+            self._update_restart_pending()
+            self.notice.emit("success", message, "")
+
+        self._run(work, done, busy="api-key")
+
+    @Slot(str)
+    def setApiModel(self, model):
+        try:
+            self.core.set_api_model(model)
+        except UserError as exc:
+            self.notice.emit("warning", str(exc), "")
+        self._read_settings(force=True)
+        self._update_restart_pending()
 
     # ----- context packs -----------------------------------------------------------------
 
@@ -462,7 +609,7 @@ def run(argv: list[str]) -> int:
     if shots is None:
         server.listen(INSTANCE_NAME)
 
-    core = AppCore()
+    core = AppCore(home=shots / "profile") if shots is not None and live is None else AppCore()
     controller = Controller(core)
     dark = app.styleHints().colorScheme() == Qt.ColorScheme.Dark
     apply_palette(app, dark)
@@ -531,6 +678,13 @@ def run(argv: list[str]) -> int:
     def window_closed():
         """D2: closing the window keeps a running bridge in the tray; otherwise it quits.
         Decided from a fresh status, not the last poll."""
+        if shots is not None and live is None:
+            app.quit()
+            return
+        if controller.state["busy"] in ("check-calculator", "install-calculator"):
+            show()
+            return
+
         def decide(status):
             if status.bridge == "stopped":
                 tray.hide()
@@ -551,10 +705,11 @@ def run(argv: list[str]) -> int:
 
     if shots is None:
         tray.show()
-    controller.timer.start()
-    controller.chat_timer.start()
-    controller.poll()
-    controller.refresh_chat()
+    if shots is None or live is not None:
+        controller.timer.start()
+        controller.chat_timer.start()
+        controller.poll()
+        controller.refresh_chat()
     # NSPIREAI_APP_NO_SHORTCUTS=1: test builds leave the user's shortcuts alone.
     if shots is None and getattr(sys, "frozen", False) and os.environ.get("NSPIREAI_APP_NO_SHORTCUTS") != "1":
         def shortcuts():

@@ -41,17 +41,24 @@ that service for the models available to your account. Requests include:
 `store:false` is a request setting; it is not a promise that OpenAI keeps no
 service/security records. OpenAI's account and service policies also apply.
 
-The API-key backend in `bridge/bridge.py` uses your `OPENAI_API_KEY` and selected
-model. Calculator-page requests send the selected chat's prepared history and
+The desktop app stores the key from Settings → Advanced in
+`%APPDATA%\NspireAI\chatgpt\openai-key.dat` by default. Windows DPAPI protects
+it for the current Windows user, and it uses the same folder permissions as
+the ChatGPT credentials. The app passes the key to the bridge process at
+launch. The bridge uses it for requests to OpenAI with your selected model.
+Settings → Advanced → Remove deletes the saved key. If the bridge is running,
+restart it to apply the change.
+
+Calculator-page requests send the selected chat's prepared history and
 system instructions, including extra instructions and selected context-pack
 text when present. The legacy plain-text path keeps and sends its own in-memory
 conversation without the page host's 24,000-character history cap. The
 Responses backend explicitly sets `store:false`. The chat-completions
 implementation also sends output-token limits, supported reasoning settings,
 and tool results when used by the page host. It uses the provider's `store`
-default. These backends can use a custom
-`OPENAI_BASE_URL`, in which case that provider receives the requests instead
-of the default `api.openai.com`. Echo mode does
+default. The command-line backend can use `OPENAI_API_KEY` and a custom
+`OPENAI_BASE_URL`. With a custom URL, that provider receives the requests.
+Echo mode does
 not send model requests, though its explicit search/open commands can use web
 tools when enabled.
 
@@ -124,14 +131,16 @@ you choose to share them:
 - `cache/en-base-words.json`: the local English suggestions cache, built from
   the installed wordfreq library and keyed by its version. It is never uploaded.
 - `words-user.json`: learned words/frequencies from submitted questions.
-- `env`: settings, optional API key, extra instructions and provider options;
+- `env`: settings, extra instructions and command-line provider options;
   `NSPIREAI_ENV` can put this file elsewhere. It is plain text, not DPAPI encrypted.
 - `settings.json`, `app.json`: bridge/web and desktop preferences;
   optional `commands.json`: your quick-command prompts;
-  `chatgpt/`: sign-in state described above.
+  `chatgpt/`: protected sign-in state and the optional protected OpenAI API key.
 - `bridge.log`, rotated `bridge.log.old`: bridge stdout/stderr and launch
   markers. They contain startup/USB/helper lifecycle, frame opcodes, request
   and conversation IDs, byte counts, timings, errors and tracebacks.
+  Check calculator logs the reported device and software details and whether
+  the Ndless and NspireAI files were found.
   HELLO and heartbeat diagnostics include known numeric fields with bounded
   values. An unknown menu action produces a generic warning.
   OAuth error logs include the HTTP status, a redacted request ID, and a

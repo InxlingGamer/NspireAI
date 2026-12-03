@@ -1,7 +1,7 @@
 """NspireAI.exe entry point.
 
   NspireAI.exe                       the window (and tray icon)
-  nspireai-bridge.exe --bridge chatgpt   the bridge (started hidden by the window)
+  nspireai-bridge.exe --bridge <backend> the bridge (started hidden by the window)
   nspireai-bridge.exe <script.py> ...    a bundled script (USB probe, sign-in)
 """
 from __future__ import annotations

@@ -6,12 +6,15 @@ import "."
 ScrollView {
     id: page
     signal openPage(int index)
+    signal openAdvanced()
     contentWidth: availableWidth
     clip: true
 
     readonly property var s: app.state
     readonly property bool running: s.bridge === "running"
     readonly property bool stopped: s.bridge === "stopped"
+    readonly property bool apiActive: running && s.backend === "openai"
+    readonly property bool showApi: s.useApiKey || apiActive
 
     readonly property string headline: !s.tiFound && stopped ? "TI-Nspire Student Software is missing"
         : stopped ? "The bridge is stopped"
@@ -22,19 +25,21 @@ ScrollView {
         : s.pageState === "silent" ? "The calculator is not answering"
         : "Ready for the calculator"
     readonly property string nextStep: !s.tiFound && stopped
-          ? "Install TI-Nspire CX CAS Student Software (it has the calculator's USB driver), open it once, close it, then start the bridge."
+          ? "Install TI-Nspire Student Software, open it once, close it, then start the bridge."
         : stopped ? "Start the bridge, then open nspire_ai on the calculator."
         : s.bridge === "starting" ? "This takes a few seconds."
         : s.bridge === "waiting" ? "Plug the calculator into this PC with its USB cable."
         : s.helperState === "restarting" ? "The connection to the calculator is restarting. This takes about 10 seconds."
         : s.pageState === "open" ? "Ask away on the calculator. Press Esc there before you stop the bridge."
         : s.pageState === "silent" ? "It may be closing or unplugged. Check the cable."
+        : s.showPageHint ? ""
         : "Open nspire_ai on the calculator (My Documents)."
 
-    readonly property string calculatorText: stopped ? "Not connected"
+    readonly property string calculatorText: stopped ? "Bridge stopped"
         : s.bridge === "starting" ? "Not connected yet"
         : s.bridge === "waiting" ? "Not detected"
         : s.helperState === "restarting" ? "Reconnecting"
+        : s.calculatorConnected === false ? "Not connected"
         : s.pageState === "open" ? "NspireAI open"
         : s.pageState === "silent" ? "Not heard from"
         : s.pageState === "closed" ? "Connected, NspireAI closed"
@@ -48,8 +53,10 @@ ScrollView {
         x: 36
         spacing: 4
 
+        SetupChecklist { id: checklist }
+
         InfoBar {
-            visible: s.chatgptUsageLimitAt !== null && s.bridge === "running"
+            visible: !s.useApiKey && typeof s.chatgptUsageLimitAt === "number" && s.bridge === "running"
             Layout.bottomMargin: 8
             closable: false
             severity: "warning"
@@ -60,6 +67,15 @@ ScrollView {
                 highlighted: true
                 onClicked: Qt.openUrlExternally("https://chatgpt.com/settings/usage")
             }
+        }
+
+        InfoBar {
+            visible: s.showPageHint
+            Layout.bottomMargin: 8
+            closable: false
+            severity: "info"
+            title: "Open NspireAI on the calculator: Home → My Documents → nspire_ai."
+            message: "If it won't start, stop the bridge and use Check calculator."
         }
 
         // ----- hero: state, next step, the one primary action -----
@@ -101,6 +117,7 @@ ScrollView {
                     }
                     Text {
                         text: page.nextStep
+                        visible: text !== ""
                         Layout.fillWidth: true
                         font.family: uiFont
                         font.pixelSize: Theme.body
@@ -122,7 +139,7 @@ ScrollView {
                             : page.stopped ? "Start"
                             : s.bridge === "waiting" ? "Cancel" : "Stop"
                         enabled: s.busy === "" && s.bridge !== "starting" && !s.pageMayBeOpen
-                                 && (!page.stopped || s.tiFound)
+                                 && (!page.stopped || (s.tiFound && (!s.useApiKey || s.apiKeySaved)))
                         Accessible.name: page.stopped ? "Start the bridge" : s.bridge === "waiting" ? "Cancel starting the bridge" : "Stop the bridge"
                         onClicked: page.stopped ? app.start() : app.stop()
                         Keys.onReturnPressed: if (enabled) clicked()
@@ -152,10 +169,10 @@ ScrollView {
             closable: false
             severity: "info"
             title: "Restart the bridge to use your new settings"
-            message: ""
+            message: s.useApiKey && !s.apiKeySaved ? "Save an OpenAI API key in Settings first." : ""
             action: Button {
                 text: "Restart"
-                enabled: !s.pageMayBeOpen && s.busy === ""
+                enabled: !s.pageMayBeOpen && s.busy === "" && (!s.useApiKey || s.apiKeySaved)
                 onClicked: app.restart()
             }
         }
@@ -169,9 +186,41 @@ ScrollView {
                          ? "Connection restarted " + s.helperRestarts + (s.helperRestarts === 1 ? " time" : " times") + " since the bridge started"
                          : "TI-Nspire CX II over USB"
             StateText { text: page.calculatorText; tone: page.calculatorTone }
+            Button {
+                visible: !checklist.visible
+                enabled: s.busy === ""
+                text: "Check calculator"
+                onClicked: app.checkCalculator()
+            }
+            extra: Text {
+                Layout.fillWidth: true
+                visible: !checklist.visible && !!s.lastCheck.message
+                text: s.lastCheck.message || ""
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                font.family: uiFont
+                font.pixelSize: Theme.body
+                color: s.lastCheck.verdict === "supported" ? Theme.success
+                    : s.lastCheck.verdict === "unknown" ? Theme.textSecondary : Theme.caution
+            }
         }
 
         SettingsCard {
+            visible: page.showApi
+            glyph: Theme.iconAccount
+            title: "OpenAI API"
+            description: !page.apiActive && !s.apiKeySaved ? "Save an OpenAI API key in Settings."
+                : page.running && s.backend === "chatgpt" ? "Your saved API key will be used after the bridge restarts."
+                : "Using your OpenAI API key (billed by OpenAI per use)"
+            Button {
+                text: "Settings"
+                flat: true
+                onClicked: page.openAdvanced()
+            }
+        }
+
+        SettingsCard {
+            visible: !page.showApi
             glyph: Theme.iconChat
             title: "ChatGPT"
             description: s.signingIn ? "Finish signing in in your browser."
@@ -206,9 +255,9 @@ ScrollView {
         SettingsCard {
             glyph: Theme.iconModel
             title: "Model"
-            description: "Reasoning " + s.reasoning + (s.web ? ", web search on" : ", web search off")
+            description: s.useApiKey ? "" : "Reasoning " + s.reasoning + (s.web ? ", web search on" : ", web search off")
             Text {
-                text: s.model || (app.models.length ? app.models[0].slug : "Default")
+                text: s.useApiKey ? s.apiModel : s.model || (app.models.length ? app.models[0].slug : "Default")
                 font.family: uiFont
                 font.pixelSize: Theme.body
                 color: Theme.textSecondary
@@ -216,7 +265,7 @@ ScrollView {
             Button {
                 text: "Change"
                 flat: true
-                onClicked: page.openPage(2)
+                onClicked: s.useApiKey ? page.openAdvanced() : page.openPage(2)
             }
         }
 

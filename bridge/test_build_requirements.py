@@ -59,6 +59,9 @@ class BuildRequirementsTests(unittest.TestCase):
             lock.__exit__.assert_not_called()
             archived[name] = files.get(path)
 
+        def write_text(path, content, **_):
+            files[path] = content
+
         def run(command, **kwargs):
             if Path(command[1]).name == "page-stamp.py":
                 self.assertEqual(command[2:], ["verify", str(staged)])
@@ -85,9 +88,13 @@ class BuildRequirementsTests(unittest.TestCase):
                 mock.patch.object(build.subprocess, "run", side_effect=run), \
                 mock.patch.multiple(Path, mkdir=mock.Mock(), exists=mock.Mock(return_value=False),
                                     is_dir=mock.Mock(return_value=False), glob=mock.Mock(return_value=[]),
-                                    rglob=mock.Mock(return_value=[]), iterdir=mock.Mock(return_value=[]),
+                                    iterdir=mock.Mock(return_value=[]),
                                     stat=mock.Mock(return_value=mock.Mock(st_size=1)),
-                                    write_text=mock.Mock(), read_text=mock.Mock(return_value="2.1")), \
+                                    read_text=mock.Mock(return_value="2.1")), \
+                mock.patch.object(Path, "write_text", autospec=True, side_effect=write_text), \
+                mock.patch.object(Path, "rglob", autospec=True,
+                                  side_effect=lambda root, _: [path for path in files if path.is_relative_to(root)]), \
+                mock.patch.object(Path, "is_file", autospec=True, side_effect=files.__contains__), \
                 mock.patch.object(Path, "read_bytes", autospec=True, side_effect=files.__getitem__), \
                 mock.patch.object(build.zipfile, "ZipFile") as zip_file, \
                 mock.patch("builtins.print"):

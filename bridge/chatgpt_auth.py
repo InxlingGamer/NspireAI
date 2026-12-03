@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BufferedReader
 from pathlib import Path
+from typing import Optional
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, build_opener, HTTPRedirectHandler, HTTPSHandler
 from urllib.error import HTTPError, URLError
@@ -217,6 +218,10 @@ def dpapi(data: bytes, decrypt=False) -> bytes:
         kernel.LocalFree(target.pbData)
 
 
+API_KEY_FILE = "openai-key.dat"
+API_KEY_FORMAT = re.compile(r"sk-[A-Za-z0-9_-]{16,509}")
+
+
 class CredentialStore:
     def __init__(self, home=None, runner=subprocess.run):
         self.home = Path(home) if home is not None else default_home() / "chatgpt"
@@ -284,6 +289,34 @@ class CredentialStore:
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+
+    def save_api_key(self, key: str) -> None:
+        if not API_KEY_FORMAT.fullmatch(key):
+            raise ValueError("Enter a valid OpenAI API key.")
+        try:
+            with self.locked():
+                self._write(API_KEY_FILE, dpapi(key.encode("ascii")))
+        except (ChatGPTError, OSError, ValueError, AttributeError):
+            raise ChatGPTError("Could not save the OpenAI API key.") from None
+
+    def load_api_key(self) -> Optional[str]:
+        try:
+            raw = read_bytes(self.home / API_KEY_FILE, MAX_CREDENTIAL_BLOB_BYTES)
+            key = dpapi(raw, decrypt=True).decode("ascii")
+            if not API_KEY_FORMAT.fullmatch(key):
+                raise ValueError("invalid saved key")
+            return key
+        except FileNotFoundError:
+            return None
+        except (ChatGPTError, OSError, ValueError, AttributeError):
+            raise ChatGPTError("Could not read the OpenAI API key.") from None
+
+    def remove_api_key(self) -> None:
+        try:
+            with self.locked():
+                (self.home / API_KEY_FILE).unlink(missing_ok=True)
+        except (ChatGPTError, OSError):
+            raise ChatGPTError("Could not remove the OpenAI API key.") from None
 
     def host_id(self):
         path = self.home / "host-id"

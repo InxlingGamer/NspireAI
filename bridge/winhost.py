@@ -5,6 +5,7 @@ No USB calls occur during discovery, compilation or process enumeration.
 from __future__ import annotations
 import ctypes
 from ctypes import wintypes
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -12,27 +13,50 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 SERVER = "com.ti.eps.navnet.server.RemoteNavnetServer"
-STUDENT = "TI-Nspire CX CAS Student Software.exe"
+STUDENT = "ti-nspire*student software.exe"
+STUDENT_EDITIONS = ("TI-Nspire CX CAS Student Software", "TI-Nspire CX Student Software")
+CLOSE_STUDENT = "Close TI-Nspire Student Software first"
+HELPER_MAIN = "NspireNavnetHelper"
+REMOTE_MAIN = "NspireRemoteControl"
+
+
+def is_student(name: str) -> bool:
+    return fnmatch.fnmatchcase(name.casefold(), STUDENT)
 
 
 def registry_installs():
     import winreg
     key = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+    for hive, view in ((winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_64KEY),
+                       (winreg.HKEY_LOCAL_MACHINE, winreg.KEY_WOW64_32KEY),
+                       (winreg.HKEY_CURRENT_USER, 0)):
         try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | view) as root:
+            with winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view) as root:
                 for i in range(winreg.QueryInfoKey(root)[0]):
                     try:
                         with winreg.OpenKey(root, winreg.EnumKey(root, i)) as item:
                             name = winreg.QueryValueEx(item, "DisplayName")[0]
-                            if "TI-Nspire" in name and "Student Software" in name:
-                                location = Path(winreg.QueryValueEx(item, "InstallLocation")[0])
-                                yield location
-                                # TI's installer can register the parent "TI Education"
-                                # directory, including for non-default installations.
-                                yield location / name
+                            if not isinstance(name, str):
+                                continue
+                            display_name = name.casefold()
+                            if "ti-nspire" not in display_name or "student software" not in display_name:
+                                continue
+                            path = winreg.QueryValueEx(item, "InstallLocation")[0]
+                            if not isinstance(path, str) or not path.strip().strip('"'):
+                                continue
+                            location = Path(os.path.expandvars(path.strip().strip('"')))
+                            if not location.is_absolute():
+                                continue
+                            yield location
+                            # A parent installation path can accompany a display name
+                            # that contains a version suffix.
+                            yield location / name
+                            for edition in STUDENT_EDITIONS:
+                                if edition.casefold() in display_name and edition != name:
+                                    yield location / edition
                     except OSError:
                         continue
         except OSError:
@@ -41,8 +65,11 @@ def registry_installs():
 
 def locate_ti_home() -> Path:
     override = os.environ.get("NSPIRE_TI_HOME")
-    default = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "TI Education" / "TI-Nspire CX CAS Student Software"
-    candidates = [Path(override)] if override else [default]
+    program_dirs = dict.fromkeys(filter(None, (os.environ.get("ProgramW6432"),
+                                os.environ.get("ProgramFiles", r"C:\Program Files"),
+                                os.environ.get("ProgramFiles(x86)"))))
+    candidates = [Path(override)] if override else [
+        Path(base) / "TI Education" / edition for base in program_dirs for edition in STUDENT_EDITIONS]
     def valid(path):
         return (path / "lib" / "navnet.jar").is_file() and (path / "lib" / "navnet.dll").is_file() and (path / "lib" / "connectors").is_dir()
     for path in candidates:
@@ -76,25 +103,59 @@ def compile_helper(javac, ti, build, sources):
                     "-d", str(build), *map(str, sources)], check=True)
 
 
-def helper_command(repo: Path = None):
+def helper_command(repo: Path = None, *, remote_args=None):
     repo = repo or Path(__file__).resolve().parents[1]
     ti = locate_ti_home()
     java = Path(os.environ.get("NSPIRE_HOST_JAVA", str(ti / "jre" / "bin" / "java.exe")))
     if not java.is_file():
         raise RuntimeError(f"TI Java runtime missing: {java}")
     source = repo / "bridge" / "nspire-navnet-helper"
-    build = Path(os.environ.get("NSPIRE_NAVNET_JAVA_HELPER", str(source / "build"))).resolve()
-    sources = sorted(source.glob("*.java"))
-    classes = list(build.glob("*.class"))
-    usable = (build / "NspireNavnetHelper.class").is_file() and (build / "NspireRemoteControl.class").is_file()
-    stale = not usable or (sources and min((p.stat().st_mtime for p in classes), default=0) < max(p.stat().st_mtime for p in sources))
-    if stale:
-        javac = locate_javac()
-        if javac and sources:
-            compile_helper(javac, ti, build, sources)
-        elif not usable:
-            raise RuntimeError("No prebuilt Java helper classes and no javac found; set NSPIRE_JAVAC or JAVA_HOME to a JDK (22 or newer)")
-    return [str(java.resolve()), "-cp", str(build) + ";" + str(ti / "lib" / "*"), "NspireNavnetHelper", "--stdio"], ti / "lib"
+    frozen = getattr(sys, "frozen", False)
+    build = source / "build"
+    if not frozen:
+        build = Path(os.environ.get("NSPIRE_NAVNET_JAVA_HELPER", str(build))).resolve()
+    usable = all((build / (main + ".class")).is_file() for main in (HELPER_MAIN, REMOTE_MAIN))
+    if frozen:
+        if not usable:
+            raise RuntimeError("Bundled Java helper files are missing. Extract the app again.")
+    else:
+        sources = sorted(source.glob("*.java"))
+        classes = list(build.glob("*.class"))
+        stale = not usable or (sources and min(p.stat().st_mtime for p in classes) <
+                               max(p.stat().st_mtime for p in sources))
+        if stale:
+            javac = locate_javac()
+            if javac and sources:
+                compile_helper(javac, ti, build, sources)
+            elif not usable:
+                raise RuntimeError("No prebuilt Java helper classes and no javac found; set NSPIRE_JAVAC or JAVA_HOME to a JDK (22 or newer)")
+    args = [HELPER_MAIN, "--stdio"] if remote_args is None else [REMOTE_MAIN, *remote_args]
+    return [str(java.resolve()), "-cp", str(build) + ";" + str(ti / "lib" / "*"), *args], ti / "lib"
+
+
+def run_remote(args, *, timeout):
+    command, cwd = helper_command(remote_args=args)
+    owner = ServerOwner()
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("OPENAI_", "NSPIREAI_", "CHATGPT_"))}
+    # A detached TI server can outlive the CLI. Waiting on the Java process
+    # avoids holding the timeout open on a pipe inherited by that server.
+    with tempfile.TemporaryFile() as output:
+        with subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                              stdout=output, stderr=subprocess.DEVNULL,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+            try:
+                exit_code = process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+                raise
+            finally:
+                owner.cleanup(process.pid)
+        if exit_code:
+            raise subprocess.CalledProcessError(exit_code, command)
+        output.seek(0)
+        return output.read().decode("utf-8", errors="replace")
 
 
 def powershell_json(script):
@@ -110,8 +171,8 @@ def processes():
 
 
 def require_student_closed(rows=None):
-    if any(str(p.get("Name", "")).casefold() == STUDENT.casefold() for p in (processes() if rows is None else rows)):
-        raise RuntimeError(f"Close {STUDENT} before starting the bridge: Student Software holds the USB device exclusively.")
+    if any(is_student(str(p.get("Name", ""))) for p in (processes() if rows is None else rows)):
+        raise RuntimeError(f"{CLOSE_STUDENT}. Student Software holds the USB device exclusively.")
 
 
 def is_server(p):

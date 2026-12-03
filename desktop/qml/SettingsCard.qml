@@ -10,6 +10,7 @@ Rectangle {
     property color descriptionColor: Theme.textSecondary
     // Tall cards (an editor below the text) keep the icon level with the title.
     property bool glyphAtTop: false
+    property bool wrapTitle: false
     default property alias trailing: trailingRow.data
     property alias extra: extraColumn.data
 
@@ -51,7 +52,8 @@ Rectangle {
                 font.family: uiFont
                 font.pixelSize: Theme.body
                 color: Theme.text
-                elide: Text.ElideRight
+                elide: root.wrapTitle ? Text.ElideNone : Text.ElideRight
+                wrapMode: root.wrapTitle ? Text.Wrap : Text.NoWrap
             }
             Text {
                 text: root.description
