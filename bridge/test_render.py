@@ -21,6 +21,12 @@ except ImportError:  # direct `python bridge/test_render.py`
     from bridge import render_samples
     from bridge.render import RenderConfig
 
+# On a fresh machine matplotlib builds its font cache on first import and starts
+# a threading.Timer for a progress warning. Some tests patch threading.Thread,
+# which breaks that Timer and leaves math shown as source for the whole run.
+# Test discovery imports every module before any test runs, so load it now.
+render._mathtext_parser()
+
 CJK_PARAGRAPH = (
     "一元二次方程的求根公式可以通过配方法推导出来：先把二次项系数化为一，"
     "再在等式两边同时加上一次项系数一半的平方，左边就成为完全平方式，"

@@ -18,6 +18,10 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Use wordfreq for the English word suggestions base.
 - Harden chat isolation, request limits and release build checks.
 
+### Security
+
+- Update Pillow to 13.0.0, which fixes known image-decoding vulnerabilities in earlier versions.
+
 ## [2.0] - 2026-12-01
 
 ### Added
