@@ -15,7 +15,7 @@
 ## Get the Windows app
 
 1. If an older bridge is running, close the calculator page first. Then stop the bridge.
-2. Download `NspireAI-2.1.0.zip` from the project's release page. Right-click the ZIP, choose **Extract All**, then open the extracted `NspireAI-2.1.0` folder. [NspireAI releases](https://github.com/InxlingGamer/NspireAI/releases)
+2. Download `NspireAI-2.1.1.zip` from the project's release page. Right-click the ZIP, choose **Extract All**, then open the extracted `NspireAI-2.1.1` folder. [NspireAI releases](https://github.com/InxlingGamer/NspireAI/releases)
 3. Open `NspireAI.exe`. The app is unsigned. If Windows shows **Windows protected your PC**, choose **More info → Run anyway** after checking that you downloaded the ZIP from the project's release page.
 4. On **Home**, follow **Get set up**. The app keeps existing chats, context packs and sign-in data when you switch to a new copy of the program.
 

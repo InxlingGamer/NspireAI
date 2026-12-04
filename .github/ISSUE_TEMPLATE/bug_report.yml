@@ -12,7 +12,7 @@ body:
     attributes:
       label: NspireAI version
       description: Shown in the Windows app under Settings → About.
-      placeholder: "2.1.0"
+      placeholder: "2.1.1"
     validations:
       required: true
   - type: dropdown
