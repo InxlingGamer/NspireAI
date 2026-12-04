@@ -173,6 +173,75 @@ class TrackerTests(unittest.TestCase):
         tracker.note_event({"rate_limits": {"primary": {"used_percent": 12}}}, self.key, object())
         self.assertEqual(tracker.state()[0].windows, (UsageWindow(12.0, None, None),))
 
+    def test_fields_without_a_percentage_still_merge(self):
+        tracker = self.tracker()
+        tracker.set_account(self.key)
+        response = object()
+        tracker.note_event({"rate_limits": {"primary": {"window_minutes": 300}}}, self.key, response)
+        self.assertEqual(tracker.state(), (None, None))       # nothing to show yet
+        tracker.note_headers(headers(primary_used_percent=25), self.key, response)
+        tracker.note_event({"rate_limits": {"primary": {"reset_after_seconds": 120}}}, self.key, response)
+        self.assertEqual(tracker.state()[0].windows, (UsageWindow(25.0, 300, NOW + 120),))
+        # A later response with only partial fields keeps the last full report.
+        tracker.note_event({"rate_limits": {"primary": {"window_minutes": 300}}}, self.key, object())
+        self.assertEqual(tracker.state()[0].windows, (UsageWindow(25.0, 300, NOW + 120),))
+
+    def test_negative_countdown_keeps_the_percentage(self):
+        snapshot = usage.from_event({"rate_limits": {"primary": {"used_percent": 25,
+                                                                 "reset_after_seconds": -1}}}, NOW)
+        self.assertEqual(snapshot.windows, (UsageWindow(25.0, None, None),))
+        snapshot = usage.from_event({"rate_limits": {"primary": {"used_percent": 25,
+                                                                 "resets_at": NOW - 60}}}, NOW)
+        self.assertEqual(snapshot.windows, (UsageWindow(25.0, None, NOW - 60),))
+
+    def test_menu_read_writes_nothing_and_never_waits_for_a_save(self):
+        import threading
+        from unittest.mock import patch
+        tracker = self.tracker()
+        tracker.set_account(self.key)
+        before = self.path.read_bytes()
+        other = UsageTracker.account_key("client", "other")
+        self.assertEqual(tracker.state_for(other), (None, None))
+        self.assertEqual(self.path.read_bytes(), before)
+        tracker.state_for(self.key)
+        started, release = threading.Event(), threading.Event()
+        real_write = Path.write_text
+
+        def slow_write(path, *args, **kwargs):
+            started.set()
+            release.wait(5)
+            return real_write(path, *args, **kwargs)
+        with patch.object(Path, "write_text", slow_write):
+            saver = threading.Thread(target=tracker.note_limit, args=(self.key,))
+            saver.start()
+            started.wait(5)
+            try:
+                self.assertEqual(tracker.state_for(self.key), (None, NOW))   # not blocked by the write
+            finally:
+                release.set()
+                saver.join()
+
+    def test_save_retries_a_brief_sharing_violation(self):
+        from unittest.mock import patch
+        sleeps = []
+        tracker = UsageTracker(self.path, clock=lambda: self.now, sleep=sleeps.append)
+        tracker.set_account(self.key)
+        real_replace = usage.os.replace
+        failures = [PermissionError(32, "in use")]
+
+        def flaky(source, target):
+            if failures:
+                raise failures.pop()
+            return real_replace(source, target)
+        with patch.object(usage.os, "replace", flaky):
+            tracker.note_limit(self.key)
+        self.assertEqual(sleeps, [0.05])
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8"))["limit_at"], NOW)
+        with patch.object(usage.os, "replace", side_effect=PermissionError(32, "in use")):
+            tracker.note_headers(headers(primary_used_percent=5), self.key)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])   # temp file removed
+        self.assertEqual(tracker.state()[0].windows, (UsageWindow(5.0, None, None),))
+
     def test_state_for_switches_accounts_in_one_step(self):
         tracker = self.tracker()
         tracker.set_account(self.key)
@@ -234,7 +303,7 @@ class TextTests(unittest.TestCase):
 
     def test_no_report_yet(self):
         lines = usage.usage_lines(None, None, NOW, UTC)
-        self.assertIn("No usage report yet. ChatGPT sends one with its answers.", lines)
+        self.assertIn("No usage report yet. ChatGPT may send one with its next answer.", lines)
         self.assertEqual(lines[-1], "Manage usage: chatgpt.com/settings/usage")
 
 
@@ -308,6 +377,19 @@ class BackendUsageTests(unittest.TestCase):
             release.set()
             worker.join()
         self.assertEqual(self.backend.usage_state(), (None, None))
+
+    def test_damaged_credentials_are_not_called_busy(self):
+        from bridge.usage import UsageUnavailable
+        from unittest.mock import patch
+        with patch.object(self.store, "load", side_effect=ValueError("damaged")):
+            with self.assertRaises(ValueError):
+                self.backend.usage_state()
+
+    def test_no_saved_account_reads_nothing(self):
+        from unittest.mock import patch
+        self.store.forget()
+        with patch.object(self.store, "locked", side_effect=AssertionError("locked")):
+            self.assertIsNone(self.backend.usage_state())
 
     def test_grant_without_plan_use(self):
         from bridge.usage import UsageUnavailable
@@ -408,8 +490,10 @@ class PageHostUsageTests(unittest.TestCase):
         from unittest.mock import patch
         from bridge.pagehost import DYNAMIC_SCREENS, PAGE_MAX_SCREENS, SCREEN_ROOT
         many = [[unittest.mock.Mock(display=f"item {n}", type="insert", text="x")] for n in range(40)]
-        with patch.object(self.host.commands, "pages", return_value=many):
+        with patch.object(self.host.commands, "pages", return_value=many), \
+                self.assertLogs("nspireai.pagehost", level="WARNING") as logs:
             screens = self.host.build_screens()
+        self.assertIn("command pages left out", str(logs.output))
         self.assertLessEqual(len(screens) + len(DYNAMIC_SCREENS), PAGE_MAX_SCREENS)
         categories = len(self.host.commands.categories[:5])
         ids = {screen[0] for screen in screens}

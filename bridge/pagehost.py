@@ -485,7 +485,12 @@ class PageHost:
         room = PAGE_MAX_SCREENS - len(DYNAMIC_SCREENS) - 1 - len(HELP_PAGES)
         for index, category in enumerate(categories):
             later = len(categories) - index - 1
-            pages = self.commands.pages(category.id, per_page=9)[:max(1, min(9, room - later))]
+            pages = self.commands.pages(category.id, per_page=9)[:9]
+            keep = max(1, min(len(pages), room - later))
+            if keep < len(pages):
+                log.warning("menu %d: %d of %d command pages left out (the calculator page "
+                            "holds %d screens)", index + 1, len(pages) - keep, len(pages), PAGE_MAX_SCREENS)
+                pages = pages[:keep]
             room -= len(pages)
             for page_number, page in enumerate(pages):
                 items: list[tuple[str, str, int, bytes]] = []

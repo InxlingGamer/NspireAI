@@ -12,8 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
-from .chatgpt_auth import (ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, DIRECT_SCOPE, HTTP, RESOURCE, Reply,
-                           SIGNIN, log_error)
+from .chatgpt_auth import (ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialsBusy, DIRECT_SCOPE, HTTP,
+                           RESOURCE, Reply, SIGNIN, log_error)
 from .http_limits import ResponseLimitError, bounded_body_chunks
 from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 from .usage import RATE_LIMITS_EVENT, UsageTracker, UsageUnavailable
@@ -193,10 +193,12 @@ class ChatGPTPlanBackend:
         calls this under its lock, and a token refresh or sign-in can hold the
         credential lock for a long time."""
         store = self.auth.store
+        if not store.has_saved_account():
+            return None
         try:
-            with store.locked(timeout=0):
+            with store.locked(timeout=0, prepare=False):
                 record = store.load()
-        except ChatGPTError:
+        except CredentialsBusy:
             raise UsageUnavailable("Sign-in is busy on the PC. Try again in a moment.") from None
         client_id, subject = record.get("client_id"), record.get("subject")
         if not record.get("refresh_token") or not isinstance(client_id, str) or not isinstance(subject, str):

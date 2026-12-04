@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from bridge.chatgpt_auth import (AuthAttempt, ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialStore,
+    CredentialsBusy,
     DIRECT_SCOPE, ISSUER, RESOURCE, TOKEN, TERMINAL_REFRESH, SIGNIN, Reply, dpapi, log_error)
 from bridge.chatgpt_backend import ChatGPTPlanBackend, InferenceHTTP, NO_RETRY, USAGE_LIMIT_PAUSE_SECONDS, sse_events
 from bridge.model_limits import AnswerBudget
@@ -52,9 +53,9 @@ class MemoryStore:
         self.writes = 0
 
     @contextmanager
-    def locked(self, timeout=30):
+    def locked(self, timeout=30, prepare=True):
         if not self.lock.acquire(timeout=timeout) if timeout > 0 else not self.lock.acquire(blocking=False):
-            raise ChatGPTError("ChatGPT credentials are busy; try again.")
+            raise CredentialsBusy("ChatGPT credentials are busy; try again.")
         try:
             yield
         finally:
@@ -71,6 +72,9 @@ class MemoryStore:
 
     def forget(self):
         self.record = {}
+
+    def has_saved_account(self):
+        return bool(self.record)
 
 
 class FakeHTTP:

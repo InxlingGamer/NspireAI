@@ -90,6 +90,10 @@ def redact(value, secrets_to_hide=()):
     return value
 
 
+class CredentialsBusy(ChatGPTError):
+    """Another thread or process holds the credentials."""
+
+
 class Reply:
     def __init__(self, status, body, headers=None):
         self.status_code, self.body, self.headers = status, body, headers or {}
@@ -262,13 +266,16 @@ class CredentialStore:
         self._secure_folder()
 
     @contextmanager
-    def locked(self, timeout=30):
+    def locked(self, timeout=30, prepare=True):
         """Hold the credentials for this thread and process. ``timeout=0``
-        tries once and raises ChatGPTError if another holder has them."""
+        tries once and raises CredentialsBusy if another holder has them.
+        ``prepare=False`` skips creating and securing the folder (which can run
+        Windows tools) for a quick read."""
         if not (self.lock.acquire(timeout=timeout) if timeout > 0 else self.lock.acquire(blocking=False)):
-            raise ChatGPTError("ChatGPT credentials are busy; try again.")
+            raise CredentialsBusy("ChatGPT credentials are busy; try again.")
         try:
-            self._ensure_folder()
+            if prepare:
+                self._ensure_folder()
             deadline = time.monotonic() + timeout
             while True:
                 try:
@@ -276,7 +283,7 @@ class CredentialStore:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise ChatGPTError("ChatGPT credentials are busy; try again.") from None
+                        raise CredentialsBusy("ChatGPT credentials are busy; try again.") from None
                     time.sleep(0.05)
             try:
                 yield

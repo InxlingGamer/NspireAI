@@ -51,7 +51,7 @@ Press **Var** to cycle **off → low → high → max**. The title bar shows the
 
 ## Plan usage
 
-With ChatGPT sign-in, **Menu → 6** shows how much of your plan's 5-hour and weekly limits is left and when each one resets. ChatGPT reports these numbers with its answers, so the screen shows them as of its last report and says when that was. It also shows when NspireAI last hit the limit. OpenAI doesn't document these numbers and can change or stop them; the screen then shows only what NspireAI saw and the link to [ChatGPT's usage page](https://chatgpt.com/settings/usage). With an OpenAI API key, see your [API usage page](https://platform.openai.com/usage) instead. Press **0** to go back.
+With ChatGPT sign-in, **Menu → 6** shows how much is left of each usage limit ChatGPT reports for your plan, such as the 5-hour and weekly limits, and when each one resets. ChatGPT can send these numbers with its answers, so the screen shows them as of its last report and says when that was. If NspireAI recently hit the limit, it shows when. OpenAI doesn't document these numbers and can change or stop them; the screen then shows only what NspireAI saw and the link to [ChatGPT's usage page](https://chatgpt.com/settings/usage). With an OpenAI API key, see your [API usage page](https://platform.openai.com/usage) instead. Press **0** to go back.
 
 ## Web search
 
