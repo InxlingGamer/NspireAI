@@ -1053,8 +1053,19 @@ class UserTurnAndInfoTests(RenderTestCase):
         self.assertLess(count_of(plain, render.CODE_BACKGROUND), 20)
         self.assertEqual(text_lines(plain.crop((8, 0, 320, plain.height))), 1)
         with_math = render.render_user_turn("simplify $\\frac{x^2}{x}$ please")
+        literal = render.render_user_turn("simplify \\frac{x^2}{x} please")
         without = render.render_user_turn("simplify please")
-        self.assertGreater(with_math.height, without.height)
+        self.assertGreaterEqual(with_math.height, without.height)
+        # The fraction is typeset (stacked, compact), not shown as its source text.
+        # Font metrics differ between machines, so compare ink, not line height.
+        fraction = render.render_user_turn("$\\frac{x^2}{x}$")
+        letter = render.render_user_turn("x")
+        fraction_box = ink_box(fraction.crop((6, 0, fraction.width, fraction.height)))
+        letter_box = ink_box(letter.crop((6, 0, letter.width, letter.height)))
+        self.assertGreater(fraction_box[3] - fraction_box[1], 1.8 * (letter_box[3] - letter_box[1]))
+        math_width = ink_box(with_math.crop((6, 0, 320, with_math.height)))[2]
+        literal_width = ink_box(literal.crop((6, 0, 320, literal.height)))[2]
+        self.assertLess(math_width, literal_width)
         self.assertGreater(render.render_user_turn("line one\nline two").height, without.height)
 
     def test_user_turn_wraps(self):

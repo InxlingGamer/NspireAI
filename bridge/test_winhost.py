@@ -24,7 +24,7 @@ class WindowsHostTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()  # CI temp dirs can be 8.3 short paths
         self.ti = self.root / 'TI install with spaces'
         for name in ('lib/navnet.jar', 'lib/navnet.dll', 'jre/bin/java.exe'):
             p = self.ti / name

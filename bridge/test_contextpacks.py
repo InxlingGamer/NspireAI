@@ -180,7 +180,7 @@ class ContextPackTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.home = Path(directory.name)
+        self.home = Path(directory.name).resolve()  # CI temp dirs can be 8.3 short paths
         self.packs = ContextPacks(self.home)
 
     def file(self, relative, text="pack text"):
