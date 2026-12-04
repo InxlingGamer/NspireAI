@@ -61,7 +61,7 @@ javac --release 22 -cp "%NSPIRE_TI_HOME%\lib\*" -d bridge\nspire-navnet-helper\b
   bridge\nspire-navnet-helper\CalculatorInstall.java
 ```
 
-The current builder accepts only `MAJOR.MINOR` in `VERSION`. It needs three-part version support before it can build the planned 2.1.0 ZIP.
+`VERSION` holds `MAJOR.MINOR` or `MAJOR.MINOR.PATCH` (for example `2.1.0`).
 
 ## Run tests
 

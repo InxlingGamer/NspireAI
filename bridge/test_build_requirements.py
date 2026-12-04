@@ -20,6 +20,14 @@ class BuildRequirementsTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_version_accepts_two_or_three_parts(self):
+        build = self.load_build_script("build-app")
+        for version, ok in (("2.0", True), ("2.1.0", True), ("2.1.0.1", False), ("v2.1", False), ("2", False)):
+            with self.subTest(version=version):
+                self.assertEqual(bool(build.VERSION_FORMAT.fullmatch(version)), ok)
+        self.assertIn("filevers=(2, 1, 0, 0)", build.version_resource("2.1.0", "0" * 40))
+        self.assertIn("filevers=(2, 0, 0, 0)", build.version_resource("2.0", "0" * 40))
+
     def test_release_requires_clean_tree_and_public_tag(self):
         build = self.load_build_script("build-app")
         archive = mock.Mock(exists=mock.Mock(return_value=False))

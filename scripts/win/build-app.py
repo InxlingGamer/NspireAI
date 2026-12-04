@@ -64,11 +64,14 @@ def script_imports():
     return sorted(n for n in names if not n.startswith(("bridge", "desktop")))
 
 
+VERSION_FORMAT = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?")
+
+
 def version_resource(version: str, sha: str) -> str:
-    major, minor = (int(x) for x in version.split("."))
+    major, minor, patch = (*(int(x) for x in version.split(".")), 0)[:3]
     return f"""
 VSVersionInfo(
-  ffi=FixedFileInfo(filevers=({major}, {minor}, 0, 0), prodvers=({major}, {minor}, 0, 0),
+  ffi=FixedFileInfo(filevers=({major}, {minor}, {patch}, 0), prodvers=({major}, {minor}, {patch}, 0),
     mask=0x3f, flags=0x0, OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('040904B0', [
@@ -348,8 +351,8 @@ def build_app(args):
     check_lock_versions(dev=args.dev)
 
     version = (ROOT / "VERSION").read_text(encoding="ascii").strip()
-    if not re.fullmatch(r"[0-9]+\.[0-9]+", version):
-        raise SystemExit(f"VERSION must be MAJOR.MINOR, not {version!r}")
+    if not VERSION_FORMAT.fullmatch(version):
+        raise SystemExit(f"VERSION must be MAJOR.MINOR or MAJOR.MINOR.PATCH, not {version!r}")
     sha = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain", "--untracked-files=normal"))
     zip_path = ROOT / "dist" / f"NspireAI-{version}.zip"
