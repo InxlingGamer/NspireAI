@@ -6,7 +6,7 @@ from .chatgpt_auth import ChatGPTError
 from .deadlines import run_with_timeout
 
 MAX_ANSWER_CHARS = 200_000
-MAX_ANSWER_SECONDS = 225
+MAX_ANSWER_SECONDS = 210
 MAX_ANSWER_WORKERS = 4
 CHAT_DELETED = "That chat was deleted; its answer was stopped."
 _ANSWER_SLOTS = threading.BoundedSemaphore(MAX_ANSWER_WORKERS)

@@ -1017,6 +1017,19 @@ class HTTPTransportTests(unittest.TestCase):
         module.Client.assert_called_once_with(timeout=module.Timeout.return_value, follow_redirects=False)
         return transport
 
+    def test_bad_read_timeout_setting_falls_back_instead_of_stopping_the_bridge(self):
+        from bridge.chatgpt_backend import DEFAULT_READ_TIMEOUT_SECONDS, READ_TIMEOUT_SETTING
+
+        for raw, expected in (("", DEFAULT_READ_TIMEOUT_SECONDS), ("240", 240.0),
+                              ("180s", DEFAULT_READ_TIMEOUT_SECONDS), ("nan", DEFAULT_READ_TIMEOUT_SECONDS),
+                              ("inf", DEFAULT_READ_TIMEOUT_SECONDS), ("-5", DEFAULT_READ_TIMEOUT_SECONDS)):
+            with self.subTest(raw=raw):
+                module = SimpleNamespace(Client=Mock(), Timeout=Mock())
+                with patch.dict(os.environ, {READ_TIMEOUT_SETTING: raw}), \
+                        patch.dict(sys.modules, {"httpx": module}):
+                    InferenceHTTP(timeout=17)
+                module.Timeout.assert_called_once_with(17, read=expected)
+
     def test_auth_bounds_urllib_success_and_error_reads(self):
         from bridge import chatgpt_auth
 

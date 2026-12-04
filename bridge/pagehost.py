@@ -718,11 +718,15 @@ class PageHost:
                 return False
             return session.created == created
 
+        def still_wanted() -> bool:
+            # Closing the page or deleting the chat stops further requests.
+            return current_page() and chat_exists()
+
         def web_permitted() -> bool:
             with self.lock:
-                return self.web_enabled and chat_exists()
+                return self.web_enabled and still_wanted()
 
-        budget.chat_exists = chat_exists
+        budget.chat_exists = still_wanted
 
         tags, text = parse_tags(payload.decode("utf-8", "replace"))
         text = text.strip()

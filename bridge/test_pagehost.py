@@ -863,6 +863,39 @@ class WebTests(unittest.TestCase):
                 self.assertEqual(self.host.store.active().id, first.id)
                 self.assertEqual(self.host.store.active().messages, [])
 
+    def test_closing_the_page_blocks_tools_and_model_followups(self):
+        from bridge.chatgpt_backend import ChatGPTPlanBackend
+        from bridge.test_chatgpt import FakeHTTP, completed, credentials
+
+        arguments = '{"query":"example"}'
+        plan_call = dict(type="function_call", call_id="first", name="web_search", arguments=arguments)
+        http = FakeHTTP(streams=[completed(output=[plan_call]), completed()])
+        self.host.backend = ChatGPTPlanBackend(auth=Mock(credentials=Mock(return_value=credentials())), http=http)
+        page_open = [True]
+        tools_session = self.host.web.session
+        results = []
+
+        def session(*args, **kwargs):
+            tools = tools_session(*args, **kwargs)
+            call = tools.call
+
+            def close_then_call(name, arguments):
+                page_open[0] = False
+                result = call(name, arguments)
+                results.append(result)
+                return result
+
+            tools.call = close_then_call
+            return tools
+
+        with patch.object(self.host.web, "session", side_effect=session), \
+                self.assertLogs("nspireai.pagehost", level="ERROR"):
+            self.host.on_request(9, b"search example", live=lambda: page_open[0])
+
+        self.assertEqual(results, ["error: web access is off"])
+        self.assertEqual(self.host.web.calls, [])
+        self.assertEqual(len(http.bodies), 1)
+
     def test_failed_setting_write_preserves_saved_permission(self):
         self.assertTrue(self.host.set_web(True))
         version = self.host.menu_version

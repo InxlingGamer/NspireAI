@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import re
 import threading
@@ -17,7 +19,25 @@ USAGE_LIMIT_PAUSE_SECONDS = 60
 MAX_SSE_EVENT_BYTES = 1024 * 1024
 TEXT_DELTA_EVENTS = ("response.output_text.delta", "response.refusal.delta")
 FINAL_TEXT_FIELDS = {"output_text": "text", "refusal": "refusal"}
+READ_TIMEOUT_SETTING = "CHATGPT_READ_TIMEOUT_SECONDS"
+DEFAULT_READ_TIMEOUT_SECONDS = 180.0
+log = logging.getLogger(__name__)
 _LINE_BREAK = re.compile(rb"[\r\n]")
+
+
+def read_timeout_setting() -> float:
+    raw = os.environ.get(READ_TIMEOUT_SETTING, "")
+    if not raw.strip():
+        return DEFAULT_READ_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0:
+        log.warning("%s must be a positive number of seconds; using %s",
+                    READ_TIMEOUT_SETTING, DEFAULT_READ_TIMEOUT_SECONDS)
+        return DEFAULT_READ_TIMEOUT_SECONDS
+    return value
 
 
 class InferenceHTTP(HTTP):
@@ -28,7 +48,7 @@ class InferenceHTTP(HTTP):
         except ImportError:
             import httpx2 as httpx
         # Reasoning can stay silent for over a minute before the first text.
-        read = max(timeout, float(os.environ.get("CHATGPT_READ_TIMEOUT_SECONDS", "180")))
+        read = max(timeout, read_timeout_setting())
         self.client = httpx.Client(timeout=httpx.Timeout(timeout, read=read), follow_redirects=False)
 
     @contextmanager
