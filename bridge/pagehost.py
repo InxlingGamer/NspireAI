@@ -25,6 +25,7 @@ from .bridge import SetupNeeded
 from .contextpacks import ContextPacks, context_instructions
 from .localfiles import read_web_settings
 from . import usage
+from .deadlines import run_with_timeout
 from .model_limits import AnswerBudget
 from .protocol import (
     OP_BLOCK,
@@ -51,6 +52,9 @@ SCREEN_CATEGORY_BASE = 10   # + 10 * category index + page
 SCREEN_SESSIONS = 200
 SCREEN_PACKS = 201
 SCREEN_USAGE = 202
+# Menu 6 reads the sign-in under the page host lock; a slow or stalled
+# credential folder (a network share) must not freeze the calculator.
+USAGE_READ_SECONDS = 2.0
 # The page keeps at most this many screens (src/page/page.c MAX_SCREENS) and
 # drops new ones when full, so the static menus leave room for these three.
 PAGE_MAX_SCREENS = 40
@@ -337,6 +341,7 @@ class PageHost:
             self.home / "commands.json")
         self.page: Optional[PageInfo] = None
         self.lock = threading.RLock()
+        self._usage_reads = threading.BoundedSemaphore(1)
         self._refresh_lock = threading.Lock()
         self._refresh_running = False
         self._refresh_pending = False
@@ -562,9 +567,11 @@ class PageHost:
         else:
             reason = None
             try:
-                result = state()
+                result = run_with_timeout(state, USAGE_READ_SECONDS, self._usage_reads, "usage-read")
             except usage.UsageUnavailable as exc:
                 result, reason = False, str(exc)
+            except TimeoutError:
+                result, reason = False, "The sign-in on the PC is slow to respond. Try again in a moment."
             except Exception as exc:  # a damaged credential file must not break the menu
                 log.warning("usage state failed (%s)", type(exc).__name__)
                 result = False

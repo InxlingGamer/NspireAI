@@ -186,6 +186,22 @@ class TrackerTests(unittest.TestCase):
         tracker.note_event({"rate_limits": {"primary": {"window_minutes": 300}}}, self.key, object())
         self.assertEqual(tracker.state()[0].windows, (UsageWindow(25.0, 300, NOW + 120),))
 
+    def test_unusable_absolute_reset_falls_back_to_the_countdown(self):
+        for bad in ("", "soon", NOW + 10 ** 9, True):
+            with self.subTest(bad=bad):
+                snapshot = usage.from_event({"rate_limits": {"primary": {
+                    "used_percent": 25, "reset_at": bad, "reset_after_seconds": 120}}}, NOW)
+                self.assertEqual(snapshot.windows, (UsageWindow(25.0, None, NOW + 120),))
+
+    def test_huge_integers_do_not_break_the_answer_stream(self):
+        from bridge.chatgpt_backend import sse_events
+        big = "9" * 5000
+        lines = ['data: {"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":' + big + '}}}', "",
+                 'data: {"type":"response.output_text.delta","delta":"ok","sequence_number":3}', ""]
+        events = list(sse_events(lines))
+        self.assertEqual(events[1]["sequence_number"], 3)
+        self.assertIsNone(usage.from_event(events[0], NOW))
+
     def test_negative_countdown_keeps_the_percentage(self):
         snapshot = usage.from_event({"rate_limits": {"primary": {"used_percent": 25,
                                                                  "reset_after_seconds": -1}}}, NOW)
@@ -296,10 +312,10 @@ class TextTests(unittest.TestCase):
         lines = usage.usage_lines(snapshot, NOW - 3600, NOW, UTC)
         self.assertIn("5-hour limit: reset at 7:59 am", lines)
         self.assertIn("(new numbers with ChatGPT's next report)", lines)
-        self.assertIn("Limit reached at 7:00 am", lines)
+        self.assertIn("Last limit hit: 7:00 am", lines)
         # An old limit hit that a newer report has replaced is left out.
         later = UsageSnapshot((UsageWindow(5.0, 300, None),), NOW)
-        self.assertNotIn("Limit reached", " ".join(usage.usage_lines(later, NOW - 2 * 86400, NOW, UTC)))
+        self.assertNotIn("Last limit hit", " ".join(usage.usage_lines(later, NOW - 2 * 86400, NOW, UTC)))
 
     def test_no_report_yet(self):
         lines = usage.usage_lines(None, None, NOW, UTC)
@@ -422,6 +438,10 @@ class BackendUsageTests(unittest.TestCase):
         self.assertEqual(self.backend.usage_state(), (None, None))
 
 
+import threading as _threading
+_RealThread = _threading.Thread
+
+
 class PageHostUsageTests(unittest.TestCase):
     def setUp(self):
         from unittest.mock import patch
@@ -434,7 +454,8 @@ class PageHostUsageTests(unittest.TestCase):
         self.host = PageHost(lambda *frame: self.sent.append(frame), self.backend, home=Path(self.folder.name))
         self.host.web = None
         thread = patch("bridge.pagehost.threading.Thread",
-                       side_effect=lambda target, **kw: unittest.mock.Mock(start=target))
+                       side_effect=lambda target, **kw: unittest.mock.Mock(
+                           start=target, is_alive=unittest.mock.Mock(return_value=False)))
         thread.start()
         self.addCleanup(thread.stop)
 
@@ -477,6 +498,24 @@ class PageHostUsageTests(unittest.TestCase):
         self.backend.usage_state = lambda: (None, None)
         self.assertIn("No usage report yet", self.host.usage_text(NOW))
         self.assertTrue(self.host.usage_text(NOW).endswith("**0** back · **esc** close"))
+
+    def test_slow_sign_in_read_does_not_hold_the_menu(self):
+        import threading
+        from unittest.mock import patch
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def stalled():
+            release.wait(10)
+            return (None, None)
+        self.backend.usage_state = stalled
+        with patch("bridge.pagehost.USAGE_READ_SECONDS", 0.2), \
+                patch("bridge.deadlines.threading.Thread", _RealThread):
+            text = self.host.usage_text(NOW)
+            self.assertIn("slow to respond", text)
+            # The stuck read still holds the only slot, so a second open returns at once.
+            self.assertIn("slow to respond", self.host.usage_text(NOW))
+        release.set()
 
     def test_unavailable_reason_is_shown(self):
         from bridge.usage import UsageUnavailable

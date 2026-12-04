@@ -128,11 +128,12 @@ def _event_parts(event, now: float) -> dict:
         item = limits.get(slot)
         if not isinstance(item, Mapping):
             continue
-        resets = item.get("reset_at", item.get("resets_at"))
-        if resets is None:
+        fields = _fields(item.get("used_percent"), item.get("window_minutes"),
+                         item.get("reset_at", item.get("resets_at")), now)
+        if "resets_at" not in fields:   # missing or unusable: try the countdown
             after = _number(item.get("reset_after_seconds"))
-            resets = now + after if after is not None and after >= 0 else None
-        fields = _fields(item.get("used_percent"), item.get("window_minutes"), resets, now)
+            if after is not None and 0 <= after <= MAX_RESET_DISTANCE_SECONDS:
+                fields["resets_at"] = now + after
         if fields:
             parts[slot] = fields
     return parts
@@ -376,7 +377,7 @@ def usage_lines(snapshot: Optional[UsageSnapshot], limit_at: Optional[float], no
         lines.append(f"Updated {when(snapshot.observed_at, now, tz)}")
     if limit_at is not None and (snapshot is None or limit_at >= snapshot.observed_at
                                  or now - limit_at < 24 * 3600):
-        lines.append(f"Limit reached at {when(limit_at, now, tz)}")
+        lines.append(f"Last limit hit: {when(limit_at, now, tz)}")
     lines.append(f"Manage usage: {MANAGE_USAGE_URL}")
     return lines
 

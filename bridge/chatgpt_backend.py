@@ -79,6 +79,12 @@ class InferenceHTTP(HTTP):
             raise ChatGPTError("ChatGPT stream interrupted; try again later.") from None
 
 
+def _event_int(text):
+    """Python refuses to decode integers over 4300 digits, which would fail the
+    whole stream; a long one becomes a float (or inf) that validators reject."""
+    return int(text) if len(text) <= 64 else float(text)
+
+
 def sse_lines(chunks):
     """Split raw chunks without buffering an unlimited unterminated line."""
     pending = bytearray()
@@ -122,7 +128,7 @@ def sse_events(lines):
                 data = []
                 if raw != "[DONE]":
                     try:
-                        event = json.loads(raw)
+                        event = json.loads(raw, parse_int=_event_int)
                         if not isinstance(event, dict):
                             raise ValueError("expected an event object")
                         yield event
