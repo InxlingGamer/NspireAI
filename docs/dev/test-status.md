@@ -4487,3 +4487,21 @@ cannot convert QQuickCloseEvent; now QML `onClosing` -> `app.windowClosed()`),
 so the stopped-bridge close did not quit and the tray hint was not saved; the
 web switch is now re-read on every poll; `setEnv` no longer writes an unchanged
 value (an empty `env` file had appeared at 20:46:09, cause not pinned down).
+
+## 2026-12-04: idle soak on 6.4.0.74 freezes the handheld after 73 minutes
+
+Page open and idle from 23:00:54 (build 0354e5a, idle keepalive 2 s), bridge
+status watched every 2 s with no traffic of its own. The page answered every
+keepalive until 00:13:49 (last PONG `b=142893 s=8 u=8`, no stall). Then the
+host's reads failed (ret 0, then -257), writes failed with -2, connecting to
+service 0x5001 failed with -268, and about 90 s later the calculator left USB.
+
+The handheld was frozen on the page. Hang crumb `08/010100`: the page loop was
+inside `TCC_Task_Sleep(3)` (UI step 8; step 41 never reached), the callback was
+inside `TI_NN_Read` (callback step 1), and the last frame received was a PING.
+Both tasks were parked in OS calls and never woke, so the page code was not
+looping; the OS stopped scheduling them.
+
+The October soak (4 Hz keepalive) died at 2 h 06. This one had 8 times fewer
+idle packets and died sooner, so the packet count is unlikely to be the cause.
+Reset needed (reset button, then the Ndless installer again).
