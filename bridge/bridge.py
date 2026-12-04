@@ -69,6 +69,8 @@ class EchoBackend:
 
 
 class OpenAIBackend:
+    supports_chat_binding = True
+
     def __init__(self, model: str, api_key: Optional[str] = None, base_url: Optional[str] = None, timeout: float = 45.0):
         try:
             from openai import OpenAI
@@ -102,9 +104,9 @@ class OpenAIBackend:
         return answer
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None) -> str:
+                 progress=None, *, chat_exists=None) -> str:
         """Complete the page host's prepared messages without changing legacy history."""
-        budget = AnswerBudget()
+        budget = AnswerBudget(chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._response, messages, budget)
 
     def _response(self, messages, budget):
@@ -116,6 +118,7 @@ class OpenAIBackend:
         chunks = []
         incomplete = True
         try:
+            budget.check_request()
             with self.client.responses.with_streaming_response.create(
                     model=self.model, input=messages, store=False, stream=True) as response:
                 for event in sse_events(sse_lines(response.iter_bytes())):
@@ -181,6 +184,7 @@ class ChatCompletionsBackend:
 
     supports_effort = True
     supports_tools = True
+    supports_chat_binding = True
 
     def __init__(self, model: str, api_key: Optional[str], base_url: Optional[str], timeout: float = 45.0):
         try:
@@ -213,14 +217,14 @@ class ChatCompletionsBackend:
         return {}
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None) -> str:
+                 progress=None, *, chat_exists=None) -> str:
         """Stateless completion: the caller (page host) owns the history.
 
         `tools` is a session of bridge/webtools.py: the model may search the
         web and read pages before it answers; `progress(note)` is told what
         it looks up.
         """
-        budget = AnswerBudget(self.clock)
+        budget = AnswerBudget(self.clock, chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
 
     def _complete(self, messages, effort, tools, progress, budget):
@@ -230,6 +234,7 @@ class ChatCompletionsBackend:
             **self._effort_kwargs(effort),
         )
         if tools is None:
+            budget.check_request()
             response = self.client.chat.completions.create(messages=messages, **options)
             return budget.add(response.choices[0].message.content or "").strip()
 
@@ -238,7 +243,7 @@ class ChatCompletionsBackend:
         specs = tool_specs()
         conversation = list(messages)
         for round_number in range(MAX_TOOL_ROUNDS + 1):
-            budget.check()
+            budget.check_request()
             last = round_number == MAX_TOOL_ROUNDS
             response = self.client.chat.completions.create(
                 messages=conversation, tools=specs,
@@ -356,6 +361,8 @@ class SetupNeededBackend:
     then the calculator is told what is missing (SetupNeeded), instead of
     waiting for a bridge that never started."""
 
+    supports_chat_binding = True
+
     def __init__(self, message: str, key: str = "", build=None):
         self.message = message
         self.key = key
@@ -381,13 +388,16 @@ class SetupNeededBackend:
         return real.answer(prompt) if real is not None else self.message
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None) -> str:
+                 progress=None, *, chat_exists=None) -> str:
         real = self._ready()
         if real is None:
             raise SetupNeeded(self.message)
+        options = dict(effort=effort)
         if tools is not None:
-            return real.complete(messages, effort=effort, tools=tools, progress=progress)
-        return real.complete(messages, effort=effort)
+            options.update(tools=tools, progress=progress)
+        if getattr(real, "supports_chat_binding", False) is True:
+            options["chat_exists"] = chat_exists
+        return real.complete(messages, **options)
 
     def reset(self) -> None:
         if self.real is not None:

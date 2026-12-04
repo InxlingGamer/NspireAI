@@ -70,6 +70,7 @@ NDLESS_FOLDER = "ndless"
 NDLESS_RESOURCES = "ndless_resources.tns"
 LAST_CALCULATOR_CHECK_SETTING = "last_calculator_check"
 PENDING_COPIES_SETTING = "pending_calculator_copies"
+DIFFERENT_PAGES_SETTING = "different_calculator_pages"
 INSTALL_JOURNAL = "--retry:"
 COPY_INTERRUPTED = "A copy was interrupted; use Install on calculator again."
 NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
@@ -282,7 +283,6 @@ class AppCore:
         self.remote = remote
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
-        self._different_pages: set[str] = set()  # devices whose page the helper found different
 
     # ----- paths ---------------------------------------------------------
 
@@ -383,7 +383,7 @@ class AppCore:
             raise UserError("The calculator check returned no result. Try again.") from None
         return record
 
-    def _save_calculator_check(self, record: dict) -> dict:
+    def _save_calculator_check(self, record: dict, *, installed_page_hash=None) -> dict:
         result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
         result.update({field: record[field] if type(record.get(field)) is bool else None
                        for field in ("ndlessFolder", "page")})
@@ -401,9 +401,32 @@ class AppCore:
         self.home.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as stream:
             stream.write("CHECK " + json.dumps({"ndless": flags, "page": result["page"]}) + "\n")
-        if result["page"] is True and result["pageSha256"] is None and result["id"] in self._different_pages:
-            result["pageDiffers"] = True
-        self.set_app_setting(LAST_CALCULATOR_CHECK_SETTING, result)
+        with self._settings_lock:
+            settings = self.app_settings()
+            different = settings.get(DIFFERENT_PAGES_SETTING)
+            if not isinstance(different, dict):
+                different = {}
+            previous = settings.get(LAST_CALCULATOR_CHECK_SETTING)
+            if isinstance(previous, dict) and previous.get("pageDiffers") is True:
+                prior_device = previous.get("id")
+                if isinstance(prior_device, str):
+                    different.setdefault(prior_device, previous.get("pageSize"))
+            device, size = result["id"], result["pageSize"]
+            if device in different:
+                changed_size = type(different[device]) is int and size is not None and size != different[device]
+                verified = installed_page_hash is not None and result["pageSha256"] == installed_page_hash
+                if result["page"] is False or changed_size or verified:
+                    del different[device]
+                else:
+                    if different[device] is None:
+                        different[device] = size
+                    result["pageDiffers"] = True
+            if different:
+                settings[DIFFERENT_PAGES_SETTING] = different
+            else:
+                settings.pop(DIFFERENT_PAGES_SETTING, None)
+            settings[LAST_CALCULATOR_CHECK_SETTING] = result
+            self._write_app_settings(settings)
         return self._check_with_pending_copies(result)
 
     def last_calculator_check(self) -> dict:
@@ -462,7 +485,7 @@ class AppCore:
             return False
         if pending_hash is not None:
             return pending_hash != page_hash
-        if check.get("id") in self._different_pages or check.get("pageDiffers") is True:
+        if check.get("pageDiffers") is True:
             return True
         if check.get("pageSha256") is not None:
             return check["pageSha256"] != page_hash
@@ -474,6 +497,9 @@ class AppCore:
 
     def confirm_page_replacement(self, check: dict) -> bool:
         page = calculator_files()[0]
+        saved = self.last_calculator_check()
+        if saved.get("id") == check.get("id") and saved.get("pageDiffers") is True:
+            check = saved
         pending_hash = self._pending_copies(check.get("id")).get(PAGE_NAME)
         return self._page_replacement_needed(check, page, bundled_page_hash(page), pending_hash)
 
@@ -510,7 +536,6 @@ class AppCore:
             except UserError as exc:
                 if str(exc) != RECHECK_PAGE or replacement_needed:
                     raise
-                self._different_pages.add(device)
                 with self._settings_lock:
                     settings = self.app_settings()
                     saved = settings.get(LAST_CALCULATOR_CHECK_SETTING)
@@ -524,11 +549,10 @@ class AppCore:
                 raise UserError("The files were copied, but the final check failed. Run Check calculator.") from None
             if record.get("id") != check["id"]:
                 raise UserError(DIFFERENT_CALCULATOR)
-            result = self._save_calculator_check(record)
+            result = self._save_calculator_check(record, installed_page_hash=page_hash)
             if (result["page"] is not True or result["pageSha256"] != page_hash
                     or ndless_present(result, files) is not True):
                 raise UserError("Could not confirm all the files after the copy. Run Check calculator.")
-            self._different_pages.discard(device)
             return result
 
     # ----- the launcher we started (kept across app restarts) ---------------
@@ -693,6 +717,7 @@ class AppCore:
 
     def chat_status(self) -> ChatStatus:
         """Same fields as "chatgpt.py status" (read in-process; no tokens leave it)."""
+        store = None
         try:
             from bridge.chatgpt_auth import CredentialStore, DIRECT_SCOPE
             store = CredentialStore(self.home / "chatgpt")
@@ -702,7 +727,8 @@ class AppCore:
                               DIRECT_SCOPE in record.get("scopes", []),
                               can_forget_account=bool(record.get("client_id") or record.get("subject")))
         except Exception as exc:  # never let a damaged token file break the window
-            return ChatStatus(error=f"{type(exc).__name__}: {exc}")
+            return ChatStatus(error=f"{type(exc).__name__}: {exc}",
+                              can_forget_account=store is not None and store.has_saved_account())
 
     def models(self) -> list[tuple[str, str]]:
         from bridge.chatgpt_auth import ChatGPTAuth

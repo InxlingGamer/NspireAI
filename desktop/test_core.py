@@ -586,7 +586,12 @@ class CalculatorSetupTests(Base):
         step = core.setup_steps(ti_found=True, student_running=False, connected=True,
                                 check=saved, signed_in=True, api_key_saved=False)[3]
         self.assertEqual((step["state"], step["help"]), ("to do", core.OLDER_PAGE_HELP))
-        self.assertTrue(self.core.confirm_page_replacement(self.save_check()))
+        remote = mock.Mock(return_value="CHECK " + json.dumps(self.record()))
+        self.core = AppCore(self.home, control=self.control, winapi=self.win, remote=remote)
+        checked = self.core.check_calculator()
+        self.assertTrue(checked["pageDiffers"])
+        self.assertTrue(self.core.last_calculator_check()["pageDiffers"])
+        self.assertTrue(self.core.confirm_page_replacement(checked))
         with self.assertRaisesRegex(UserError, core.RECHECK_PAGE):
             self.core.install_calculator(mock.Mock())
         before = "CHECK " + json.dumps(self.record())
@@ -595,6 +600,26 @@ class CalculatorSetupTests(Base):
         self.core.install_calculator(mock.Mock(), replace_page=True)
         self.assertEqual(self.core.remote.call_args.args[0][4], "true")
         self.assertFalse(self.core.confirm_page_replacement(self.save_check()))
+
+    def test_listing_a_missing_or_resized_page_clears_a_saved_refusal(self):
+        self.stage_calculator_files()
+        for change in (self.record(page=False), self.record(pageSize=self.PAGE_SIZE + 1)):
+            with self.subTest(change=change):
+                check = self.save_check()
+                self.core.set_app_setting(core.LAST_CALCULATOR_CHECK_SETTING, dict(check, pageDiffers=True))
+                remote = mock.Mock(side_effect=["CHECK " + json.dumps(record) for record in (
+                    self.record(id="serial:other"), self.record(), change, self.record(),
+                )])
+                restarted = AppCore(self.home, control=self.control, winapi=self.win, remote=remote)
+                self.assertNotIn("pageDiffers", restarted.check_calculator())
+                restarted = AppCore(self.home, control=self.control, winapi=self.win, remote=remote)
+                self.assertTrue(restarted.check_calculator()["pageDiffers"])
+                self.assertNotIn("pageDiffers", restarted.check_calculator())
+                same_size = restarted.check_calculator()
+                self.assertNotIn("pageDiffers", same_size)
+                steps = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                         check=same_size, signed_in=True, api_key_saved=False)
+                self.assertEqual(steps[3]["state"], "done")
 
     def test_install_requires_the_final_page_hash_to_match_the_bundle(self):
         self.stage_calculator_files()
@@ -790,6 +815,51 @@ class AccountControllerTests(Base):
             self.assertTrue(self.controller.state["canForgetAccount"])
             self.controller.signOut()
             self.assertFalse(self.controller.state["canForgetAccount"])
+
+    def test_unreadable_account_can_be_forgotten_without_network_or_losing_api_key(self):
+        from bridge.chatgpt_auth import AuthAttempt, ChatGPTAuth, ChatGPTError, CredentialStore
+
+        with mock.patch.object(CredentialStore, "_secure_folder"), \
+                mock.patch("bridge.chatgpt_auth.dpapi", side_effect=ApiKeyTests.fake_dpapi) as dpapi:
+            store = CredentialStore(self.home / "chatgpt")
+            store.save_api_key(ApiKeyTests.KEY)
+            http = mock.Mock()
+            auth = ChatGPTAuth(store=store, http=http)
+
+            def signout(command, **kwargs):
+                self.assertEqual(command[-1], "signout")
+                self.assertTrue(auth.signout())
+                return mock.Mock(stdout="Signed out.\n", stderr="")
+
+            for damage in ("dpapi", "pointer", "record"):
+                with self.subTest(damage=damage):
+                    with store.locked():
+                        store.save({"client_id": "oaiapp_test", "subject": "old-account"})
+                        record_path = store.home / (store._active_name() + ".dat")
+                    active_path = store.home / "active"
+                    if damage == "pointer":
+                        active_path.write_bytes(b"invalid pointer")
+                    elif damage == "record":
+                        record_path.write_bytes(b"invalid record")
+                    else:
+                        dpapi.side_effect = ChatGPTError("Cannot unlock ChatGPT credentials for this Windows user.")
+
+                    with mock.patch("desktop.ui.subprocess.run", side_effect=signout):
+                        self.controller.refresh_chat()
+                        self.assertFalse(self.controller.state["signedIn"])
+                        self.assertTrue(self.controller.state["canForgetAccount"])
+                        self.assertTrue(self.controller.state["chatError"])
+                        self.controller.signOut()
+
+                    self.assertFalse(self.controller.state["canForgetAccount"])
+                    self.assertFalse(self.controller.state["chatError"])
+                    self.assertFalse(active_path.exists())
+                    self.assertFalse(record_path.exists())
+                    self.assertEqual(http.mock_calls, [])
+                    dpapi.side_effect = ApiKeyTests.fake_dpapi
+                    self.assertEqual(store.load_api_key(), ApiKeyTests.KEY)
+                    attempt = AuthAttempt(store.load(), store.host_id(), "http://127.0.0.1:1455/auth/callback")
+                    self.assertIn("client_id=dynamic_agent_client&", attempt.url())
 
     def test_api_mode_hides_plan_notice_and_marks_running_bridge_for_restart(self):
         self.controller._set(bridge="running", backend="chatgpt", planNoticePending=True)

@@ -502,6 +502,41 @@ class ProviderChainTests(QuietTestCase):
                         self.assertEqual(webtools._search_ddgs_isolated("words", 4, 2.5), [])
                 child.stdout.read.assert_called_once_with(len(reply) + 1)
 
+    def test_ddgs_opt_out_between_launch_and_write_keeps_query_private(self):
+        child = mock.MagicMock()
+        child.poll.return_value = None
+        permitted = True
+
+        def launch(*args, **kwargs):
+            nonlocal permitted
+            permitted = False
+            return child
+
+        with mock.patch.object(webtools.subprocess, "Popen", side_effect=launch):
+            with self.assertRaisesRegex(WebError, "web access is off"):
+                webtools._search_ddgs_isolated("private question", 4, 2.5, permitted=lambda: permitted)
+        child.stdin.__enter__.return_value.write.assert_not_called()
+        child.stdin.write.assert_not_called()
+        child.stdout.read.assert_not_called()
+        child.kill.assert_called_once_with()
+
+    def test_ddgs_opt_out_while_worker_exits_after_stdout(self):
+        exiting, killed = threading.Event(), threading.Event()
+        child = mock.MagicMock()
+        child.stdout.read.return_value = b'{"results":[]}'
+        child.poll.return_value = None
+        child.kill.side_effect = killed.set
+
+        def wait(timeout):
+            exiting.set()
+            return 1 if killed.wait(timeout) else 0
+
+        child.wait.side_effect = wait
+        with mock.patch.object(webtools.subprocess, "Popen", return_value=child):
+            with self.assertRaisesRegex(WebError, "web access is off"):
+                webtools._search_ddgs_isolated("question", 4, 2.5, permitted=lambda: not exiting.is_set())
+        child.kill.assert_called_once_with()
+
     def test_shutdown_kills_a_blocked_ddgs_worker_without_waiting(self):
         entered, release = threading.Event(), threading.Event()
         child = mock.MagicMock(returncode=1)

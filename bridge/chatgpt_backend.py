@@ -117,6 +117,7 @@ NO_RETRY = {"subscription_sharing_user_not_eligible", "subscription_sharing_usag
 class ChatGPTPlanBackend:
     supports_tools = True
     supports_effort = True
+    supports_chat_binding = True
 
     def __init__(self, timeout=45, auth=None, http=None, sleep=time.sleep, on_delta=None,
                  clock=time.monotonic, wall_clock=time.time):
@@ -180,11 +181,13 @@ class ChatGPTPlanBackend:
             return "ChatGPT response failed; check the PC log."
         return "ChatGPT request failed (HTTP " + str(status) + "); check the PC log."
 
-    def _get_models(self, record):
+    def _get_models(self, record, budget=None):
         self._check_usage_limit()
         account = (record["client_id"], record["subject"])
         refreshed = False
         for retry in range(3):
+            if budget is not None:
+                budget.check_request()
             response = self.http.get(RESOURCE + "/models",
                                     headers={"Authorization": "Bearer " + record["access_token"]})
             if response.status_code == 200:
@@ -196,12 +199,16 @@ class ChatGPTPlanBackend:
             if error.get("code") in NO_RETRY:
                 break
             if response.status_code == 401 and not refreshed:
+                if budget is not None:
+                    budget.check_request()
                 record = self.auth.credentials(force=True, rejected_token=record["access_token"],
                                                expected_account=account)
                 refreshed = True
                 continue
             if response.status_code == 503 and retry < 2:
                 self.sleep((2, 5)[retry])
+                if budget is not None:
+                    budget.check_request()
                 record = self.auth.credentials(expected_account=account)
                 continue
             break
@@ -211,17 +218,18 @@ class ChatGPTPlanBackend:
         self._check_usage_limit()
         return self._list_models(self._credentials())
 
-    def _list_models(self, record):
+    def _list_models(self, record, budget=None):
         if self._models is None:
-            self._models = self._get_models(record)
+            self._models = self._get_models(record, budget)
         return list(self._models)
 
     def _request(self, body, budget, account):
         self._check_usage_limit()
         refreshed, retries, dropped = False, 0, False
         while True:
-            budget.check()
+            budget.check_request()
             record = self.auth.credentials(expected_account=account)
+            budget.check_request()
             with self.http.stream(body, record["access_token"]) as (response, events):
                 status = response.status_code
                 if status != 200:
@@ -278,6 +286,7 @@ class ChatGPTPlanBackend:
                 dropped = True
                 continue
             if status == 401 and not refreshed:
+                budget.check_request()
                 self.auth.credentials(force=True, rejected_token=record["access_token"], expected_account=account)
                 refreshed = True
                 continue
@@ -287,15 +296,16 @@ class ChatGPTPlanBackend:
                 continue
             raise ChatGPTError(self._message(status, error))
 
-    def complete(self, messages, effort=None, tools=None, progress=None):
-        budget = AnswerBudget(self.clock)
+    def complete(self, messages, effort=None, tools=None, progress=None, *, chat_exists=None):
+        budget = AnswerBudget(self.clock, chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
 
     def _complete(self, messages, effort, tools, progress, budget):
         self._check_usage_limit()
+        budget.check_request()
         record = self._credentials()
         account = (record["client_id"], record["subject"])
-        models = self._list_models(record)
+        models = self._list_models(record, budget)
         budget.check()
         if not models:
             raise ChatGPTError("No ChatGPT plan models are available for this account.")

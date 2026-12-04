@@ -26,8 +26,11 @@ commands.json
 *.tmp
 bridge.token
 bridge.port
+bridge.lock
 settings.json
 app.json
+app-bridge.json
+.cancel-start-*
 words-user.json
 bridge.log.old
 __pycache__/

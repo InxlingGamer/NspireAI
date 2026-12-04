@@ -221,6 +221,7 @@ def dpapi(data: bytes, decrypt=False) -> bytes:
 
 API_KEY_FILE = "openai-key.dat"
 API_KEY_FORMAT = re.compile(r"sk-[A-Za-z0-9_-]{16,509}")
+ACCOUNT_NAME_FORMAT = re.compile(r"[0-9a-f]{64}")
 
 
 class CredentialStore:
@@ -333,19 +334,23 @@ class CredentialStore:
 
     def _active_name(self):
         name = read_bytes(self.home / "active", MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
-        if not re.fullmatch(r"[0-9a-f]{64}", name):
+        if not ACCOUNT_NAME_FORMAT.fullmatch(name):
             raise ValueError()
         return name
 
+    def has_saved_account(self):
+        return (self.home / "active").exists()
+
     def load(self):
         try:
-            name = self._active_name()
+            try:
+                name = self._active_name()
+            except FileNotFoundError:
+                return {}
             raw = read_bytes(self.home / (name + ".dat"), MAX_CREDENTIAL_BLOB_BYTES)
             record = json.loads(dpapi(raw, decrypt=True) if os.name == "nt" else raw)
             self._validate_record(record)
             return record
-        except FileNotFoundError:
-            return {}
         except (ValueError, OSError, OverflowError, RecursionError):
             raise ChatGPTError("Cannot read ChatGPT credentials; check the PC configuration.") from None
 
@@ -379,13 +384,24 @@ class CredentialStore:
             record.pop(key, None)
         self.save(record)
 
-    def forget(self):
+    def forget(self, *, unreadable=False):
         try:
-            name = self._active_name()
-            (self.home / (name + ".dat")).unlink(missing_ok=True)
+            try:
+                name = self._active_name()
+            except FileNotFoundError:
+                return
+            except (OSError, ValueError):
+                if not unreadable:
+                    raise
+                # The pointer is damaged. Remove account records by their names.
+                for path in self.home.glob("*.dat"):
+                    if ACCOUNT_NAME_FORMAT.fullmatch(path.stem):
+                        path.unlink(missing_ok=True)
+            else:
+                (self.home / (name + ".dat")).unlink(missing_ok=True)
+            if unreadable:
+                (self.home / "host-id").unlink(missing_ok=True)
             (self.home / "active").unlink(missing_ok=True)
-        except FileNotFoundError:
-            pass
         except (OSError, ValueError):
             raise ChatGPTError("Could not remove the ChatGPT account from this PC.") from None
 
@@ -565,7 +581,11 @@ class ChatGPTAuth:
 
     def signout(self):
         with self.store.locked():
-            record = self.store.load()
+            try:
+                record = self.store.load()
+            except ChatGPTError:
+                self.store.forget(unreadable=True)
+                return True
             confirmed = not record.get("refresh_token")
             try:
                 if record.get("refresh_token"):

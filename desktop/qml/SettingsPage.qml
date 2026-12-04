@@ -44,6 +44,7 @@ ScrollView {
             glyph: Theme.iconAccount
             title: s.signedIn && s.planUsage ? "Using ChatGPT plan" : "Use your ChatGPT plan"
             description: s.signedIn ? (s.planUsage ? s.email : "ChatGPT plan use isn't enabled")
+                                    : s.canForgetAccount && s.chatError ? "The saved account could not be read. Forget it to sign in again."
                                     : s.canForgetAccount ? "Sign in again or forget the saved account."
                                     : "Use your ChatGPT plan to answer questions from the calculator."
             Button {

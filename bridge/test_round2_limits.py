@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 from pathlib import Path
+import re
 import runpy
 import sys
 import threading
@@ -22,6 +23,8 @@ from bridge.navnet_bridge import BoundedControlHandlers, NavNetBridge, page_diag
 from bridge.test_bridge import FakeCall, FakeMessage, FakeTools, chat_backend
 from bridge.test_chatgpt import FakeHTTP, completed, credentials
 from bridge.test_navnet_bridge import make_bridge
+
+ANSWER_DELIVERY_MARGIN_SECONDS = 10
 
 
 class RendererLimitsTests(unittest.TestCase):
@@ -59,6 +62,14 @@ class RendererLimitsTests(unittest.TestCase):
 
 
 class ModelLimitsTests(unittest.TestCase):
+    def test_answer_deadline_leaves_time_for_rendering_and_transfer(self):
+        page_source = Path(__file__).resolve().parents[1] / "src" / "page" / "page.c"
+        timeout = re.search(r"(?m)^#define\s+ANSWER_TIMEOUT_SECONDS\s+(\d+)\b",
+                            page_source.read_text(encoding="utf-8"))
+        self.assertIsNotNone(timeout)
+        self.assertLess(model_limits.MAX_ANSWER_SECONDS + ANSWER_DELIVERY_MARGIN_SECONDS,
+                        int(timeout.group(1)))
+
     def test_sse_limits_unterminated_lines_and_multiline_events(self):
         with patch("bridge.chatgpt_backend.MAX_SSE_EVENT_BYTES", 15):
             for events in (sse_events(sse_lines([b"data: ", b"x" * 12])),

@@ -392,10 +392,6 @@ class PageHost:
             self.menu_version = self._menu_version()
             return True
 
-    def _web_permitted(self) -> bool:
-        with self.lock:
-            return self.web_enabled
-
     def _conversation(self) -> int:
         return self.page.conversation_id if self.page else 0
 
@@ -712,6 +708,17 @@ class PageHost:
             active = self.store.active()
             return active.id == session_id and active.created == created and current_page()
 
+        def chat_exists() -> bool:
+            try:
+                session = self.store.get(session_id)
+            except KeyError:
+                return False
+            return session.created == created
+
+        def web_permitted() -> bool:
+            with self.lock:
+                return self.web_enabled and chat_exists()
+
         tags, text = parse_tags(payload.decode("utf-8", "replace"))
         text = text.strip()
         effort = tags.get("think")
@@ -726,11 +733,7 @@ class PageHost:
         with self.lock:
             if not current_page():
                 return
-            try:
-                session = self.store.get(session_id)
-            except KeyError:
-                session = None
-            if session is None or session.created != created:
+            if not chat_exists():
                 if current_page():
                     self._send(OP_RESPONSE, b"", request_id)
                 return
@@ -752,7 +755,7 @@ class PageHost:
             if chat_too_long():
                 return
             messages = self._context(session_id, command, text, visible)
-            tools = self.web.session(text, permitted=self._web_permitted) if self.web_enabled else None
+            tools = self.web.session(text, permitted=web_permitted) if self.web_enabled else None
         notes = itertools.count()
 
         def progress(note: str) -> None:
@@ -766,7 +769,7 @@ class PageHost:
         try:
             if not current_page():
                 return
-            answer = self._complete(messages, effort, tools, progress)
+            answer = self._complete(messages, effort, tools, progress, chat_exists=chat_exists)
         except SetupNeeded as exc:
             # Shown in full, but not part of the conversation.
             with self.lock:
@@ -787,11 +790,7 @@ class PageHost:
         with self.lock:
             if not current_page():
                 return
-            try:
-                current = self.store.get(session.id)
-            except KeyError:
-                current = None
-            if current is None or current.created != created:
+            if not chat_exists():
                 # Deleted while the model was thinking; the same number may
                 # already belong to a new chat, which must not get the answer.
                 self.send_info("That chat was deleted; its answer was dropped.", live=current_page)
@@ -851,13 +850,16 @@ class PageHost:
         return instructions + messages
 
     def _complete(self, messages: list[dict], effort: Optional[str], tools=None,
-                  progress: Optional[Callable[[str], None]] = None) -> str:
+                  progress: Optional[Callable[[str], None]] = None, *, chat_exists=None) -> str:
         complete = getattr(self.backend, "complete", None)
         if not callable(complete):
             return self.backend.answer(messages[-1]["content"])
+        options = dict(effort=effort)
         if tools is not None:
-            return complete(messages, effort=effort, tools=tools, progress=progress)
-        return complete(messages, effort=effort)
+            options.update(tools=tools, progress=progress)
+        if getattr(self.backend, "supports_chat_binding", False) is True:
+            options["chat_exists"] = chat_exists
+        return complete(messages, **options)
 
     # ----- word suggestions ----------------------------------------------
 

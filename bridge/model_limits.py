@@ -6,20 +6,27 @@ from .chatgpt_auth import ChatGPTError
 from .deadlines import run_with_timeout
 
 MAX_ANSWER_CHARS = 200_000
-MAX_ANSWER_SECONDS = 10 * 60
+MAX_ANSWER_SECONDS = 225
 MAX_ANSWER_WORKERS = 4
+CHAT_DELETED = "That chat was deleted; its answer was stopped."
 _ANSWER_SLOTS = threading.BoundedSemaphore(MAX_ANSWER_WORKERS)
 
 
 class AnswerBudget:
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, *, chat_exists=None):
         self.clock = clock
+        self.chat_exists = chat_exists
         self.deadline = clock() + MAX_ANSWER_SECONDS
         self.chars = 0
 
     def check(self):
         if self.clock() >= self.deadline:
             raise ChatGPTError("ChatGPT answer timed out")
+
+    def check_request(self):
+        self.check()
+        if self.chat_exists is not None and not self.chat_exists():
+            raise ChatGPTError(CHAT_DELETED)
 
     def add(self, text):
         self.check()

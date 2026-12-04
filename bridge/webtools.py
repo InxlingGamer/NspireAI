@@ -1226,23 +1226,27 @@ def _search_ddgs_isolated(query: str, max_results: int, timeout: float, *,
                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         _ddgs_children.add(child)
 
+    deadline = time.monotonic() + timeout
+
     def exchange():
         with child.stdin:
-            child.stdin.write(json.dumps([query, max_results, timeout]).encode("ascii"))
-        return child.stdout.read(MAX_DDGS_OUTPUT_BYTES + 1)
+            request = json.dumps([query, max_results, timeout]).encode("ascii")
+            _require_permission(permitted)
+            child.stdin.write(request)
+        output = child.stdout.read(MAX_DDGS_OUTPUT_BYTES + 1)
+        if len(output) > MAX_DDGS_OUTPUT_BYTES or child.wait(timeout=remaining(deadline)):
+            raise WebError("the ddgs worker failed")
+        return output
 
     try:
         with child:
             try:
-                deadline = time.monotonic() + timeout
                 stop = None if permitted is None else (lambda: not permitted())
                 try:
                     output = run_with_timeout(exchange, timeout, _DDGS_PIPE_SLOTS, "ddgs-pipe", stop=stop)
                 except InterruptedError:
-                    child.kill()
                     raise _WebDisabled(WEB_OFF) from None
-                if len(output) > MAX_DDGS_OUTPUT_BYTES or child.wait(timeout=remaining(deadline)):
-                    raise WebError("the ddgs worker failed")
+                _require_permission(permitted)
             finally:
                 if child.poll() is None:
                     child.kill()

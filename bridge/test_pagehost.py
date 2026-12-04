@@ -283,7 +283,7 @@ class PageHostTests(unittest.TestCase):
         bridge.executor = PageDispatchTests.Inline()
         bridge.ui_executor = PageDispatchTests.Inline()
 
-        def cancel(*_args):
+        def cancel(*_args, **_kwargs):
             self.sent.clear()
             bridge.handle(OP_CANCEL, 41, 7, b"")
             return "Canceled answer"
@@ -774,6 +774,52 @@ class WebTests(unittest.TestCase):
         self.host.on_request(9, b"question")
         self.assertEqual(self.host.web.calls, ["first"])
         self.assertEqual(self.host.store.active().messages[-1]["content"], "done")
+
+    def test_deleting_bound_chat_blocks_tools_and_model_followups(self):
+        from bridge.chatgpt_backend import ChatGPTPlanBackend
+        from bridge.model_limits import CHAT_DELETED
+        from bridge.test_bridge import FakeCall, FakeMessage, chat_backend
+        from bridge.test_chatgpt import FakeHTTP, completed, credentials
+
+        arguments = '{"query":"example"}'
+        plan_call = dict(type="function_call", call_id="first", name="web_search", arguments=arguments)
+        http = FakeHTTP(streams=[completed(output=[plan_call]), completed()])
+        plan = ChatGPTPlanBackend(auth=Mock(credentials=Mock(return_value=credentials())), http=http)
+        api, completions = chat_backend([
+            FakeMessage("", [FakeCall("first", "web_search", arguments)]), FakeMessage("unused"),
+        ])
+        for backend, requests in ((plan, http.bodies), (api, completions.requests)):
+            with self.subTest(backend=type(backend).__name__):
+                self.host.backend = backend
+                first = self.host.store.active()
+                self.sent.clear()
+                tools_session = self.host.web.session
+                results = []
+
+                def session(*args, **kwargs):
+                    tools = tools_session(*args, **kwargs)
+                    call = tools.call
+
+                    def delete_then_call(name, arguments):
+                        self.host.on_action(f"session.delete {first.id}".encode())
+                        result = call(name, arguments)
+                        results.append(result)
+                        return result
+
+                    tools.call = delete_then_call
+                    return tools
+
+                with patch.object(self.host.web, "session", side_effect=session), \
+                        self.assertLogs("nspireai.pagehost", level="ERROR"):
+                    self.host.on_request(9, b"search example")
+
+                self.assertEqual(results, ["error: web access is off"])
+                self.assertEqual(self.host.web.calls, [])
+                self.assertEqual(len(requests), 1)
+                self.assertEqual([frame[3] for frame in self.sent if frame[0] == OP_ERROR],
+                                 [CHAT_DELETED.encode("ascii")])
+                self.assertEqual(self.host.store.active().id, first.id)
+                self.assertEqual(self.host.store.active().messages, [])
 
     def test_failed_setting_write_preserves_saved_permission(self):
         self.assertTrue(self.host.set_web(True))
