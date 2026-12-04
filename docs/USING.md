@@ -4,6 +4,8 @@ Start the bridge on your PC, then open **Home → My Documents → nspire_ai** o
 
 ## Calculator keys
 
+![The Keys help screen on the calculator](images/calculator-help.png)
+
 | Key | What it does |
 | --- | --- |
 | **Enter** | Send your question. |
@@ -20,6 +22,8 @@ Start the bridge on your PC, then open **Home → My Documents → nspire_ai** o
 Type using the letters marked on the keys. Tap **Ctrl** or **Shift** and then the next key, or hold the modifier while pressing the key. **Shift** with a letter types a capital. **Ctrl+=** opens the inequality picker. Use **Menu → 9 Help**, then **0**, for the math and symbol shortcuts.
 
 ## Menus
+
+![The Menu on the calculator](images/calculator-menu.png)
 
 Press **Menu**, then the number next to an item. The default menu has **1 Math**, **2 Language**, **3 Code**, **4 Study** and **5 LaTeX**. Some items insert text. Others select a prompt that is applied when you press **Enter**. **7** toggles web search when available, **8** opens chats and **9** opens Help. Press **Esc** to close a menu.
 

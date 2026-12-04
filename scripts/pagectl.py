@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Talk to a running bridge's control socket.
+r"""Talk to a running bridge's control socket.
 
   pagectl.py status
   pagectl.py stop                 stop the host bridge after closing the page

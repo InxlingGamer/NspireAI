@@ -250,7 +250,9 @@ def parse_kv(text: str) -> dict[str, str]:
 
 
 def ascii_label(text: str, limit: int, fallback: str = "chat") -> str:
-    kept = "".join(c for c in text if 32 <= ord(c) < 127 and c not in ";=").strip()
+    """Printable ASCII for the page title bar. The page reads each OP_STATE value up to the
+    next ";", so only ";" is removed (an "=" inside a value is kept, e.g. "3x+5=20")."""
+    kept = "".join(c for c in text if 32 <= ord(c) < 127 and c != ";").strip()
     kept = " ".join(kept.split())
     return (kept[:limit] or fallback) if len(kept) >= 2 else fallback
 

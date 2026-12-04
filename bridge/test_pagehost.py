@@ -97,7 +97,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(parse_kv("v=2;w=320;n=0"), {"v": "2", "w": "320", "n": "0"})
         self.assertEqual(ascii_label("解方程 x^2", 16), "x^2")
         self.assertEqual(ascii_label("勾股定理", 16), "chat")
-        self.assertEqual(ascii_label("a;b=c", 16), "abc")
+        self.assertEqual(ascii_label("a;b=c", 16), "ab=c")
 
     def test_auto_math(self):
         cases = {

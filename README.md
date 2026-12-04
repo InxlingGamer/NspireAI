@@ -23,6 +23,8 @@ Chat with AI from your TI-Nspire CX II CAS over USB using the NspireAI Windows a
 
 ## Features
 
+![An answer with rendered math on the calculator](docs/images/calculator-solve.png)
+
 - Rendered math in replies and a math preview as you type.
 - English word suggestions on the calculator.
 - Multiple chats saved on your PC. Add a context pack to a chat to ask about your notes.
