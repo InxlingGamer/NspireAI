@@ -54,7 +54,7 @@ flowchart LR
 
 ## Safety and disclaimer
 
-Ndless is a jailbreak. The page can freeze the calculator. See [reset and recovery](docs/INSTALL.md#reset-and-recovery). Never use NspireAI in exams or anywhere the rules restrict calculator use. Press-to-Test disables Ndless. This project is independent of Texas Instruments and OpenAI. The software comes with no warranty.
+Ndless is a jailbreak. The page can freeze the calculator. See [reset and recovery](docs/INSTALL.md#reset-and-recovery). Press-to-Test disables Ndless. This project is independent of Texas Instruments and OpenAI. The software comes with no warranty.
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
 
