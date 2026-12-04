@@ -7,7 +7,8 @@ shows the chat. Everything is in one program: NspireAI.exe.
 
 You need:
   - this folder (NspireAI-<version>), on the PC
-  - TI-Nspire CX or CX CAS Student Software installed (for its USB driver)
+  - TI-Nspire CX or CX CAS Student Software installed (for its USB driver),
+    licensed or in its free trial
   - an internet connection, the calculator and its USB cable
   - a ChatGPT account on an eligible plan (Plus verified) or an OpenAI API key
 No Python and no Setup are needed any more.

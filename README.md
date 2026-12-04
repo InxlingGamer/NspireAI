@@ -64,7 +64,7 @@ The implementation has been developed and exercised against a **CX II CAS runnin
 The commands below describe the intended development route. A successful build, upload, `READY`, or USB descriptor does not prove a working page-open transport. Check [`docs/test-status.md`](docs/test-status.md) before treating a physical run as complete.
 
 This Windows fork needs Windows 10/11, TI-Nspire CX CAS Student Software
-(for its USB driver and Java runtime), and a CX II with stock
+(licensed or trial; NspireAI uses its USB driver and Java runtime), and a CX II with stock
 [Ndless](https://ndless.me) installed. The desktop release is `NspireAI.exe`;
 see [README-FIRST](packaging/app/README-FIRST.txt) for installation and use.
 
