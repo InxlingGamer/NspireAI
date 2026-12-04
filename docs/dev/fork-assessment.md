@@ -3,7 +3,7 @@
 The target calculator is a TI-Nspire CX II CAS running OS 6.4.0.74 with stock
 Ndless r2022. The target host (Windows 11) has TI-Nspire CX CAS Student Software
 installed for its USB driver, Java runtime, and NavNet libraries. Windows 10
-is also covered by host development notes in `windows-build.md`.
+is also covered by host development notes in the [Windows build notes](windows-build.md).
 
 ## Architecture
 
@@ -49,7 +49,7 @@ that observation does not establish eligibility for every plan.
 The OpenAI API backend retains its existing Responses API path. The separate
 OpenAI-compatible chat-completions implementation remains available in the
 bridge module. ChatGPT plan usage sends system messages as `instructions`,
-conversation messages as `input`, and disables server-side response storage.
+conversation messages as `input`, and sets `store:false` on the request.
 
 Runtime data defaults to `%APPDATA%\NspireAI`; `NSPIREAI_HOME` overrides it.
 The env file is parsed as data, never executed. Windows credentials use
@@ -58,7 +58,7 @@ normal users do not install Python separately.
 
 ## Evidence and further validation
 
-`docs/test-status.md` and `docs/navnet-crash-investigation.md` retain dated
+[Test status](test-status.md) and the [NavNet crash investigation](navnet-crash-investigation.md) retain dated
 hardware observations, including upstream macOS experiments. They are historical
 evidence rather than instructions to recreate those experiments. The removed
 upstream code remains in Git history.

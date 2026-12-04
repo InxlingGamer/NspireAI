@@ -47,7 +47,8 @@ it for the current Windows user, and it uses the same folder permissions as
 the ChatGPT credentials. The app passes the key to the bridge process at
 launch. The bridge uses it for requests to OpenAI with your selected model.
 Settings → Advanced → Remove deletes the saved key. If the bridge is running,
-restart it to apply the change.
+restart it to apply the change. The desktop API key backend uses the model's
+default reasoning and sends no web tool definitions.
 
 Calculator-page requests send the selected chat's prepared history and
 system instructions, including extra instructions and selected context-pack
@@ -64,7 +65,7 @@ tools when enabled.
 
 ## ChatGPT sign-in
 
-See [Sign in with ChatGPT](chatgpt-sign-in.md) for the preview's availability,
+See [Sign in with ChatGPT](https://github.com/InxlingGamer/NspireAI/blob/main/docs/chatgpt-sign-in.md) for the preview's availability,
 plan usage, credential protection, usage limits and sign-out instructions.
 
 Sign-in opens `auth.openai.com` in your browser, using OAuth authorization code

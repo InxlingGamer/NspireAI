@@ -1,5 +1,9 @@
 # Verification record
 
+This is a dated record of experiments. Early entries describe retired builds
+and transports. Follow the [current hardware safety rules](../../CONTRIBUTING.md#hardware-safety)
+when testing the page.
+
 ## 2026-09-28 production page opens; Enter leaves host at READY
 
 After the handheld returned as `E022`, the production-named `nspire_ai.tns`
@@ -513,8 +517,7 @@ Verification after the change:
 This is a host/build mitigation, not yet physical proof of a working USB
 round trip. The previous freezing package must not be reopened.
 
-After a read-only post-reset node check (`TI-Nspire CX II CAS`, serial
-`0000000001049C94`, runLevel 4), the safe package was uploaded to
+After a read-only post-reset node check (`TI-Nspire CX II CAS`, `serial:XXXXXXXX`, runLevel 4), the safe package was uploaded to
 `/nspire_ai.tns` and read back byte-for-byte at the same SHA. The resulting
 screen was only TI's `Document Sent` confirmation; no open key was sent and no
 AI program was started by the host. The next physical gate is a single manual
@@ -532,7 +535,7 @@ interrupts for the duration of the executable.
 After the user exited the page, the same read-only screen command received a
 real node callback and captured `/tmp/nspire-ai-after-exit.png`. The image is
 the TI Home screen (`Scratchpad`, `Documents`, `Browse`), not the AI page; the
-host log identifies the same CX II CAS serial `0000000001049C94`. A subsequent
+host log identifies the same CX II CAS `serial:XXXXXXXX`. A subsequent
 `info` probe reproduced `NODE` again. This A/B result establishes that the
 current failure is page-open USB scheduling, not a missing cable or a stale Mac
 helper. No `CONNECTED`, calculator-originated `RX`, or same-page response has
@@ -583,7 +586,7 @@ SIGPIPE and making the gate reject a real calculator. The gate now captures and
 prints the complete read-only result before matching it.
 
 After the fix, a live run reached `READY service=0x5001` and `NODE 1` for the
-same CX II CAS serial `0000000001049C94`. The host then navigated the
+same CX II CAS `serial:XXXXXXXX`. The host then navigated the
 calculator's Home → Documents → Browse view and selected the current
 `/nspire_ai.tns` (the 26K safe NGC/RTC package). Sending one Enter to launch it
 produced `getNodeInfo: fail. ret = -2`; the remote command then timed out with
@@ -890,7 +893,7 @@ visible NspireAI page.
 
 The TI-Nspire Student Software UI was operated through Computer Use (AX/UI
 actions), not through a handheld screenshot-control loop. The UI exposed the
-connected row `TI-Nspire CX II CAS A757`, but the row was disabled and the
+connected row `TI-Nspire CX II CAS`, but the row was disabled and the
 status remained `No handheld selected... please connect a handheld`; clicking
 the row, double-clicking it, and refreshing libraries did not change that
 state. `Capture Selected Handheld` remained disabled. The connector log records
@@ -931,7 +934,7 @@ After the TI process and its stuck Java child were cleaned through Computer
 Use, a fresh NavNet session recovered the handheld node repeatedly, but with a
 variable startup delay. A read-only `info` probe received:
 
-`NODE id=1C50000000001049C94E681A757 name=TI-Nspire CX II CAS serial=0000000001049C94 electronicId=1C50000000001049C94E681A757 runLevel=4 connectionType=0`
+`NODE id=<device-id> name=TI-Nspire CX II CAS serial:XXXXXXXX electronicId=<device-id> runLevel=4 connectionType=0`
 
 The corresponding read-only `screen` probe returned a 320x240 PNG with SHA-256
 `862e1634de3bd212de27e3ccac8d291dbe5f94deb060f3f8cbcb05d7d5e8642e`; visual
@@ -960,7 +963,7 @@ review is performed; it has not been sent to the calculator.
 ## 2026-09-23 TI GUI selection mismatch (fresh check)
 
 The TI-Nspire Student Software window displayed a connected-handheld row for
-`TI-Nspire CX II CAS A757` (the same node ID returned by the read-only NavNet
+`TI-Nspire CX II CAS` (the same node ID returned by the read-only NavNet
 probe), while the status text still said `No handheld selected... please
 connect a handheld`. A single click and a double click on the device cell did
 not change that status, and `Capture Selected Handheld` remained disabled. This
@@ -1003,7 +1006,7 @@ that must not be deployed. Its no-write properties are covered by
 clean object rebuild. The resulting standalone SDL package is 257324 bytes,
 SHA-256 `53f5f14965d3c4280f86f82565f22916db7eabbace8f6b7b9a4c410b4d94db2e`;
 its manifest records `ui_backend=FALSE` and `build_status=success`. The TI Java
-client reported node `1C50000000001049C94E681A757`, uploaded the package to
+client reported node `<device-id>`, uploaded the package to
 `/nspire_ai.tns`, and downloaded it for an exact-byte `VERIFIED` comparison at
 the same hash. This proves build, transfer, and artifact identity, not runtime
 communication. N-Link could not open the USB device while TI Student Software
@@ -1118,7 +1121,7 @@ does not prove a usable NavNet node. No further key, upload, or calculator
 reset was attempted after this crash.
 
 The host connection later recovered without a Mac reboot: Java enumerated node
-`1C50000000001049C94E681A757`, and the handheld Browse screen refreshed to the
+`<device-id>`, and the handheld Browse screen refreshed to the
 current `nspire_ai` row at `55K` (not the old 252 KB image). A single Enter was
 then sent to that selected row. The next screen capture returned to Home with
 `A Calculate` highlighted, and a second capture after five seconds was still
@@ -1538,16 +1541,13 @@ At the subsequent 2026-09-22 afternoon check, retained Java bridge session
 98042 remained alive with only READY service=0x5001. A separate client using
 the same RMI server completed its 15-second node wait with the explicit error
 `no connected TI-Nspire node within 15000 ms`; its wrapper then bounded shutdown.
-No CONNECTED or RX appeared in /tmp/nspire-java-live.log. The current calculator
-error detail beyond the user's `Bridge not connected` is still unknown.
-Neither this result nor earlier DeviceWillPowerOff notifications establishes
-that the calculator screen was asleep, or that the application was not running.
-The bridge is intentionally left running for the user's next page observation;
-no additional raw USB probe or transfer should compete with this session.
+The bridge log showed no CONNECTED or RX. The calculator message was
+`Bridge not connected`. The earlier DeviceWillPowerOff notifications left
+both the screen and application states uncertain.
 
 ### 2026-09-22: photo identifies enumeration failure
 
-User photo `IMG_4965.HEIC` shows the running standalone program, input `test`,
+A calculator photo shows the running standalone program, input `test`,
 and repeated `NavNet ENUM INIT=-274`. This supersedes the unknown-error note
 above; opening the program is not the missing user action.
 
@@ -1736,7 +1736,7 @@ explicitly rejected by the gate.
 ### Safe-package physical retest after endpoint recovery
 
 On the next attempt the gate reported `STATE=CX2_USB_CANDIDATE product=0xE022`.
-The remote client enumerated serial `0000000001049C94`, identified the device
+The remote client enumerated `serial:XXXXXXXX`, identified the device
 as `TI-Nspire CX II CAS`, and reported `runLevel=4`. The default package was
 uploaded to `/nspire_ai.tns` and read back byte-for-byte:
 
@@ -1791,7 +1791,7 @@ After the handheld endpoint re-enumerated as `0xE022`, the explicitly approved
 Menu-gated candidate was uploaded and read back from the same CX II CAS node:
 
 ```text
-NODE id=1C50000000001049C94E681A757 name=TI-Nspire CX II CAS serial=0000000001049C94 runLevel=4
+NODE id=<device-id> name=TI-Nspire CX II CAS serial:XXXXXXXX runLevel=4
 UPLOADED /nspire_ai.tns bytes=25828
 VERIFIED /nspire_ai.tns bytes=25828 sha256=c8c564c2910a2f907fc792b47329a591cbc93dcbfc9e8f61327e73d2ac75aadf
 ```
@@ -1911,8 +1911,8 @@ The CX II became visible again on the direct USB path as
 actual handheld node:
 
 ```text
-NODE id=1C50000000001049C94E681A757 name=TI-Nspire CX II CAS
-serial=0000000001049C94 runLevel=4 connectionType=0
+NODE id=<device-id> name=TI-Nspire CX II CAS
+serial:XXXXXXXX runLevel=4 connectionType=0
 ```
 
 The production Java bridge then reached `helper: NODE 1` and
@@ -3437,7 +3437,7 @@ Conclusions:
   task's priority).
 - A resident Nucleus task at priority 250 (below the OS worker tasks, above
   idle) gets scheduled after `main()` returns, can run indefinitely, and does
-  not starve USB. Codex's handoff failed only because of its priorities:
+  not starve USB. The task handoff failure was attributed to its priorities:
   255 is never scheduled (idle level, no time slice) and 20 starves the OS.
 - The page architecture is therefore: `main()` sets up state, creates the
   priority-250 task, calls `nl_set_resident()` and returns. The task owns the
@@ -3591,7 +3591,7 @@ showed `This document format is not supported`. The Zehn loader returns that
 for any load failure, allocation failure included. Two causes:
 
 - The first page build needed 104,416 bytes of Zehn allocation, above the
-  ~60 KB ceiling Codex had measured. The page now stays below it (no
+  measured ~60 KB ceiling. The page now stays below it (no
   `fprintf`, smaller stack and buffers; about 55.6 KB), and
   `scripts/build-marker-probe.sh` enforces the limit on page builds.
 - Every resident probe launched this boot (`nl_set_resident`) still holds its
@@ -3625,7 +3625,7 @@ itself has not run on the handheld yet; the next reset is needed first.
   the OS framebuffer (`LCD_BASE`) and saves/restores the OS picture on
   show/hide. TI screen captures still show the OS's own buffer, not the page.
 - **Review workflow** (5 dimensions, adversarial verification, 33 findings
-  confirmed; the rendering and task-ABI reviewers stalled). Fixed:
+  confirmed; the rendering and task-ABI reviews were incomplete). Fixed:
   - session liveness: the page pings after 5 s idle and drops the session
     after 20 s of silence;
   - newest callback takes over from a stale one;
@@ -3913,7 +3913,7 @@ current on S14 showed `S1 New chat`. Host tests: 366 pass.
 
 ## 2026-09-30: English UI, no system prompt
 
-At the user's request every menu, screen and note is English only, and the
+Every menu, screen and note was made English only, and the
 model gets no system prompt (DeepSeek's defaults apply; `NSPIREAI_SYSTEM_PROMPT`
 adds one). The renderer already accepts the `\(...\)` and `\[...\]` math
 delimiters the model writes by default, so nothing had to be asked of it. The
@@ -4106,7 +4106,7 @@ per OS id with a prologue check. Bridge `scripts\win\run-bridge.cmd echo`.
   answer block (841 B), RESPONSE and STATE; every helper write returned OK.
 - The page's own framebuffer, dumped over USB with `pagectl.py dump`, shows
   `hello` and `Echo (turn 1, think off): hello` with status `linked`
-  (`docs/evidence/2026-10-23-first-echo-os64.png`).
+  ([calculator capture](evidence/2026-10-23-first-echo-os64.png)).
 
 This satisfies proof-of-concept tests A (calculator → PC, exact text),
 B (PC → calculator, displayed) and C (round trip) with the echo backend.
@@ -4115,7 +4115,7 @@ Tests D (repeated messages) and E (cable unplug/replug) are pending.
 ## 2026-10-23: tests D (repeated messages) and E (cable unplug/replug) pass
 
 Page `nspire_ai.tns` sha `4bfcc765…` (key-cap keyboard: each key types what it
-says, the qwerty layouts are gone at the user's request), echo bridge.
+says, the old layouts were removed), echo bridge.
 
 - **D:** five messages in a row; the session file holds exactly `a`, `b`, `c`,
   `hi`, `xyz` with echo turns 2-6 in order; no freeze, page kept running.
@@ -4139,7 +4139,7 @@ the reset button and a Ndless reinstall.
 
 - **Crash record:** `NspireRemoteControl info` after the reboot found the node
   (`TI-Nspire CX II CAS`, runLevel 4) but printed no `Crash Detail:` line, and
-  no log on this PC contains one. A solid freeze (no reboot) probably leaves
+  no host log contains one. A solid freeze (no reboot) probably leaves
   no crash record.
 - **Timeline** (bridge log mtime, previous chat's transcript): last page PONG
   logged, and last write to `var/bridge-echo.log`, at 01:44:03.6; no BYE.
@@ -4155,7 +4155,7 @@ the reset button and a Ndless reinstall.
   a channel another task is reading froze the handheld). The 1 s wait was
   written on 2026-09-29 for a 1 s / 250 ms host keepalive; since 2026-10-01
   (`7df3518`) the helper slows the keepalive to 2 s after 60 s of page idleness.
-  The user's last message was about 80 s before Esc, so the wait missed the
+  The last message was about 80 s before Esc, so the wait missed the
   wake-up. Exit had not been tested since that helper change.
 - **Fix** (page build `f731d23d…`, alloc 49,952; built, not yet on the
   handheld): the page never closes the callback's channel. On Esc it shows
@@ -4187,7 +4187,7 @@ document list; **no freeze in any test**.
 | C: page open, cable pulled, Esc at once | "Closing..." ~40 s (user's estimate), document list; after replugging the reopened page showed "NavNet busy: reset the handheld if this persists." Needed a reset |
 | Unplanned: PC's TI `RemoteNavnetServer` exited at 02:20:34 with the page idle | page went offline; Esc: "Closing..." ~30 s (estimate), document list; reopen showed "NavNet busy"; needed a reset |
 
-The unplanned server exit came 7-10 s after ProtonVPN's client and service
+The unplanned server exit came 7-10 s after a VPN client and service
 started (02:20:24 / 02:20:27) and Windows logged NRPT (DNS policy) changes at
 02:20:31; the helper saw `NavNet.write=-259`, `read=-257`, then RMI
 "connection refused" on localhost:1099 in a loop. Likely the VPN connecting
@@ -4235,7 +4235,7 @@ Same build, idle exit re-checked: one message, ~120 s idle (2 s keepalive),
 Esc: `page closed (BYE)` in the log, page closed normally. The BYE gate does not
 affect the live-host exit.
 
-At the user's request the exit result line and its hold are disabled
+The exit result line and its hold are disabled
 (`EXIT_REPORT 0`; set 1 to show the diagnostics again). Page build
 `9cf58831…` (alloc 50,112) is `84cb617f…` without that line; built, not yet
 on the handheld.
@@ -4258,7 +4258,7 @@ turn a late (60-90 s) read into an avoidable reset to save 30 s of
 
 Echo bridge on the new code, page `9cf58831…`. The PC's
 `RemoteNavnetServer` was ended on purpose with `Stop-Process` (stands in for
-the ProtonVPN case).
+the VPN case).
 
 | Test | Result |
 | --- | --- |
@@ -4269,13 +4269,13 @@ the ProtonVPN case).
 Not covered: a server that cannot be restarted (backoff path), and the VPN
 itself (check on the laptop).
 
-## 2026-10-23: ChatGPT plan usage works with the user's ChatGPT Plus account (PC only)
+## 2026-10-23: ChatGPT plan usage works with a ChatGPT Plus account (PC only)
 
 - First `scripts\chatgpt.py signin`: the browser sign-in reached the
   callback, then the code exchange failed with "ChatGPT network error".
   Cause: Python's OpenSSL built auth.openai.com's chain (Let's Encrypt YE2 →
   Root YE → ISRG Root X2 → X1) through an expired `ISRG Root X2 ← ISRG Root
-  X1` cross-certificate (notAfter 2025-09-15) in this PC's Windows store;
+  X1` cross-certificate (notAfter 2025-09-15) in the test PC's Windows store;
   curl (schannel) and browsers were fine. Fix `9c55239`: sign-in HTTP uses
   `truststore` (Windows verification). api.openai.com was not affected.
 - Second sign-in: success. `status`: signed in, plan usage enabled
@@ -4289,7 +4289,7 @@ itself (check on the laptop).
 ## 2026-10-23: first ChatGPT answers on the calculator
 
 `run-bridge.cmd chatgpt`, page `9cf58831…`, default model `gpt-6.1-sol`.
-"is this working" → answered on the page ("Yes, it's working—…"). 
+"is this working" → answered on the page ("Yes, it's working—…").
 "differentiate x^3(sin(x))" → answer with product rule, a `\[...\]`
 formula and a `\boxed{}` result (page dump `var/chatgpt-math-answer.png`).
 Two rendering faults found and fixed (host only, not yet seen on the page):
@@ -4322,9 +4322,9 @@ and a final answer, and the math rendered cleanly. Esc → BYE,
   calculator came back in < 10 s.
 - **Laptop package** (`scripts/win/make-laptop-package.py`, `packaging/laptop/`):
   clean install from the zip into a scratch folder with spaces passed in 55 s
-  on this PC (venv, requirements, real mathtext self-check, three .lnk files);
-  `status.ps1`/`stop.ps1`/`start.ps1 -DryRun` correct. Details:
-  `docs/laptop-package-verification.md`. Not tried on the laptop.
+  on the test PC (venv, requirements, real mathtext self-check, three .lnk files);
+  `status.ps1`/`stop.ps1`/`start.ps1 -DryRun` behaved as expected. The
+  [package verification record](laptop-package-verification.md) covers the host run.
 - **Keyboard (page `425e1363`, then `3d3e2046`):** one-shot ctrl and shift
   (tap, then the key; held still works; "ctrl"/"shft"/"c+s" in the top bar;
   Esc cancels only the latch), ctrl+( ) = [ ], ctrl+7/8 = { }, ctrl+= opens an
@@ -4338,7 +4338,7 @@ and a final answer, and the math rendered cleanly. Esc → BYE,
   (TeX-style bracing of mandatory arguments, per-line fallback for multi-line
   display math). `scripts/check-render-corpus.py` (ask/render) found 0 raw
   segments and 0 unknown commands over 14 hand samples + 16 real ChatGPT
-  answers to CS 583-style questions (`var/render-corpus/`), all inspected.
+  answers to machine-learning questions (`var/render-corpus/`), all inspected.
 
 ## 2026-10-23: hard freeze while typing a long math question (cause found, not fixed yet)
 
@@ -4387,7 +4387,7 @@ characters the screen went black and the handheld hung (reset + Ndless).
   `TCT_Local_Control_Interrupts` 0x1042BD70 = Nucleus leaf (mrs, swap I/F
   bits, msr, return 0/-1, bx lr). `analyze-osdump.py 49` still VERIFIED
   TCC_Task_Sleep 0x1042A28C (same OS image).
-- `src/page/page.c` (Codex `task-mvl7dgfj-8h0e06`, reviewed): the callback
+- `src/page/page.c` (reviewed): the callback
   calls Read/Write/interrupt control through pointers resolved in `main()`
   before `TI_NN_StartService`, verified against the first three words above
   (OS 46 has no dump: stays on SWI); libc copies/compares in the callback
@@ -4412,7 +4412,7 @@ characters the screen went black and the handheld hung (reset + Ndless).
   (not black), top bar "thinking", question image drawn, answer not drawn, keys
   dead. Reset + Ndless; `NspireRemoteControl info`: no crash record. The answer
   (236 chars, saved in session 1) = two 120-row strips, 320 px: ordinary.
-  Codex read-only review (`task-mvl89x5m-pleya2`): no endless loop or overrun on
+  Read-only review: no endless loop or overrun on
   the answer path; only unbounded loop is `clean_dcache` (test-and-clean);
   fragment reassembly has validation gaps (host never sends such input).
   Cause unknown. Next: diagnostic build with on-screen breadcrumbs (both tasks'
@@ -4421,12 +4421,12 @@ characters the screen went black and the handheld hung (reset + Ndless).
 
 ## 2026-10-23: diagnostic page `25332484…` (HANG_DIAG breadcrumbs, stall PONG)
 
-- Codex `task-mvl8i7eb-7g8l43` (reviewed): `HANG_DIAG 1` adds UI/callback step
+- Implementation: `HANG_DIAG 1` adds UI/callback step
   codes painted into both scanout buffers (bottom-right, black on yellow, hex
   `UU/CCOORR`), each painted column cleaned by MVA + write-buffer drain; stall
   PONG (`u=`, `stall=` when the loop beat is >= 2 s old; bridge logs it at
   once); fragment reassembly hardening (consistent total, exact completion,
-  subtraction bounds, oversized read). Claude removed ~150 per-key step
+  subtraction bounds, oversized read). A follow-up removed ~150 per-key step
   repaints per frame (timing). Font = page-local nspire-io table. ELF: no
   `svc` reachable from `service_callback`. Alloc 54,132; 482 tests pass.
 - Handheld (HELLO `d=1`, same chat S1 as the hang): the hanging backprop
@@ -4435,20 +4435,18 @@ characters the screen went black and the handheld hung (reset + Ndless).
   488 previews, 7 answers, no `stall=`, no SEVERE/ERR/DISCONNECTED.
   The hang did not reproduce.
 
-## 2026-12-01: course context packs ("Nspire course context packs" chat)
+## 2026-12-01: context pack validation
 
 - **PDF input over Sign in with ChatGPT** (host only, `gpt-6.2-sol`, reasoning
   low): `input_file` with base64 `file_data` is accepted and the model sees the
   figures (described the cheat sheet's ALOHA plot: purple and orange curves,
   dots at the peaks). Cost: cheat sheet (2 pages) 12,098 input tokens; Lect 9
-  (37 pages) 93,034 tokens, 10.6 s; all 5 Physics PDFs (91 pages) ~230k
+  (37 pages) 93,034 tokens, 10.6 s; all 5 Wireless notes PDFs (91 pages) ~230k
   estimated. Extracted text of all 5: 15,330 tokens, 3-4 s. Repeats were cached
   once in five tries (15,232 cached); `prompt_cache_key` is accepted but did not
   make caching reliable. SIWC doc URLs under developers.openai.com/siwc/ now 404.
-  **User chose text only.**
-- Implementation (Codex `task-mx595bnu-wz95o1`, model gpt-6.1-sol because
-  Codex on a ChatGPT login rejects gpt-6.2-sol; reviewed by Claude, who added
-  the "no readable text" message): `bridge/coursepacks.py`, pack field in
+  **The implementation uses extracted text.**
+- Implementation: `bridge/coursepacks.py`, pack field in
   sessions, Chats screen `c` -> SCREEN_PACKS 201 -> `pack.new <i>`, title bar
   `<pack>: <title>`, course text as a second system message, text cache
   `<home>/cache/context-text.json`, cap 240,000 chars, `scripts/coursepacks.py`.
@@ -4458,15 +4456,15 @@ characters the screen went black and the handheld hung (reset + Ndless).
   "Exam Cheat Sheet p. 2" and flag what is not from the course files.
 - **Handheld** (page `574a0a9f…` unchanged, dev bridge `run-bridge.cmd chatgpt`,
   `var/packtest/`): cat -> Chats shows `c New chat with course`; `c` -> list
-  "Physics · 16k tokens"; `1` -> `S2 Physics: New chat` + course notice. Typed
+  "Wireless notes · 16k tokens"; `1` -> `S2 Wireless notes: New chat` + course notice. Typed
   with page-typetest (0.6 s/char): "fspl at 2.4 ghz over 100 m in db" -> 80.04
   dB, cheat-sheet formula, 8 s; "tdma vs fdma vs cdma key differences" (Lect 7
   pp. 6, 10, 15), "why cant wireless use csma cd" (Cheat Sheet p. 2; Lect 9
   p. 1), "aodv vs dsr route discovery" (Lect 9 pp. 30-34, 17-25): 4-6 s each.
-  Chats list shows `[Physics] fspl at 2.4 ghz over 100`; session JSON has
-  `"pack": "Physics"`. Page alive throughout, no Traceback in the log.
+  Chats list shows `[Wireless notes] fspl at 2.4 ghz over 100`; session JSON has
+  `"pack": "Wireless notes"`. Page alive throughout, no Traceback in the log.
 
-### Desktop app NspireAI.exe: hardware regression (2026-12-01 ~20:45, this PC, page `574a0a9f`)
+### Desktop app NspireAI.exe: hardware regression (2026-12-01 ~20:45, page `574a0a9f`)
 
 Frozen dev build (`dist/app-dev/NspireAI`, commit 86a8a52 + fixes below), driven
 through UI Automation (`scripts/win/uia.ps1`) and `pagectl`; evidence `var/hw/`.
@@ -4476,7 +4474,7 @@ through UI Automation (`scripts/win/uia.ps1`) and `pagectl`; evidence `var/hw/`.
 - Page opened by the user: Home "NspireAI is open", Stop button disabled with the
   InfoBar; the Stop/Quit code path (`AppCore.stop`) refused ("page may still be open").
 - Word suggestions: `fri` -> `1 friis` first (course words); picked with 1.
-- Course chat (S2 Physics): "friis eq in db, 1 line" answered with the formula and
+- Course chat (S2 Wireless notes): "friis eq in db, 1 line" answered with the formula and
   "(Cheat Sheet p.1)". New chat (cat, 9): "solve 3x+5=20" -> x = 5.
 - Menu 7: web off ("Web search is off.", settings.json web=false), then on again.
 - Window closed with the page open: hidden to the tray, bridge and page unaffected.

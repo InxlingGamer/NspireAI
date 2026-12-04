@@ -1,5 +1,10 @@
 # Persistent CX II transport
 
+This is a historical design record, including upstream macOS experiments.
+Use the [current Windows build guide](../BUILDING.md) for the supported
+toolchain and the [hardware safety rules](../../CONTRIBUTING.md#hardware-safety)
+before testing on a calculator.
+
 ## Freeze prevention
 
 The standalone SDL loop requests `NAV_READ_TIMEOUT=1` for `TI_NN_Read`.

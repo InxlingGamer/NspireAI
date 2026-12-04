@@ -2,9 +2,7 @@
 
 Artifact: `dist/NspireAI-laptop-20261023-2c565f05.zip` (single top folder
 `NspireAI-laptop/`). Built from SHA `2c565f0585bc1bbf8bee88b90c015ace0efc4d18`,
-dirty working tree. No commit or branch change. The archive includes concurrent
-ChatGPT backend changes present in the working tree; those were not authored
-as part of this packaging task.
+with uncommitted ChatGPT backend changes.
 
 This report describes the retired script-based package, available in Git
 history. Current releases use `scripts/win/build-app.py` and NspireAI.exe; the
@@ -18,8 +16,8 @@ Created the retired Setup wrapper, `README-FIRST.txt` (three-line placeholder),
 the retired laptop archive builder and this report.
 
 The only bridge source change made for packaging is in `winhost.registry_installs`:
-try both the registered InstallLocation and InstallLocation/DisplayName. This
-PC's installer registers the parent `C:\Program Files\TI Education\`, which
+try both the registered InstallLocation and InstallLocation/DisplayName. The test
+installer registers the parent `C:\Program Files\TI Education\`, which
 would otherwise fail discovery at a non-default location. The default path
 still takes precedence and an invalid explicit override still fails. No helper,
 protocol, timing, or calculator sources were changed. Discovery already accepts
@@ -60,7 +58,7 @@ scripts/win/run_bridge.py
 Data-read audit: commands.default.json and requirements.txt are included.
 Fonts come from Windows/matplotlib; the IME dictionary comes from jieba.
 Home configuration, history, auth, caches and control files are runtime data
-and are never copied from this PC. No extra repository font/sample data is
+and are excluded from the archive. No extra repository font/sample data is
 required by this path.
 
 ```text
@@ -115,8 +113,8 @@ or signaled. All test commands used explicit temporary NSPIREAI_HOME directories
 the real APPDATA home was not accessed. No sign-in, inference, models, winget,
 registry writes, Python installation or real desktop shortcut writes occurred.
 
-Normal setup executes bundled Java `-version`. The hard prohibition on running
-TI Java here takes precedence: all setup tests used the extra test-only
+Normal setup executed bundled Java `-version`. The sandboxed runs skipped
+that check with the test-only
 `-SkipJavaVersionCheck` switch. Build metadata reads jre/release instead of
 executing Java: TI DisplayVersion 6.3.0.119, bundled Java 22.0.2.
 
@@ -188,8 +186,7 @@ STANDIN finished after parent exit
 
 Registry-only discovery with the default ProgramFiles path masked returned the
 real TI installation using the new parent-directory fallback. All five PS1
-files parse under Windows PowerShell 5.1. `git diff --check` passes (an unrelated
-concurrent docs/test-status.md CRLF warning is emitted).
+files parse under Windows PowerShell 5.1. `git diff --check` reported a line-ending warning in the verification record.
 
 Host suite command, started at 11:26 local with a fresh isolated home:
 
@@ -198,18 +195,8 @@ NSPIREAI_HELLO_SETTLE=0
 bridge\.venv\Scripts\python.exe -m unittest discover -s bridge -p "test_*.py"
 ```
 
-At 11:39 local it was still active (test Python PID 30400, tool session 28969),
-with no summary returned. Output is directed to `var/laptop-host-tests.txt`.
-This is **not a passing host-suite result**, and its cause has not been
-established. No Python/Java process was stopped, killed or signaled.
-
-Cleanup: the three empty build homes were removed. Recursive cleanup of the
-extraction tree and ACL reset were rejected by sandbox policy (`blocked by
-policy`). The temporary tree remains at
-`var/laptop verification 4ed897990cc544658ef95e240344adb3/`, including the active
-test's isolated home and preseeded verification venv. ensurepip also left
-inaccessible temporary directories (one observed path was
-`%LOCALAPPDATA%\Temp\tmpgd1ed7fk`). None of these is the real NspireAI home.
+At 11:39 local the test was still active and had reported no result.
+Temporary cleanup was blocked by the sandbox.
 
 ## Real laptop risks
 
@@ -233,12 +220,12 @@ inaccessible temporary directories (one observed path was
 ## Shortcut readback (actual output from final extracted package)
 
 ```text
-TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Start NspireAI.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
-TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\Stop NspireAI.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
-TargetPath: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app\packaging\NspireAI Status.cmd; Arguments: ; WorkingDirectory: <repo>\var\laptop verification 4ed897990cc544658ef95e240344adb3\final zip extraction\NspireAI-laptop\app
+TargetPath: <extracted folder>\NspireAI-laptop\app\packaging\Start NspireAI.cmd; Arguments: ; WorkingDirectory: <extracted folder>\NspireAI-laptop\app
+TargetPath: <extracted folder>\NspireAI-laptop\app\packaging\Stop NspireAI.cmd; Arguments: ; WorkingDirectory: <extracted folder>\NspireAI-laptop\app
+TargetPath: <extracted folder>\NspireAI-laptop\app\packaging\NspireAI Status.cmd; Arguments: ; WorkingDirectory: <extracted folder>\NspireAI-laptop\app
 ```
 
-## Reviewer rerun outside the sandbox (Claude, 2026-10-23 11:42)
+## Reviewer rerun outside the sandbox (2026-10-23 11:42)
 
 Zip rebuilt from the working tree, extracted to a scratch folder with spaces,
 `setup.ps1 -SkipPythonInstall -SkipSignIn -DesktopDir <temp>` with a temp

@@ -312,7 +312,7 @@ public final class NspireRemoteControl {
     }
 
     /* Every build the old program's upload gates refuse or hold back (crashed,
-     * froze, or rejected on the handheld, see docs/test-status.md).  "put"
+     * froze, or rejected on the handheld, see docs/dev/test-status.md).  "put"
      * refuses all of them outright. */
     private static final java.util.Set<String> KNOWN_BAD_SHA256 = java.util.Set.of(
             "0bf950738fcd16e69fe97163cbcf69b6edd96057415ddd14b2a2687d522e91ed",

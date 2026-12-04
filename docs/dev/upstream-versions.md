@@ -2,8 +2,8 @@
 
 These are the source revisions inspected for the first implementation. They are
 historical inputs, not instructions for fetching the Windows runtime. The
-Windows SDK builder pins stock Ndless in `scripts/win/build-calc.sh`; the
-stock install files are documented in `third_party/ndless-r2022/README.md`.
+Windows SDK builder pins stock Ndless in [the SDK build script](../../scripts/win/build-calc.sh); the
+stock install files are documented in [the Ndless bundle notes](../../third_party/ndless-r2022/README.md).
 
 | Component | Repository | Revision inspected | License | Use |
 | --- | --- | --- | --- | --- |

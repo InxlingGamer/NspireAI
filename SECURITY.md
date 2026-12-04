@@ -2,14 +2,14 @@
 
 Only the latest release is supported.
 
-Report vulnerabilities privately using **Report a vulnerability** on the repository's
-Security tab: https://github.com/InxlingGamer/NspireAI/security/advisories/new.
-Do not open a public issue. Include the version, steps to reproduce and impact.
-Never include tokens, `bridge.token`, the `chatgpt\` folder, API keys or unredacted logs.
+Use **Report a vulnerability** on the repository's **Security** tab.
+Do not open a public issue. Include the app version, steps to reproduce and impact. Leave
+out tokens, `bridge.token`, the `chatgpt\` folder, API keys, personal information
+and unredacted logs. [Report a vulnerability](https://github.com/InxlingGamer/NspireAI/security/advisories/new)
 
-The scope is this repository's code: the bridge, desktop app, calculator page and
-build scripts. Ndless itself, TI's software and OpenAI's services are out of scope;
-report problems in those products to their owners.
+This policy covers the bridge, desktop app, calculator page and build scripts.
+Report problems in Ndless, TI software or OpenAI services to their respective
+projects or providers.
 
 Expect an acknowledgement within 7 days. Fixes ship in a new release, with credit
 if you want it.

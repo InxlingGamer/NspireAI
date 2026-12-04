@@ -30,7 +30,7 @@
   variable. No stage candidate was uploaded while making this change.
 
 - 2026-09-23 fresh TI GUI check: the Connected Handhelds pane showed the same
-  `TI-Nspire CX II CAS A757` row that the read-only NavNet client enumerated,
+  `TI-Nspire CX II CAS` row that the read-only NavNet client enumerated,
   but the window still reported `No handheld selected... please connect a
   handheld`. Single- and double-clicking the device cell did not change the
   status, and `Capture Selected Handheld` stayed disabled. No upload or
@@ -187,7 +187,7 @@ or testing this guard.
   produced NODE 1 in the same host process without cable reconnection.
 - IRQ-scoped candidate ce92ae85: user reported unresponsive keys and required
   Reset. It was removed from the handheld; do not redeploy it.
-- Legacy Lua also froze and was removed at the user's request. It is not a
+- Legacy Lua also froze and was removed. It is not a
   fallback implementation for this investigation.
 
 ## Source findings, not crash proof
@@ -305,7 +305,7 @@ is authorized by these source observations.
 
 `list /ndless` exposed an overlooked legacy extension:
 `/ndless/nspire_ai.luax.tns` (26144 bytes). Earlier root-only checks did not
-establish its absence. It was deleted under the user's existing legacy cleanup
+establish its absence. The legacy cleanup deleted it
 request, without a backup; a second directory listing confirmed absence.
 Both installers, ndless.cfg.tns and ndless_resources.tns were preserved.
 
@@ -588,7 +588,7 @@ The user confirmed that the calculator key was pressed manually; no second
 manual or virtual key was sent by the host during this audit. A bounded,
 read-only screen probe then received a NavNet callback but timed out before a
 screen image was produced. The expected image file was not created. The host
-side TI window listed `TI-Nspire CX II CAS A757` under Connected Handhelds but
+side TI window listed `TI-Nspire CX II CAS` under Connected Handhelds but
 still displayed `No handheld selected... please connect a handheld`.
 
 A fresh Java bridge subsequently reached `NODE 1` and
@@ -717,7 +717,7 @@ uploaded to `/nspire_ai.tns` with explicit authorization and read back at the
 same size and SHA-256. The host bridge reached `READY service=0x5001` and
 `NODE 1`, but never logged `CONNECTED`, `RX`, or `TX`. A bounded read-only
 screen probe timed out after 12 seconds; this is not proof of calculator
-crash or page residency. The user subsequently reported that the calculator
+crash or page residency. A subsequent hardware report noted that the calculator
 was frozen, without yet confirming whether the freeze began on opening the
 program or after Menu. No newer `NN-crash-*` file appeared, and the USB
 descriptor remained `0xE022`. The host bridge was stopped cleanly with

@@ -3,7 +3,7 @@
 
 The page paces itself with Nucleus TCC_Task_Sleep, which the Ndless symbol
 maps do not name.  On 6.2.0.333 it was found by hand at 0x1042A1C4 (see
-docs/test-status.md, 2026-09-29).  This script repeats that identification
+docs/dev/test-status.md, 2026-09-29).  This script repeats that identification
 mechanically on a dump from src/probes/osdump, so a new OS version gets an
 address only from evidence, never from a guess:
 

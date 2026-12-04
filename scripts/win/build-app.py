@@ -363,7 +363,7 @@ def build_app(args):
         sources = bundle_files(helper, HELPER_SOURCES)
         if min(p.stat().st_mtime for p in classes) < max(p.stat().st_mtime for p in sources):
             raise SystemExit("Java helper classes are missing or older than the sources; "
-                             "compile the helper sources with javac --release 22 first (see docs/windows-build.md).")
+                             "compile the helper sources with javac --release 22 first (see docs/BUILDING.md).")
     page = ROOT / "src" / "page" / "nspire_ai.tns"
     stage = WORK / "stage"
     if not args.dev:

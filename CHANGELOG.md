@@ -1,0 +1,48 @@
+# Changelog
+
+This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- First public release, planned as 2.1.0.
+- Calculator setup checklist, compatibility check, and in-app file installation.
+- OpenAI API key option in Settings.
+
+### Changed
+
+- Use wordfreq for the English word suggestions base.
+- Harden chat isolation, request limits and release build checks.
+
+## [2.0] - 2026-12-01
+
+### Added
+
+- Windows desktop app with Home, Context, Settings, Log and a tray icon.
+
+### Changed
+
+- Replaced the Start, Stop and Status scripts for everyday use with `NspireAI.exe`.
+
+## [1.2] - 2026-12-01
+
+### Added
+
+- English word suggestions and chats with context packs.
+- Versioned Windows laptop ZIPs.
+
+### Removed
+
+- Chinese input.
+
+## 1.0 - 2026-10-23
+
+### Added
+
+- Native Windows host and calculator build.
+- ChatGPT plan sign-in and TI-Nspire CX II CAS OS 6.4.0.74 support.
+
+[Unreleased]: https://github.com/InxlingGamer/NspireAI/compare/v2.0...main
+[2.0]: https://github.com/InxlingGamer/NspireAI/compare/v1.2...v2.0
+[1.2]: https://github.com/InxlingGamer/NspireAI/releases/tag/v1.2

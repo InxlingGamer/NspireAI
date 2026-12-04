@@ -138,7 +138,7 @@ class Status:
 
     @property
     def page_may_be_open(self) -> bool:
-        # HANDOFF §6: "silent" is never "closed".
+        # "silent" is never "closed" (see the hardware rules in CONTRIBUTING.md).
         return self.bridge == "running" and self.page_state in ("open", "silent")
 
     @property

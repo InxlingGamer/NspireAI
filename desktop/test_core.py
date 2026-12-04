@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,26 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from desktop import core, runner  # noqa: E402
 from desktop.core import AppCore, UserError  # noqa: E402
+
+
+class SetupDocumentationTests(unittest.TestCase):
+    def test_install_guide_contains_setup_anchors(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "INSTALL.md"
+        headings = re.findall(r"^ {0,3}#{1,6}[ \t]+(.+?)\s*#*\s*$",
+                              guide.read_text(encoding="utf-8"), re.MULTILINE)
+        slugs = set()
+        for heading in headings:
+            base = re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+            slug = base
+            suffix = 1
+            while slug in slugs:
+                slug = f"{base}-{suffix}"
+                suffix += 1
+            slugs.add(slug)
+
+        for _, anchor in core.SETUP_STEPS:
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, slugs)
 
 
 class LicenseFileTests(unittest.TestCase):
