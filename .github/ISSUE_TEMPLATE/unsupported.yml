@@ -1,0 +1,36 @@
+name: My calculator or OS isn't supported
+description: Ask for support for another TI-Nspire model or calculator OS version.
+labels: [support-request]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        NspireAI supports the TI-Nspire CX II CAS on OS 6.4.0.74 (6.2.0.333 is untested). Other models and OS versions need their own OS addresses, found from a memory dump of that OS, and a hardware test.
+        Don't update your calculator OS past what [Ndless](https://ndless.me/) supports: TI doesn't let you go back.
+  - type: input
+    id: model
+    attributes:
+      label: Calculator model
+      placeholder: "TI-Nspire CX II (non-CAS)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Calculator OS version
+      description: On the calculator, Home → Settings → Status.
+    validations:
+      required: true
+  - type: input
+    id: ndless
+    attributes:
+      label: Ndless version, if installed
+  - type: dropdown
+    id: help
+    attributes:
+      label: Can you help test?
+      options:
+        - Yes, I can run test builds on my calculator
+        - No
+    validations:
+      required: true

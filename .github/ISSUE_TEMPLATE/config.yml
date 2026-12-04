@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions and ideas
+    url: https://github.com/InxlingGamer/NspireAI/discussions
+    about: Ask how to set something up or share an idea.
+  - name: Report a security problem
+    url: https://github.com/InxlingGamer/NspireAI/security/advisories/new
+    about: Report vulnerabilities privately, not as a public issue.

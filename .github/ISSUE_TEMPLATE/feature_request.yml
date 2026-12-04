@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest an improvement to NspireAI.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do?
+      description: Describe the problem or the use case, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: How it could work on the calculator or in the Windows app.
+  - type: textarea
+    id: other
+    attributes:
+      label: Anything else
+      description: Alternatives you tried, screenshots or examples.

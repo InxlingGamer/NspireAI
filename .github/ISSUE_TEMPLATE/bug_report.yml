@@ -1,0 +1,70 @@
+name: Bug report
+description: Something in the Windows app, the bridge or the calculator page doesn't work.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Security problems go to the private [vulnerability report](https://github.com/InxlingGamer/NspireAI/security/advisories/new), not here.
+        Before sharing logs, remove personal information, paths, tokens and private chat content.
+  - type: input
+    id: version
+    attributes:
+      label: NspireAI version
+      description: Shown in the Windows app under Settings → About.
+      placeholder: "2.1.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: model
+    attributes:
+      label: Calculator model
+      options:
+        - TI-Nspire CX II CAS
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Calculator OS version
+      description: On the calculator, Home → Settings → Status.
+      placeholder: "6.4.0.74"
+    validations:
+      required: true
+  - type: input
+    id: ndless
+    attributes:
+      label: Ndless version
+      placeholder: "r2022 (ndless_installer_4.5.5-6.2.0-6.4.0)"
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what happened instead.
+      placeholder: |
+        1. Opened nspire_ai on the calculator
+        2. Asked ...
+        3. The page showed ...
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: In the Windows app, open Log → Copy diagnostics and paste it here after reviewing it.
+      render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I removed personal information, tokens and private chat content from everything above.
+          required: true
