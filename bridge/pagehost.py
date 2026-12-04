@@ -47,7 +47,7 @@ KIND_AI, KIND_USER, KIND_INFO = 0, 1, 2
 ACT_CLOSE, ACT_GOTO, ACT_INSERT, ACT_COMMAND, ACT_SEND, ACT_SEND_STAY = range(6)
 
 SCREEN_ROOT = 1
-SCREEN_HELP = 3             # first help page; the second is SCREEN_HELP + 1
+SCREEN_HELP = 3             # first help page; the others follow (3-5)
 SCREEN_CATEGORY_BASE = 10   # + 10 * category index + page
 SCREEN_SESSIONS = 200
 SCREEN_PACKS = 201
@@ -130,16 +130,23 @@ Ctrl mappings:
 - `−` -> `_`; `+` -> `|`; `.` -> `;`
 - `1` `2` `3` -> `!` `@` `#`
 - `4` `5` `6` `9` `0` -> `<` `>` `'` `"` `%`
+
+**0** next page
+""",
+    """\
+## Shift and math keys
 Shift mappings:
 - `÷` -> `\\`; `−` -> `d/dx` (`\\frac{d}{dx}`)
 - `+` -> `\\int `; letters -> upper case
 Esc cancels latched ctrl/shift or the menu.
 
-## Math keys
+**Math keys**
 - `x²` types `^2`; with ctrl `\\sqrt{`
 - fraction key types `\\frac{`; with ctrl `}{`
 - `e^x` `10^x` `trig` type `e^` `10^` `\\sin(`
 - With ctrl: `\\ln(` `\\log(` `\\cos(`
+
+**0** back to the menu
 """,
 ]
 HELP_TEXT = "\n".join(HELP_PAGES)  # part of the menu version

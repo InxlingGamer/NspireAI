@@ -13,13 +13,12 @@ from pathlib import Path
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
 from .chatgpt_auth import (ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialsBusy, DIRECT_SCOPE, HTTP,
-                           RESOURCE, Reply, SIGNIN, log_error)
+                           RESOURCE, Reply, SIGNIN, USAGE_FILE, log_error)
 from .http_limits import ResponseLimitError, bounded_body_chunks
 from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 from .usage import RATE_LIMITS_EVENT, UsageTracker, UsageUnavailable
 
 USAGE_LIMIT_PAUSE_SECONDS = 60
-USAGE_FILE = "usage.json"
 MAX_SSE_EVENT_BYTES = 1024 * 1024
 TEXT_DELTA_EVENTS = ("response.output_text.delta", "response.refusal.delta")
 FINAL_TEXT_FIELDS = {"output_text": "text", "refusal": "refusal"}

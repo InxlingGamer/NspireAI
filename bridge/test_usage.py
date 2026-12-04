@@ -422,6 +422,47 @@ class BackendUsageTests(unittest.TestCase):
             saved = ChatGPTPlanBackend(auth=ChatGPTAuth(store=store), save_usage=True).usage.path
             self.assertEqual(saved, Path(folder) / "cache" / "usage.json")
 
+    def test_forget_account_removes_saved_usage(self):
+        from bridge.chatgpt_auth import CredentialStore
+        with tempfile.TemporaryDirectory() as folder:
+            store = CredentialStore(Path(folder) / "chatgpt")
+            saved = Path(folder) / "cache" / "usage.json"
+            saved.parent.mkdir()
+            for signed_in in (False, True):
+                saved.write_text("{}", encoding="utf-8")
+                if signed_in:
+                    store.home.mkdir(exist_ok=True)
+                    (store.home / "active").write_text("account-0", encoding="ascii")
+                store.forget(unreadable=True)
+                self.assertFalse(saved.exists())
+
+    def test_other_threads_still_wait_for_the_credentials(self):
+        import threading
+        from bridge.chatgpt_auth import CredentialStore
+        with tempfile.TemporaryDirectory() as folder:
+            store = CredentialStore(Path(folder) / "chatgpt")
+            held, release, got = threading.Event(), threading.Event(), []
+
+            def hold():
+                with store.locked():
+                    held.set()
+                    release.wait(5)
+
+            def wait():
+                with store.locked(timeout=0.01):
+                    got.append(True)
+            holder = threading.Thread(target=hold)
+            holder.start()
+            held.wait(5)
+            waiter = threading.Thread(target=wait)
+            waiter.start()
+            waiter.join(0.3)
+            self.assertTrue(waiter.is_alive())     # waits rather than failing as busy
+            release.set()
+            holder.join()
+            waiter.join(5)
+            self.assertEqual(got, [True])
+
     def test_report_from_previous_account_is_dropped(self):
         self.stream(events=[dict(type="response.output_text.delta", delta="a"),
                             {"type": "codex.rate_limits", "rate_limits": {"primary": {"used_percent": 99}}}])

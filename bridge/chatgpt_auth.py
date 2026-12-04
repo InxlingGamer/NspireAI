@@ -90,6 +90,9 @@ def redact(value, secrets_to_hide=()):
     return value
 
 
+USAGE_FILE = "usage.json"   # in <home>/cache; written by bridge/usage.py
+
+
 class CredentialsBusy(ChatGPTError):
     """Another thread or process holds the credentials."""
 
@@ -267,11 +270,12 @@ class CredentialStore:
 
     @contextmanager
     def locked(self, timeout=30, prepare=True):
-        """Hold the credentials for this thread and process. ``timeout=0``
-        tries once and raises CredentialsBusy if another holder has them.
-        ``prepare=False`` skips creating and securing the folder (which can run
-        Windows tools) for a quick read."""
-        if not (self.lock.acquire(timeout=timeout) if timeout > 0 else self.lock.acquire(blocking=False)):
+        """Hold the credentials for this thread and process. Another thread of
+        this process is waited for (a browser sign-in can hold them for minutes)
+        and another process for ``timeout`` seconds. ``timeout=0`` tries once and
+        raises CredentialsBusy if anyone holds them. ``prepare=False`` skips
+        creating and securing the folder (which can run Windows tools)."""
+        if not self.lock.acquire(blocking=timeout > 0):
             raise CredentialsBusy("ChatGPT credentials are busy; try again.")
         try:
             if prepare:
@@ -405,7 +409,7 @@ class CredentialStore:
             try:
                 name = self._active_name()
             except FileNotFoundError:
-                return
+                return     # (the finally below still removes saved usage)
             except (OSError, ValueError):
                 if not unreadable:
                     raise
@@ -420,6 +424,15 @@ class CredentialStore:
             (self.home / "active").unlink(missing_ok=True)
         except (OSError, ValueError):
             raise ChatGPTError("Could not remove the ChatGPT account from this PC.") from None
+        finally:
+            self._forget_usage()
+
+    def _forget_usage(self):
+        """The plan usage the bridge saved for this account (bridge/usage.py)."""
+        try:
+            (self.home.parent / "cache" / USAGE_FILE).unlink(missing_ok=True)
+        except OSError:
+            log.warning("Could not remove the saved plan usage.")
 
 
 class AuthAttempt:

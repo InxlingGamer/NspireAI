@@ -141,6 +141,7 @@ you choose to share them:
   last hit the usage limit, and a 16-character one-way key of the signed-in
   account so another account's numbers are not shown. It holds no account IDs
   or tokens, and NspireAI makes no extra request to get these numbers.
+  Forget account deletes it.
 - `env`: settings, extra instructions and command-line provider options;
   `NSPIREAI_ENV` can put this file elsewhere. It is plain text, not DPAPI encrypted.
 - `settings.json`, `app.json`: bridge/web and desktop preferences;

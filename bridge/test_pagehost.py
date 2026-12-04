@@ -728,11 +728,14 @@ class PageHostTests(unittest.TestCase):
             self.host._refresh_words()
         refresh.assert_called_once_with()
 
-    def test_help_page_one_fits_before_cropping(self):
+    def test_help_pages_fit_before_cropping(self):
         cfg = self.host.render.RenderConfig(**{**self.host.cfg.__dict__, "width": MENU_WIDTH,
                                               "max_height": 3000, "font_size": 12})
-        image = self.host.render.render_markdown(HELP_PAGES[0], cfg)
-        self.assertLessEqual(image.height, MENU_HEIGHT)
+        for index, text in enumerate(HELP_PAGES):
+            with self.subTest(page=index):
+                image = self.host.render.render_markdown(text, cfg)
+                self.assertLessEqual(image.height, MENU_HEIGHT)
+        self.assertLessEqual(3 + len(HELP_PAGES), 10)   # help ids stay below the category pages
 
 
 class FakeWeb(WebTools):

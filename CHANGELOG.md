@@ -9,6 +9,8 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - First public release, planned as 2.1.0.
 - Calculator setup checklist, compatibility check, and in-app file installation.
 - OpenAI API key option in Settings.
+- Calculator **Menu → 6 Usage**: how much of your ChatGPT plan's usage limits
+  is left and when each resets, as ChatGPT reports them with its answers.
 
 ### Changed
 
