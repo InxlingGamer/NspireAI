@@ -823,6 +823,18 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.backend.complete(self.messages), "answer")
         self.assertEqual(self.sleeps, [2])
 
+    def test_stream_overloaded_error_retries_then_says_unavailable(self):
+        overloaded = (Reply(200, {}), [dict(type="error", error={"code": "server_is_overloaded"})])
+        self.http.streams = [overloaded, completed()]
+        with self.assertLogs("bridge.chatgpt_auth", level="WARNING"):
+            self.assertEqual(self.backend.complete(self.messages), "answer")
+        self.assertEqual(self.sleeps, [2])
+        self.sleeps.clear()
+        self.http.streams = [overloaded, overloaded, overloaded]
+        with self.assertLogs("bridge.chatgpt_auth", level="WARNING"),                 self.assertRaisesRegex(ChatGPTError, "temporarily unavailable"):
+            self.backend.complete(self.messages)
+        self.assertEqual(self.sleeps, [2, 5])
+
     def test_reasoning_fallback_cached(self):
         self.http.streams = [failure("subscription_sharing_unsupported_capability", param="reasoning.effort"),
                              completed(), completed()]

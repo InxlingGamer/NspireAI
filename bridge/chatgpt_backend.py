@@ -291,8 +291,9 @@ class ChatGPTPlanBackend:
                             if not isinstance(error, dict):
                                 error = {"code": "stream_error"}
                             code = error.get("code", "")
+                            # Busy-service errors inside a 200 stream retry like an HTTP 503.
                             status = 503 if code in ("subscription_sharing_usage_unavailable",
-                                "subscription_sharing_user_unavailable") else response.status_code
+                                "subscription_sharing_user_unavailable", "server_is_overloaded")                                 else response.status_code
                             diagnostic = log_error(Reply(response.status_code, event, response.headers),
                                 tuple(record.get(k) for k in ("access_token", "refresh_token", "id_token")))
                             if diagnostic.get("code"):
