@@ -2,8 +2,8 @@
 
 Chat with AI from your TI-Nspire CX II CAS over USB using the NspireAI Windows app.
 
-<!-- TODO: photo -->
-<!-- ![NspireAI running on a TI-Nspire CX II CAS](docs/images/calculator.jpg) -->
+![A word problem worked out with rendered math on the calculator](docs/images/calculator-word-problem.png)
+![A short history answer on the calculator](docs/images/calculator-history.png)
 
 **Beta · Windows 10/11 · TI-Nspire CX II CAS**
 
@@ -22,9 +22,6 @@ Chat with AI from your TI-Nspire CX II CAS over USB using the NspireAI Windows a
 5. [Start the bridge](docs/INSTALL.md#everyday-use), then open **Home → My Documents → nspire_ai** on the calculator.
 
 ## Features
-
-![A word problem worked out with rendered math on the calculator](docs/images/calculator-word-problem.png)
-![A short history answer on the calculator](docs/images/calculator-history.png)
 
 - Rendered math in replies and a math preview as you type.
 - English word suggestions on the calculator.
