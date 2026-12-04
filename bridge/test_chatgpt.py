@@ -529,8 +529,8 @@ class DiskStoreTests(unittest.TestCase):
         store = CredentialStore(self.home)
         with patch.object(chatgpt_auth, "MAX_CREDENTIAL_METADATA_BYTES", 64):
             (self.home / "host-id").write_bytes(b"x" * 65)
-            with self.assertRaisesRegex(ChatGPTError, "host ID"):
-                store.host_id()
+            with store.locked():
+                self.assertEqual(store.host_id(), (self.home / "host-id").read_text())
             (self.home / "active").write_bytes(b"a" * 65)
             with self.assertRaisesRegex(ChatGPTError, "credentials"):
                 store.load()
@@ -541,6 +541,24 @@ class DiskStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ChatGPTError, "credentials"):
                 store.load()
             decrypt.assert_not_called()
+
+    def test_damaged_host_id_is_regenerated_without_losing_api_key(self):
+        from bridge.chatgpt_auth import HOST_ID_FILE
+
+        store = CredentialStore(self.home)
+        key = "sk-proj-" + "A" * 32
+        host_path = self.home / HOST_ID_FILE
+        with patch("bridge.chatgpt_auth.dpapi", side_effect=lambda data, **_: data):
+            store.save_api_key(key)
+            for read in (dict(return_value=b"urn:uuid:invalid"), dict(side_effect=PermissionError)):
+                with self.subTest(read=read), store.locked():
+                    with patch("bridge.chatgpt_auth.read_bytes", **read) as read_bytes:
+                        repaired = store.host_id()
+                        read_bytes.assert_called_once()
+                    self.assertEqual(uuid.UUID(repaired[9:]).version, 4)
+                    self.assertEqual(host_path.read_text(), repaired)
+                    self.assertEqual(store.host_id(), repaired)
+                    self.assertEqual(store.load_api_key(), key)
 
     def test_malformed_credential_records_are_rejected(self):
         store = CredentialStore(self.home)

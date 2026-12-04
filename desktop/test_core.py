@@ -799,6 +799,46 @@ class AccountControllerTests(Base):
         self.assertEqual(notices, [("info", message, "")])
         self.controller.refresh_chat.assert_called_once()
 
+    def test_models_reload_on_account_change_and_ignore_previous_results(self):
+        from desktop.ui import Controller
+
+        controller = self.controller
+        controller.loadModels = Controller.loadModels.__get__(controller)
+        pending = []
+
+        def run(work, done, **kwargs):
+            if work == self.core.models:
+                pending.append(done)
+            else:
+                done(work())
+
+        controller._run = run
+        email = "same@example.com"
+        old = core.ChatStatus(True, email, True, account=("oaiapp_old", "old"))
+        new = core.ChatStatus(True, email, True, account=("oaiapp_new", "new"))
+        with mock.patch.object(self.core, "chat_status", side_effect=[old, new, core.ChatStatus(), old]):
+            controller.refresh_chat()
+            pending.pop(0)([("Old model", "old")])
+            self.assertEqual(controller.models, [{"name": "Old model", "slug": "old"}])
+            controller.loadModels()  # An old-account refresh is still in flight.
+
+            controller.refresh_chat()
+            self.assertEqual(controller.models, [])
+            self.assertEqual(len(pending), 2)
+            pending.pop(0)([("Stale model", "stale")])
+            self.assertEqual(controller.models, [])
+            controller.loadModels()
+            self.assertEqual(len(pending), 1)  # The new-account load is still in flight.
+            pending.pop(0)([("New model", "new")])
+            self.assertEqual(controller.models, [{"name": "New model", "slug": "new"}])
+
+            controller.refresh_chat()
+            self.assertEqual(controller.models, [])
+            self.assertEqual(pending, [])
+            controller.refresh_chat()
+            pending.pop(0)([("Old model", "old")])
+            self.assertEqual(controller.models, [{"name": "Old model", "slug": "old"}])
+
     def test_expired_account_can_be_forgotten(self):
         record = {"client_id": "oaiapp_test", "subject": "old-account"}
 
@@ -818,7 +858,10 @@ class AccountControllerTests(Base):
 
     def test_unreadable_account_can_be_forgotten_without_network_or_losing_api_key(self):
         from bridge.chatgpt_auth import AuthAttempt, ChatGPTAuth, ChatGPTError, CredentialStore
+        from scripts.chatgpt import main
 
+        notices = []
+        self.controller.notice.connect(lambda *args: notices.append(args))
         with mock.patch.object(CredentialStore, "_secure_folder"), \
                 mock.patch("bridge.chatgpt_auth.dpapi", side_effect=ApiKeyTests.fake_dpapi) as dpapi:
             store = CredentialStore(self.home / "chatgpt")
@@ -828,8 +871,10 @@ class AccountControllerTests(Base):
 
             def signout(command, **kwargs):
                 self.assertEqual(command[-1], "signout")
-                self.assertTrue(auth.signout())
-                return mock.Mock(stdout="Signed out.\n", stderr="")
+                with mock.patch("scripts.chatgpt.ChatGPTAuth", return_value=auth), \
+                        mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+                    self.assertEqual(main(["signout"]), 0)
+                return mock.Mock(stdout=output.getvalue(), stderr="")
 
             for damage in ("dpapi", "pointer", "record"):
                 with self.subTest(damage=damage):
@@ -851,6 +896,7 @@ class AccountControllerTests(Base):
                         self.assertTrue(self.controller.state["chatError"])
                         self.controller.signOut()
 
+                    self.assertIn("disconnect NspireAI in ChatGPT settings.", notices[-1][1])
                     self.assertFalse(self.controller.state["canForgetAccount"])
                     self.assertFalse(self.controller.state["chatError"])
                     self.assertFalse(active_path.exists())

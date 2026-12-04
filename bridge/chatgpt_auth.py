@@ -220,6 +220,7 @@ def dpapi(data: bytes, decrypt=False) -> bytes:
 
 
 API_KEY_FILE = "openai-key.dat"
+HOST_ID_FILE = "host-id"
 API_KEY_FORMAT = re.compile(r"sk-[A-Za-z0-9_-]{16,509}")
 ACCOUNT_NAME_FORMAT = re.compile(r"[0-9a-f]{64}")
 
@@ -321,16 +322,18 @@ class CredentialStore:
             raise ChatGPTError("Could not remove the OpenAI API key.") from None
 
     def host_id(self):
-        path = self.home / "host-id"
-        if not path.exists():
-            self._write("host-id", ("urn:uuid:" + str(uuid.uuid4())).encode("ascii"))
+        """Read or repair the host ID with the credentials locked."""
         try:
-            host_id = read_bytes(path, MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
+            host_id = read_bytes(self.home / HOST_ID_FILE, MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
             if not host_id.startswith("urn:uuid:") or uuid.UUID(host_id[9:]).urn != host_id:
                 raise ValueError("invalid host ID")
-            return host_id
         except (OSError, ValueError):
-            raise ChatGPTError("Cannot read the ChatGPT host ID; check the PC configuration.") from None
+            host_id = uuid.uuid4().urn
+            try:
+                self._write(HOST_ID_FILE, host_id.encode("ascii"))
+            except OSError:
+                raise ChatGPTError("Cannot save the ChatGPT host ID; check the PC configuration.") from None
+        return host_id
 
     def _active_name(self):
         name = read_bytes(self.home / "active", MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
@@ -400,7 +403,7 @@ class CredentialStore:
             else:
                 (self.home / (name + ".dat")).unlink(missing_ok=True)
             if unreadable:
-                (self.home / "host-id").unlink(missing_ok=True)
+                (self.home / HOST_ID_FILE).unlink(missing_ok=True)
             (self.home / "active").unlink(missing_ok=True)
         except (OSError, ValueError):
             raise ChatGPTError("Could not remove the ChatGPT account from this PC.") from None
@@ -585,7 +588,7 @@ class ChatGPTAuth:
                 record = self.store.load()
             except ChatGPTError:
                 self.store.forget(unreadable=True)
-                return True
+                return False
             confirmed = not record.get("refresh_token")
             try:
                 if record.get("refresh_token"):

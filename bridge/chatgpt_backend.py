@@ -296,8 +296,8 @@ class ChatGPTPlanBackend:
                 continue
             raise ChatGPTError(self._message(status, error))
 
-    def complete(self, messages, effort=None, tools=None, progress=None, *, chat_exists=None):
-        budget = AnswerBudget(self.clock, chat_exists=chat_exists)
+    def complete(self, messages, effort=None, tools=None, progress=None, *, chat_exists=None, budget=None):
+        budget = budget or AnswerBudget(self.clock, chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
 
     def _complete(self, messages, effort, tools, progress, budget):

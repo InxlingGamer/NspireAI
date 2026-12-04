@@ -155,6 +155,7 @@ class ChatStatus:
     plan_usage: bool = False
     error: str = ""
     can_forget_account: bool = False
+    account: Optional[tuple[str, str]] = None
 
 
 @dataclass
@@ -723,9 +724,11 @@ class AppCore:
             store = CredentialStore(self.home / "chatgpt")
             with store.locked():
                 record = store.load()
-            return ChatStatus(bool(record.get("refresh_token")), str(record.get("email") or ""),
+            signed_in = bool(record.get("refresh_token"))
+            return ChatStatus(signed_in, str(record.get("email") or ""),
                               DIRECT_SCOPE in record.get("scopes", []),
-                              can_forget_account=bool(record.get("client_id") or record.get("subject")))
+                              can_forget_account=bool(record.get("client_id") or record.get("subject")),
+                              account=(record["client_id"], record.get("subject", "")) if signed_in else None)
         except Exception as exc:  # never let a damaged token file break the window
             return ChatStatus(error=f"{type(exc).__name__}: {exc}",
                               can_forget_account=store is not None and store.has_saved_account())

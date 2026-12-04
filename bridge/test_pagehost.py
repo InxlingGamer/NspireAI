@@ -483,6 +483,48 @@ class PageHostTests(unittest.TestCase):
         self.assertEqual([m["role"] for m in session.messages], ["user", "assistant"])
         self.assertEqual(session.messages[0]["content"], "x^2=4")  # tags stripped
 
+    def test_answer_budget_includes_queue_and_context_preparation(self):
+        import threading
+
+        from bridge.bridge import OpenAIBackend
+        from bridge.model_limits import AnswerBudget, MAX_ANSWER_SECONDS
+        from bridge.test_navnet_bridge import OP_REQUEST, PageDispatchTests, make_bridge
+
+        received_at, queue_seconds, preparation_seconds, model_seconds = 100, 1, 20, 222
+        now = [received_at]
+        remaining = []
+
+        def prepare(*args):
+            now[0] += preparation_seconds
+            return [{"role": "user", "content": "question"}]
+
+        def respond(messages, budget):
+            remaining.append(budget.deadline - now[0])
+            now[0] += model_seconds
+            return budget.add("too late")
+
+        backend = OpenAIBackend.__new__(OpenAIBackend)
+        backend._answer_lock = threading.Lock()
+        backend._response = respond
+        self.host.backend = backend
+        bridge, _, _ = make_bridge()
+        bridge.page_host = self.host
+        bridge.page_host_lock = threading.Lock()
+        bridge.backend_lock = threading.Lock()
+        bridge.conversation_id = bridge.page_conversation = 7
+        bridge.ui_executor = PageDispatchTests.Inline()
+        bridge.executor = PageDispatchTests.Inline()
+        with patch("bridge.navnet_bridge.AnswerBudget", side_effect=lambda: AnswerBudget(lambda: now[0])), \
+                patch.object(self.host, "_context", side_effect=prepare), \
+                self.assertLogs("nspireai.pagehost", level="ERROR"):
+            bridge.handle(OP_REQUEST, 1, 7, b"question")
+            now[0] += queue_seconds
+            bridge.ui_executor.run()
+            bridge.executor.run()
+        self.assertEqual(remaining, [MAX_ANSWER_SECONDS - queue_seconds - preparation_seconds])
+        self.assertIn(b"ChatGPT answer timed out", [f[3] for f in self.sent if f[0] == OP_ERROR])
+        self.assertEqual([m["role"] for m in self.host.store.active().messages], ["user"])
+
     def test_context_is_kept_per_session(self):
         self.host.on_hello(7, b"v=2;n=0;sid=0;mv=0")
         self.host.on_request(1, b"first question")

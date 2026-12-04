@@ -104,9 +104,9 @@ class OpenAIBackend:
         return answer
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None, *, chat_exists=None) -> str:
+                 progress=None, *, chat_exists=None, budget=None) -> str:
         """Complete the page host's prepared messages without changing legacy history."""
-        budget = AnswerBudget(chat_exists=chat_exists)
+        budget = budget or AnswerBudget(chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._response, messages, budget)
 
     def _response(self, messages, budget):
@@ -217,14 +217,14 @@ class ChatCompletionsBackend:
         return {}
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None, *, chat_exists=None) -> str:
+                 progress=None, *, chat_exists=None, budget=None) -> str:
         """Stateless completion: the caller (page host) owns the history.
 
         `tools` is a session of bridge/webtools.py: the model may search the
         web and read pages before it answers; `progress(note)` is told what
         it looks up.
         """
-        budget = AnswerBudget(self.clock, chat_exists=chat_exists)
+        budget = budget or AnswerBudget(self.clock, chat_exists=chat_exists)
         return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
 
     def _complete(self, messages, effort, tools, progress, budget):
@@ -388,7 +388,7 @@ class SetupNeededBackend:
         return real.answer(prompt) if real is not None else self.message
 
     def complete(self, messages: list[dict], effort: Optional[str] = None, tools=None,
-                 progress=None, *, chat_exists=None) -> str:
+                 progress=None, *, chat_exists=None, budget=None) -> str:
         real = self._ready()
         if real is None:
             raise SetupNeeded(self.message)
@@ -396,7 +396,10 @@ class SetupNeededBackend:
         if tools is not None:
             options.update(tools=tools, progress=progress)
         if getattr(real, "supports_chat_binding", False) is True:
-            options["chat_exists"] = chat_exists
+            if budget is None:
+                options["chat_exists"] = chat_exists
+            else:
+                options["budget"] = budget
         return real.complete(messages, **options)
 
     def reset(self) -> None:

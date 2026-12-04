@@ -24,6 +24,7 @@ import re
 from .bridge import SetupNeeded
 from .contextpacks import ContextPacks, context_instructions
 from .localfiles import read_web_settings
+from .model_limits import AnswerBudget
 from .protocol import (
     OP_BLOCK,
     OP_CLEAR,
@@ -697,8 +698,10 @@ class PageHost:
             return session.id, session.created, self.page
 
     def on_request(self, request_id: int, payload: bytes, binding=None,
-                   live: Callable[[], bool] = lambda: True) -> None:
+                   live: Callable[[], bool] = lambda: True, *, budget=None) -> None:
         """Answer one question.  Runs on the bridge's worker thread."""
+        if budget is None:
+            budget = AnswerBudget()
         session_id, created, page = self.bind_request() if binding is None else binding
 
         def current_page() -> bool:
@@ -718,6 +721,8 @@ class PageHost:
         def web_permitted() -> bool:
             with self.lock:
                 return self.web_enabled and chat_exists()
+
+        budget.chat_exists = chat_exists
 
         tags, text = parse_tags(payload.decode("utf-8", "replace"))
         text = text.strip()
@@ -769,7 +774,9 @@ class PageHost:
         try:
             if not current_page():
                 return
-            answer = self._complete(messages, effort, tools, progress, chat_exists=chat_exists)
+            budget.check()
+            answer = self._complete(messages, effort, tools, progress, budget=budget)
+            budget.check()
         except SetupNeeded as exc:
             # Shown in full, but not part of the conversation.
             with self.lock:
@@ -850,7 +857,7 @@ class PageHost:
         return instructions + messages
 
     def _complete(self, messages: list[dict], effort: Optional[str], tools=None,
-                  progress: Optional[Callable[[str], None]] = None, *, chat_exists=None) -> str:
+                  progress: Optional[Callable[[str], None]] = None, *, budget: AnswerBudget) -> str:
         complete = getattr(self.backend, "complete", None)
         if not callable(complete):
             return self.backend.answer(messages[-1]["content"])
@@ -858,7 +865,7 @@ class PageHost:
         if tools is not None:
             options.update(tools=tools, progress=progress)
         if getattr(self.backend, "supports_chat_binding", False) is True:
-            options["chat_exists"] = chat_exists
+            options["budget"] = budget
         return complete(messages, **options)
 
     # ----- word suggestions ----------------------------------------------

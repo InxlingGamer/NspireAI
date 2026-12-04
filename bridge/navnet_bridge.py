@@ -30,6 +30,7 @@ from typing import Optional
 
 from .bridge import DEFAULT_OPENAI_MODEL, make_backend, split_think_prefix
 from .deadlines import DeadlineReader
+from .model_limits import AnswerBudget
 from .protocol import (
     OP_ACTION,
     OP_BYE,
@@ -578,6 +579,7 @@ class NavNetBridge:
             return
         if opcode != OP_REQUEST:
             return
+        budget = AnswerBudget() if self.page_conversation == conversation_id else None
         with self.request_lock:
             if key in self.processed or key in self.canceled or key in self.in_flight:
                 return
@@ -590,10 +592,10 @@ class NavNetBridge:
         if self.conversation_id != conversation_id:
             self.conversation_id = conversation_id
             self._queue_backend_reset()
-        if self.page_conversation == conversation_id:
+        if budget is not None:
             # Serialize session binding with earlier menu actions on arrival.
             # Only the bound question waits behind earlier model calls.
-            self.ui_executor.submit(self._bind_page_request, key, payload, self.page_epoch)
+            self.ui_executor.submit(self._bind_page_request, key, payload, self.page_epoch, budget)
         else:
             self.executor.submit(self._answer, key, payload)
 
@@ -665,7 +667,7 @@ class NavNetBridge:
             self.in_flight.discard(key)
             self.active_cancellations.discard(key)
 
-    def _bind_page_request(self, key, payload, epoch) -> None:
+    def _bind_page_request(self, key, payload, epoch, budget) -> None:
         if epoch is not self.page_epoch or not self._request_live(key):
             self._finish_request(key)
             return
@@ -674,7 +676,7 @@ class NavNetBridge:
             if host is None:
                 self.executor.submit(self._answer, key, payload)
             else:
-                self.executor.submit(self._page_request, key, payload, host.bind_request(), epoch)
+                self.executor.submit(self._page_request, key, payload, host.bind_request(), epoch, budget)
         except Exception as exc:
             print(f"page request binding failed: {type(exc).__name__}", file=sys.stderr, flush=True)
             try:
@@ -683,7 +685,7 @@ class NavNetBridge:
             finally:
                 self._finish_request(key)
 
-    def _page_request(self, key: tuple[int, int], payload: bytes, binding, epoch) -> None:
+    def _page_request(self, key: tuple[int, int], payload: bytes, binding, epoch, budget=None) -> None:
         conversation_id, request_id = key
 
         def live():
@@ -692,7 +694,7 @@ class NavNetBridge:
         try:
             with self.backend_lock:
                 if live():
-                    self.page_host.on_request(request_id, payload, binding, live)
+                    self.page_host.on_request(request_id, payload, binding, live, budget=budget)
             self.processed.add(key)
         except Exception as exc:
             print(f"page request failed: {type(exc).__name__}", file=sys.stderr, flush=True)

@@ -88,6 +88,9 @@ class Controller(QObject):
         self._log_size = -1
         self._context_packs: list = []
         self._models: list = []
+        self._models_account = None
+        self._model_request = None
+        self._chat_status_request = None
         self._applied_env = None
         self._version = version_info()
         self._polling = False
@@ -212,14 +215,25 @@ class Controller(QObject):
     def refresh_chat(self):
         if self._state["useApiKey"]:
             return
+        request = self._chat_status_request = object()
 
         def done(chat):
+            if request is not self._chat_status_request:
+                return
             using_api = self._state["useApiKey"]
+            account = chat.account if chat.signed_in and chat.plan_usage else None
+            account_changed = account != self._models_account
+            if account_changed:
+                self._models_account = account
+                self._model_request = None
+                self._models = []
             self._set(signedIn=chat.signed_in, email=chat.email, planUsage=chat.plan_usage,
                       canForgetAccount=chat.can_forget_account,
                       chatError=chat.error, chatChecked=not chat.error,
                       planNoticePending=bool(not using_api and chat.signed_in and chat.plan_usage
                       and not self.core.app_settings().get("plan_notice_shown", False)))
+            if account_changed:
+                self.modelsChanged.emit()
             self._update_setup()
             if not using_api and chat.signed_in and chat.plan_usage and not self._models:
                 self.loadModels()
@@ -405,17 +419,22 @@ class Controller(QObject):
 
     @Slot()
     def loadModels(self):
+        if (self._state["useApiKey"] or not self._state["signedIn"] or not self._state["planUsage"]
+                or self._model_request is not None):
+            return
+        request = self._model_request = object()
+
         def done(models):
-            self._loading_models = False
+            if request is not self._model_request:
+                return
+            self._model_request = None
             self._models = [{"name": name, "slug": slug} for name, slug in models]
             self.modelsChanged.emit()
 
         def failed():
-            self._loading_models = False
-        if (not self._state["useApiKey"] and self._state["signedIn"]
-                and not getattr(self, "_loading_models", False)):
-            self._loading_models = True
-            self._run(self.core.models, done, failed=failed, quiet=True)
+            if request is self._model_request:
+                self._model_request = None
+        self._run(self.core.models, done, failed=failed, quiet=True)
 
     @Slot(str, str)
     def setEnv(self, key, value):
