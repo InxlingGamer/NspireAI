@@ -24,7 +24,6 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from bridge.chatgpt_auth import (AuthAttempt, ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialStore,
-    CredentialsBusy,
     DIRECT_SCOPE, ISSUER, RESOURCE, TOKEN, TERMINAL_REFRESH, SIGNIN, Reply, dpapi, log_error)
 from bridge.chatgpt_backend import ChatGPTPlanBackend, InferenceHTTP, NO_RETRY, USAGE_LIMIT_PAUSE_SECONDS, sse_events
 from bridge.model_limits import AnswerBudget
@@ -53,13 +52,9 @@ class MemoryStore:
         self.writes = 0
 
     @contextmanager
-    def locked(self, timeout=30, prepare=True):
-        if not self.lock.acquire(timeout=timeout) if timeout > 0 else not self.lock.acquire(blocking=False):
-            raise CredentialsBusy("ChatGPT credentials are busy; try again.")
-        try:
+    def locked(self):
+        with self.lock:
             yield
-        finally:
-            self.lock.release()
 
     def load(self):
         return copy.deepcopy(self.record)
@@ -72,9 +67,6 @@ class MemoryStore:
 
     def forget(self):
         self.record = {}
-
-    def has_saved_account(self):
-        return bool(self.record)
 
 
 class FakeHTTP:
@@ -711,6 +703,14 @@ class BackendTests(unittest.TestCase):
         self.store.save(credentials(subject="other"))
         self.backend.list_models()
         self.assertEqual(len(self.http.requests), 2)
+
+    def test_sse_huge_integer_does_not_fail_the_stream(self):
+        big = "9" * 5000
+        lines = ['data: {"type":"x.extra","value":' + big + '}', "",
+                 'data: {"type":"response.output_text.delta","delta":"A","sequence_number":3}', ""]
+        events = list(sse_events(lines))
+        self.assertEqual(events[0]["value"], float("inf"))
+        self.assertEqual(events[1]["sequence_number"], 3)
 
     def test_sse_multiline_comments_and_deltas(self):
         lines = [": keepalive", "event: ignored", 'data: {"type":"response.output_text.delta",',

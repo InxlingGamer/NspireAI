@@ -728,6 +728,18 @@ class PageHostTests(unittest.TestCase):
             self.host._refresh_words()
         refresh.assert_called_once_with()
 
+    def test_static_menus_leave_room_for_chats_and_packs(self):
+        from bridge.pagehost import DYNAMIC_SCREENS, PAGE_MAX_SCREENS
+        many = [[Mock(display=f"item {n}", type="insert", text="x")] for n in range(40)]
+        with patch.object(self.host.commands, "pages", return_value=many),                 self.assertLogs("nspireai.pagehost", level="WARNING") as logs:
+            screens = self.host.build_screens()
+        self.assertIn("command pages left out", str(logs.output))
+        self.assertLessEqual(len(screens) + len(DYNAMIC_SCREENS), PAGE_MAX_SCREENS)
+        ids = {screen[0] for screen in screens}
+        self.assertIn(SCREEN_ROOT, ids)
+        for index in range(len(self.host.commands.categories[:5])):
+            self.assertIn(10 + 10 * index, ids)   # every root entry keeps its first page
+
     def test_help_pages_fit_before_cropping(self):
         cfg = self.host.render.RenderConfig(**{**self.host.cfg.__dict__, "width": MENU_WIDTH,
                                               "max_height": 3000, "font_size": 12})

@@ -90,13 +90,6 @@ def redact(value, secrets_to_hide=()):
     return value
 
 
-USAGE_FILE = "usage.json"   # in <home>/cache; written by bridge/usage.py
-
-
-class CredentialsBusy(ChatGPTError):
-    """Another thread or process holds the credentials."""
-
-
 class Reply:
     def __init__(self, status, body, headers=None):
         self.status_code, self.body, self.headers = status, body, headers or {}
@@ -269,32 +262,22 @@ class CredentialStore:
         self._secure_folder()
 
     @contextmanager
-    def locked(self, timeout=30, prepare=True):
-        """Hold the credentials for this thread and process. Another thread of
-        this process is waited for (a browser sign-in can hold them for minutes)
-        and another process for ``timeout`` seconds. ``timeout=0`` tries once and
-        raises CredentialsBusy if anyone holds them. ``prepare=False`` skips
-        creating and securing the folder (which can run Windows tools)."""
-        if not self.lock.acquire(blocking=timeout > 0):
-            raise CredentialsBusy("ChatGPT credentials are busy; try again.")
-        try:
-            if prepare:
-                self._ensure_folder()
-            deadline = time.monotonic() + timeout
+    def locked(self):
+        with self.lock:
+            self._ensure_folder()
+            deadline = time.monotonic() + 30
             while True:
                 try:
                     lock = InstanceLock(self.home / "credentials.lock")
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise CredentialsBusy("ChatGPT credentials are busy; try again.") from None
+                        raise ChatGPTError("ChatGPT credentials are busy; try again.") from None
                     time.sleep(0.05)
             try:
                 yield
             finally:
                 lock.close()
-        finally:
-            self.lock.release()
 
     def _write(self, name, data):
         self._ensure_folder()
@@ -409,7 +392,7 @@ class CredentialStore:
             try:
                 name = self._active_name()
             except FileNotFoundError:
-                return     # (the finally below still removes saved usage)
+                return
             except (OSError, ValueError):
                 if not unreadable:
                     raise
@@ -424,15 +407,6 @@ class CredentialStore:
             (self.home / "active").unlink(missing_ok=True)
         except (OSError, ValueError):
             raise ChatGPTError("Could not remove the ChatGPT account from this PC.") from None
-        finally:
-            self._forget_usage()
-
-    def _forget_usage(self):
-        """The plan usage the bridge saved for this account (bridge/usage.py)."""
-        try:
-            (self.home.parent / "cache" / USAGE_FILE).unlink(missing_ok=True)
-        except OSError:
-            log.warning("Could not remove the saved plan usage.")
 
 
 class AuthAttempt:

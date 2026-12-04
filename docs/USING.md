@@ -25,7 +25,7 @@ Type using the letters marked on the keys. Tap **Ctrl** or **Shift** and then th
 
 ![The Menu on the calculator](images/calculator-menu.png)
 
-Press **Menu**, then the number next to an item. The default menu has **1 Math**, **2 Language**, **3 Code**, **4 Study** and **5 LaTeX**. Some items insert text. Others select a prompt that is applied when you press **Enter**. **6** shows your ChatGPT plan usage, **7** toggles web search when available, **8** opens chats and **9** opens Help. Press **Esc** to close a menu.
+Press **Menu**, then the number next to an item. The default menu has **1 Math**, **2 Language**, **3 Code**, **4 Study** and **5 LaTeX**. Some items insert text. Others select a prompt that is applied when you press **Enter**. **7** toggles web search when available, **8** opens chats and **9** opens Help. Press **Esc** to close a menu.
 
 ## Chats
 
@@ -48,10 +48,6 @@ Type at least two letters of a word. With suggestions on, a numbered list can ap
 ## Reasoning effort
 
 Press **Var** to cycle **off → low → high → max**. The title bar shows the current choice after `th:`. For ChatGPT sign-in, **off** uses the PC's **Reasoning** setting and **max** is sent as **high**. Model support can vary. A higher setting can take longer. The desktop API key mode uses the model's default reasoning.
-
-## Plan usage
-
-With ChatGPT sign-in, **Menu → 6** shows how much is left of each usage limit ChatGPT reports for your plan, such as the 5-hour and weekly limits, and when each one resets. ChatGPT can send these numbers with its answers, so the screen shows them as of its last report and says when that was. It also shows when NspireAI last hit a limit, unless that was over a day ago and a newer report has come in since. OpenAI doesn't document these numbers and can change or stop them; the screen then shows only what NspireAI saw and the link to [ChatGPT's usage page](https://chatgpt.com/settings/usage). With an OpenAI API key, see your [API usage page](https://platform.openai.com/usage) instead. Press **0** to go back.
 
 ## Web search
 
