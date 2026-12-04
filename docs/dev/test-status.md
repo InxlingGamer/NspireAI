@@ -4505,3 +4505,15 @@ looping; the OS stopped scheduling them.
 The October soak (4 Hz keepalive) died at 2 h 06. This one had 8 times fewer
 idle packets and died sooner, so the packet count is unlikely to be the cause.
 Reset needed (reset button, then the Ndless installer again).
+
+## 2026-12-04: idle auto-close passes on the handheld
+
+Fix: the page closes itself through the Esc exit after 20 minutes without a
+key press or a pending answer, with a warning a minute before (page
+`18c93bcc…`, alloc 53,484 of 60,000; Zehn, memory and syscall checks pass;
+uploaded with SHA-256 readback after a reset and the Ndless installer).
+
+Opened at 00:25:20 and left alone. The warning was on screen at 19.5 minutes,
+the page closed itself with BYE at 19.97 minutes, and the calculator then
+stayed connected with the page closed for another 60 minutes (to 01:45, 80
+minutes after opening, past the 73-minute freeze), with no helper restarts.
