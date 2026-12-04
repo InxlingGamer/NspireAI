@@ -5,10 +5,15 @@ import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Device selection and copy decisions shared by the remote commands. */
 final class CalculatorInstall {
     static final String RECHECK_PAGE = "Run Check calculator before replacing NspireAI.";
+    private static final long READBACK_TIMEOUT_MS = 30_000;
     private static final String SHA256 = "SHA-256";
 
     private CalculatorInstall() { }
@@ -70,8 +75,30 @@ final class CalculatorInstall {
         }
     }
 
-    static void verifyUpload(String remote, String want, FileAction receive, FileAction deleteNewFile) throws Exception {
-        String got = readbackHash(receive);
+    static String installReadbackHash(FileAction receive) throws Exception {
+        return installReadbackHash(receive, READBACK_TIMEOUT_MS);
+    }
+
+    static String installReadbackHash(FileAction receive, long timeoutMs) throws Exception {
+        // The TI call can stay blocked even after interrupting the worker.
+        var task = new FutureTask<>(() -> readbackHash(receive));
+        var worker = new Thread(task, "nspire-file-readback");
+        worker.setDaemon(true);
+        worker.start();
+        try {
+            return task.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            throw new TimeoutException(
+                    "The calculator stopped answering; press OK on it if a message is showing, then try again");
+        } catch (ExecutionException failure) {
+            if (failure.getCause() instanceof Exception cause) throw cause;
+            throw failure;
+        } finally {
+            task.cancel(true);
+        }
+    }
+
+    static void verifyUpload(String remote, String want, String got, FileAction deleteNewFile) throws Exception {
         if (got.equals(want)) return;
         var failure = new IllegalStateException("readback mismatch for " + remote + ": " + got + " != " + want);
         if (deleteNewFile != null) {

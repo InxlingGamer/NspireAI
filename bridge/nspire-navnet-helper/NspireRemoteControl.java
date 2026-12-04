@@ -141,10 +141,13 @@ public final class NspireRemoteControl {
         return quoted.append('"').toString();
     }
 
-    private record Check(String folderName, Set<String> files, Boolean page, String pageName,
-                         String pageSha256, String json) { }
+    record Check(String folderName, Set<String> files, Boolean page, String pageName, String jsonFields) {
+        String json(String pageSha256) {
+            return "{" + jsonFields + ",\"pageSha256\":" + jsonValue(pageSha256) + "}";
+        }
+    }
 
-    private static Check check(NavNetCommProxy proxy, INodeID node, String expectedId, String expectedOs) {
+    static Check check(NavNetCommProxy proxy, INodeID node, String expectedId, String expectedOs) {
         INodeInfo info = orNull(() -> proxy.getNodeInfo(node));
         var software = orNull(() -> info.getNodeSWVersionsInfo());
         String id = stableId(info);
@@ -166,9 +169,9 @@ public final class NspireRemoteControl {
         var pageEntry = documents == null ? null : findEntry(documents, NSPIREAI_PAGE, false);
         Boolean page = documents == null ? null : pageEntry != null;
         String pageName = pageEntry == null ? NSPIREAI_PAGE : entryName(pageEntry);
-        String pageSha256 = pageEntry == null ? null : orNull(() -> CalculatorInstall.readbackHash(
-                local -> proxy.receiveFileFromNode(node, pageName, local)));
-        String json = "{\"name\":" + jsonValue(orNull(() -> info.getName()))
+        Long pageSize = pageEntry == null ? null : pageEntry.getSize();
+        if (pageSize != null && pageSize < 0) pageSize = null;
+        String fields = "\"name\":" + jsonValue(orNull(() -> info.getName()))
                 + ",\"id\":" + jsonValue(id)
                 + ",\"nodeType\":" + jsonValue(orNull(() -> info.getNodeTypeCode()))
                 + ",\"hardwareVersion\":" + jsonValue(orNull(() -> info.getHardwareVersion()))
@@ -179,12 +182,12 @@ public final class NspireRemoteControl {
                 + ",\"ndlessFolder\":" + jsonValue(folder)
                 + ",\"ndlessFiles\":" + jsonValue(files)
                 + ",\"page\":" + jsonValue(page)
-                + ",\"pageSha256\":" + jsonValue(pageSha256) + "}";
-        return new Check(folderName, files, page, pageName, pageSha256, json);
+                + ",\"pageSize\":" + jsonValue(pageSize);
+        return new Check(folderName, files, page, pageName, fields);
     }
 
-    private static void printCheck(Check check) {
-        System.out.println("CHECK " + check.json());
+    private static void printCheck(Check check, String pageSha256) {
+        System.out.println("CHECK " + check.json(pageSha256));
     }
 
     private static void verifyConnectedCalculator(NavNetCommProxy proxy, String expectedId) throws Exception {
@@ -193,7 +196,7 @@ public final class NspireRemoteControl {
         CalculatorInstall.verifyIdentity(expectedId, stableId(info));
     }
 
-    private static void install(NavNetCommProxy proxy, INodeID node, String[] args) throws Exception {
+    static void install(NavNetCommProxy proxy, INodeID node, String[] args) throws Exception {
         String expectedId = args[1];
         String expectedOs = args[2];
         File page = new File(args[3]);
@@ -217,11 +220,22 @@ public final class NspireRemoteControl {
         }
 
         Check before = check(proxy, node, expectedId, expectedOs);
-        printCheck(before);
         if (before.files() == null)
             throw new IllegalStateException("Could not list the calculator files. Run Check calculator.");
+        String pageHash = null;
+        if (Boolean.TRUE.equals(before.page())) {
+            try {
+                pageHash = CalculatorInstall.installReadbackHash(
+                        local -> proxy.receiveFileFromNode(node, before.pageName(), local));
+            } catch (TimeoutException timeout) {
+                throw timeout;
+            } catch (Exception ignored) {
+                // An unreadable page still requires replacement confirmation.
+            }
+        }
+        printCheck(before, pageHash);
         String bundledHash = CalculatorInstall.sha256(page.toPath());
-        boolean copyPage = CalculatorInstall.needsPage(before.page(), before.pageSha256(), bundledHash,
+        boolean copyPage = CalculatorInstall.needsPage(before.page(), pageHash, bundledHash,
                 replacePage, pending.get(NSPIREAI_PAGE));
         var journal = new BufferedReader(new InputStreamReader(System.in));
         CalculatorInstall.FileAction deleteNewFile = remote -> {
@@ -244,10 +258,11 @@ public final class NspireRemoteControl {
         }
         if (copyPage) {
             verifyConnectedCalculator(proxy, expectedId);
-            put(proxy, node, page.getPath(), before.pageName(), false, before.page() ? null : deleteNewFile,
+            pageHash = put(proxy, node, page.getPath(), before.pageName(), false, before.page() ? null : deleteNewFile,
                     journal, NSPIREAI_PAGE);
         }
-        printCheck(check(proxy, node, expectedId, expectedOs));
+        Check after = check(proxy, node, expectedId, expectedOs);
+        printCheck(after, Boolean.TRUE.equals(after.page()) ? pageHash : null);
     }
 
     private static void saveScreen(NavNetCommProxy proxy, INodeID node, String path) throws Exception {
@@ -347,7 +362,7 @@ public final class NspireRemoteControl {
     /* Upload a .tns and read it back; the copy on the handheld must match byte
      * for byte.  Remote paths are relative to /documents (e.g. "ndless/x.tns"
      * or "osdump.tns"), the form TI's file service accepts on OS 6.4. */
-    private static void put(NavNetCommProxy proxy, INodeID node, String local, String remote,
+    private static String put(NavNetCommProxy proxy, INodeID node, String local, String remote,
                             boolean createNdless, CalculatorInstall.FileAction deleteNewFile,
                             BufferedReader journal, String journalName) throws Exception {
         File source = new File(local);
@@ -370,14 +385,17 @@ public final class NspireRemoteControl {
                 throw new IllegalStateException("The desktop did not record the pending calculator copy.");
         }
         proxy.sendFileToNode(node, source.getAbsolutePath(), remote);
-        CalculatorInstall.verifyUpload(remote, want, back -> proxy.receiveFileFromNode(node, remote, back),
-                deleteNewFile);
+        CalculatorInstall.FileAction receive = back -> proxy.receiveFileFromNode(node, remote, back);
+        String got = journal == null ? CalculatorInstall.readbackHash(receive)
+                : CalculatorInstall.installReadbackHash(receive);
+        CalculatorInstall.verifyUpload(remote, want, got, deleteNewFile);
         if (journal != null) {
             System.out.println(COPY_VERIFIED + " " + want + " " + jsonValue(journalName));
             System.out.flush();
         } else {
             System.out.println("PUT " + remote + " bytes=" + size + " sha256=" + want + " verified");
         }
+        return want;
     }
 
     private static void usage() {
@@ -400,7 +418,7 @@ public final class NspireRemoteControl {
             INodeID node = waitForNode(proxy);
             String command = args[0];
             if (command.equals("check") && args.length == 1) {
-                printCheck(check(proxy, node, null, null));
+                printCheck(check(proxy, node, null, null), null);
                 return;
             }
             if (command.equals("install") && args.length >= 7
@@ -677,6 +695,11 @@ public final class NspireRemoteControl {
         } catch (Exception error) {
             exitCode = 1;
             System.out.println("ERROR " + error.getMessage());
+            if (error instanceof TimeoutException) {
+                System.out.flush();
+                // The host will reap the TI server. Avoid shutting down a blocked proxy.
+                Runtime.getRuntime().halt(exitCode);
+            }
             throw error;
         } finally {
             /* A timed-out native event call may leave TI's RMI worker blocked

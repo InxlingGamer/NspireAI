@@ -75,15 +75,18 @@ NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
 OLDER_PAGE_HELP = "An older NspireAI is on the calculator; use Install on calculator"
 CHECK_FIRST = "Run Check calculator before installing."
 RECHECK_PAGE = "Run Check calculator before replacing NspireAI."
+PAGE_DIFFERS = "A different NspireAI file is on the calculator. Use Install on calculator again to replace it."
 DIFFERENT_CALCULATOR = "A different calculator is connected; check it again"
 STOP_BRIDGE_FIRST = "Stop the bridge first"
-COPYING_CALCULATOR_FILES = "Copying files to the calculator…"
+COPYING_CALCULATOR_FILES = "Copying files… press OK on the calculator if it asks"
+CALCULATOR_READBACK_TIMEOUT = "The calculator stopped answering; press OK on it if a message is showing, then try again"
 CALCULATOR_REFUSALS = (
     "More than one calculator is connected; unplug the others",
     DIFFERENT_CALCULATOR,
     "The calculator OS changed; check it again",
     "Could not list the calculator files. Run Check calculator.",
     RECHECK_PAGE,
+    CALCULATOR_READBACK_TIMEOUT,
 )
 PAGE_HASH_FORMAT = re.compile(r"[0-9a-f]{64}")
 API_MODEL_FORMAT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
@@ -228,18 +231,20 @@ def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: O
     pending = check.get("pendingCopies", ())
     if any(name.startswith(NDLESS_FOLDER + "/") for name in pending):
         ndless = False
-    page = False if PAGE_NAME in pending else check.get("page")
+    page = check.get("page")
     page_help = ""
     if page is True:
-        digest = check.get("pageSha256")
+        size = check.get("pageSize")
         page = None
-        if isinstance(digest, str) and PAGE_HASH_FORMAT.fullmatch(digest):
+        if type(size) is int and size >= 0:
             try:
-                page = digest == bundled_page_hash(page_file)
-            except UserError:
+                matches = size == page_file.stat().st_size
+            except OSError:
                 pass
-            if page is False:
-                page_help = OLDER_PAGE_HELP
+            else:
+                page = matches and not pending
+                if not matches:
+                    page_help = OLDER_PAGE_HELP
     values = (software, True if check else connected, ndless, page,
               True if api_key_saved else signed_in)
     help_texts = {"install-ndless": NDLESS_HELP, "copy-nspireai-to-the-calculator": page_help}
@@ -270,6 +275,7 @@ class AppCore:
         self.remote = remote
         self._lock = threading.Lock()
         self._settings_lock = threading.Lock()
+        self._different_pages: set[str] = set()  # devices whose page the helper found different
 
     # ----- paths ---------------------------------------------------------
 
@@ -374,7 +380,8 @@ class AppCore:
         result = dict(compatibility(record), time=datetime.now().astimezone().isoformat(timespec="seconds"))
         result.update({field: record[field] if type(record.get(field)) is bool else None
                        for field in ("ndlessFolder", "page")})
-        identity, names, page_hash = (record.get(field) for field in ("id", "ndlessFiles", "pageSha256"))
+        identity, names, page_hash, page_size = (record.get(field) for field in
+                                                ("id", "ndlessFiles", "pageSha256", "pageSize"))
         files = bundled_ndless_files(calculator_files()[1])
         valid_names = isinstance(names, list) and all(isinstance(name, str) for name in names)
         present = {name.casefold() for name in names} if valid_names else set()
@@ -382,6 +389,7 @@ class AppCore:
                              path.name.casefold() in present if valid_names else None) for path in files}
         result.update(id=identity if isinstance(identity, str) and identity.strip() else None,
                       ndlessFiles=[name for name, found in flags.items() if found] if valid_names else None,
+                      pageSize=page_size if result["page"] is True and type(page_size) is int and page_size >= 0 else None,
                       pageSha256=page_hash if isinstance(page_hash, str) and PAGE_HASH_FORMAT.fullmatch(page_hash) else None)
         self.home.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as stream:
@@ -437,12 +445,28 @@ class AppCore:
             settings[PENDING_COPIES_SETTING] = copies
             self._write_app_settings(settings)
 
-    def confirm_page_replacement(self, check: dict) -> bool:
+    def _page_replacement_needed(self, check: dict, page: Path, page_hash: str, pending_hash) -> bool:
+        """Whether copying the page would overwrite a different file. Check reads only the
+        page's size (reading the file pops a dialog on the calculator); the install helper
+        hashes it and refuses a same-size file with other content, which we remember."""
         if check.get("page") is not True:
             return False
-        page_hash = bundled_page_hash(calculator_files()[0])
+        if pending_hash is not None:
+            return pending_hash != page_hash
+        if check.get("pageSha256") is not None:
+            return check["pageSha256"] != page_hash
+        if check.get("id") in self._different_pages:
+            return True
+        size = check.get("pageSize")
+        try:
+            return type(size) is int and size != page.stat().st_size
+        except OSError:
+            raise UserError("Could not read the bundled NspireAI calculator file.") from None
+
+    def confirm_page_replacement(self, check: dict) -> bool:
+        page = calculator_files()[0]
         pending_hash = self._pending_copies(check.get("id")).get(PAGE_NAME)
-        return page_hash not in (check.get("pageSha256"), pending_hash)
+        return self._page_replacement_needed(check, page, bundled_page_hash(page), pending_hash)
 
     def install_calculator(self, progress: Callable[[str], None], *, replace_page: bool = False) -> dict:
         with self._calculator_access():
@@ -454,8 +478,7 @@ class AppCore:
             page_hash = bundled_page_hash(page)
             device = check["id"]
             pending = self._pending_copies(device)
-            replacement_needed = (check.get("page") is True
-                                  and page_hash not in (check.get("pageSha256"), pending.get(PAGE_NAME)))
+            replacement_needed = self._page_replacement_needed(check, page, page_hash, pending.get(PAGE_NAME))
             if replacement_needed and not replace_page:
                 raise UserError(RECHECK_PAGE)
             files = bundled_ndless_files(ndless)
@@ -471,9 +494,15 @@ class AppCore:
                 self._record_copy(device, name, digest, started)
 
             progress(COPYING_CALCULATOR_FILES)
-            output = self._calculator_command("install", device, check["os"], str(page),
-                                              "true" if replacement_needed else "false", retries, *map(str, files),
-                                              timeout=INSTALL_TIMEOUT, on_copy=record_copy)
+            try:
+                output = self._calculator_command("install", device, check["os"], str(page),
+                                                  "true" if replacement_needed else "false", retries,
+                                                  *map(str, files), timeout=INSTALL_TIMEOUT, on_copy=record_copy)
+            except UserError as exc:
+                if str(exc) != RECHECK_PAGE or replacement_needed:
+                    raise
+                self._different_pages.add(device)
+                raise UserError(PAGE_DIFFERS) from None
             try:
                 record = self._check_record(output, count=2)
             except UserError:
@@ -484,6 +513,7 @@ class AppCore:
             if (result["page"] is not True or result["pageSha256"] != page_hash
                     or ndless_present(result, files) is not True):
                 raise UserError("Could not confirm all the files after the copy. Run Check calculator.")
+            self._different_pages.discard(device)
             return result
 
     # ----- the launcher we started (kept across app restarts) ---------------

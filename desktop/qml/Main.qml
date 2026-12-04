@@ -54,7 +54,7 @@ ApplicationWindow {
         property bool replacePage: false
         title: replacePage ? "Replace NspireAI on the calculator?" : "Copy NspireAI to the calculator?"
         contentItem: Label {
-            text: "Close NspireAI on the calculator first."
+            text: "Close NspireAI on the calculator first.\n\nThe calculator will show \"Document Sent\" while files are checked; press OK there each time."
             wrapMode: Text.Wrap
         }
         footer: DialogButtonBox {

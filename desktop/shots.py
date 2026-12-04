@@ -9,18 +9,18 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
-from .core import (CHECK_FIRST, COPY_INTERRUPTED, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR,
-                   PAGE_NAME, RECHECK_PAGE, UserError, bundled_ndless_files, bundled_page_hash,
+from .core import (CALCULATOR_READBACK_TIMEOUT, CHECK_FIRST, COPY_INTERRUPTED, COPYING_CALCULATOR_FILES,
+                   DIFFERENT_CALCULATOR, PAGE_DIFFERS, PAGE_NAME, RECHECK_PAGE, bundled_ndless_files,
                    calculator_files, setup_steps)
 from .support import compatibility
 
 FILES_READY = dict(ndlessFolder=True, ndlessFiles=[path.name for path in bundled_ndless_files(calculator_files()[1])],
-                   page=True)
+                   page=True, pageSha256=None)
 try:
-    FILES_READY["pageSha256"] = bundled_page_hash(calculator_files()[0])
-except UserError:
-    FILES_READY["pageSha256"] = None
-EXAMPLE_OLD_PAGE_SHA256 = "0" * 64
+    FILES_READY["pageSize"] = calculator_files()[0].stat().st_size
+except OSError:
+    FILES_READY["pageSize"] = None
+EXAMPLE_OLD_PAGE_SIZE = (FILES_READY["pageSize"] or 0) + 1
 CONTEXT_CUT_PACKS = [dict(name="Calculus", files=["notes.txt"], tokens=1800, cut=True),
                      dict(name="Linear algebra", files=[], tokens=0, cut=True)]
 SETUP_DONE = setup_steps(ti_found=True, student_running=False, connected=True, check=FILES_READY,
@@ -64,8 +64,8 @@ STATES = {
     "setup-first-run": dict(setupSteps=SETUP_INCOMPLETE, signedIn=False, planUsage=False),
     "setup-missing-ti": dict(setupSteps=SETUP_MISSING_TI, tiFound=False, signedIn=False, planUsage=False),
     "setup-reopened": dict(forceSetup=True, lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
-    "setup-older-page": checked_setup(pageSha256=EXAMPLE_OLD_PAGE_SHA256),
-    "setup-unreadable-page": checked_setup(pageSha256=None),
+    "setup-older-page": checked_setup(pageSize=EXAMPLE_OLD_PAGE_SIZE),
+    "setup-unknown-page-size": checked_setup(pageSize=None),
     "setup-pending-page": checked_setup(pendingCopies=[PAGE_NAME]),
     "check-running": dict(setupSteps=SETUP_INCOMPLETE, busy="check-calculator",
                           calculatorProgress="Checking the calculator…"),
@@ -84,11 +84,8 @@ STATES = {
     "install-unknown": dict(setupSteps=SETUP_INCOMPLETE, lastCheck=checked(None, None)),
     "install-confirm": dict(setupSteps=SETUP_INCOMPLETE,
                             lastCheck=checked("CX II CAS", "6.4.0.74", page=False)),
-    "install-replace": dict(setupSteps=SETUP_INCOMPLETE,
-                            lastCheck=checked("CX II CAS", "6.4.0.74", page=True,
-                                              pageSha256=EXAMPLE_OLD_PAGE_SHA256)),
-    "install-unreadable-page": dict(setupSteps=SETUP_INCOMPLETE,
-                                    lastCheck=checked("CX II CAS", "6.4.0.74", page=True, pageSha256=None)),
+    "install-replace": checked_setup(pageSize=EXAMPLE_OLD_PAGE_SIZE),
+    "install-unknown-page-size": checked_setup(pageSize=None),
     "install-recheck-page": dict(setupSteps=SETUP_INCOMPLETE),
     "install-copying": dict(setupSteps=SETUP_INCOMPLETE, busy="install-calculator",
                             calculatorProgress=COPYING_CALCULATOR_FILES),
@@ -98,6 +95,7 @@ STATES = {
     "check-usb-busy": dict(setupSteps=SETUP_INCOMPLETE),
     "install-success": dict(lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
     "install-failed": dict(setupSteps=SETUP_INCOMPLETE),
+    "install-readback-timeout": checked_setup(pendingCopies=[PAGE_NAME]),
     "api-ready": dict(useApiKey=True, apiKeySaved=True, signedIn=False, planUsage=False),
     "api-no-key": dict(useApiKey=True, setupSteps=SETUP_INCOMPLETE, signedIn=False, planUsage=False),
     "api-restart": dict(bridge="running", bridgeText="Running", useApiKey=True, apiKeySaved=True,
@@ -113,11 +111,13 @@ NOTICES = {
     "home-check-timeout": ("warning", "The calculator did not answer in time. Check the USB cable and try again.", ""),
     "home-install-check-first": ("warning", CHECK_FIRST, ""),
     "home-install-recheck-page": ("warning", RECHECK_PAGE, ""),
+    "home-install-page-differs": ("warning", PAGE_DIFFERS, ""),
     "home-install-different-device": ("warning", DIFFERENT_CALCULATOR, ""),
     "home-check-multiple-devices": ("warning", "More than one calculator is connected; unplug the others", ""),
     "home-check-usb-busy": ("warning", "Stop the bridge first", ""),
     "home-install-success": ("success", "Calculator files are ready.", ""),
     "home-install-failed": ("warning", "Could not copy all the files. Check the USB cable and try again.", ""),
+    "home-install-readback-timeout": ("warning", CALCULATOR_READBACK_TIMEOUT, ""),
     "settings-advanced-invalid": ("warning", "Enter a valid OpenAI API key.", ""),
     "settings-advanced-saved": ("success", "OpenAI API key saved.", ""),
     "settings-advanced-removed": ("success", "OpenAI API key removed.", ""),
@@ -178,7 +178,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
         window.setProperty("currentPage", page)
         if page == 2:
             QTimer.singleShot(100, lambda: settings.scrollToAdvanced(name.startswith("settings-advanced")))
-        if name in ("home-install-confirm", "home-install-replace", "home-install-unreadable-page",
+        if name in ("home-install-confirm", "home-install-replace", "home-install-unknown-page-size",
                     "home-install-unsupported", "home-install-unknown"):
             with_check = controller.state["lastCheck"]
             # Screenshot mode uses a temporary profile and never contacts the calculator.

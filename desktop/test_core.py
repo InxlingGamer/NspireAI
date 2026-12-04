@@ -235,6 +235,7 @@ class DiagnosticsTests(Base):
 
 class CalculatorSetupTests(Base):
     PAGE_CONTENT = b"fake TNS"
+    PAGE_SIZE = len(PAGE_CONTENT)
     PAGE_HASH = hashlib.sha256(PAGE_CONTENT).hexdigest()
     OLD_PAGE_HASH = hashlib.sha256(b"old page").hexdigest()
     INSTALLER_NAME = "ndless_installer.tns"
@@ -250,7 +251,7 @@ class CalculatorSetupTests(Base):
         return dict(dict(name="My calculator", platformName="TI-Nspire CX II CAS", os="6.4.0.74",
                          id="serial:fake", nodeType=77, hardwareVersion=8, ndlessFolder=True,
                          ndlessFiles=["ndless.cfg.tns", cls.INSTALLER_NAME, core.NDLESS_RESOURCES],
-                         page=True, pageSha256=cls.PAGE_HASH), **updates)
+                         page=True, pageSize=cls.PAGE_SIZE, pageSha256=None), **updates)
 
     def test_support_verdicts_and_unverified_ids(self):
         from desktop.support import compatibility
@@ -290,7 +291,8 @@ class CalculatorSetupTests(Base):
         self.assertTrue(result["time"])
         self.assertIsNone(result["ndlessFiles"])
         self.assertEqual(result["id"], record["id"])
-        self.assertEqual(result["pageSha256"], self.PAGE_HASH)
+        self.assertEqual(result["pageSize"], self.PAGE_SIZE)
+        self.assertIsNone(result["pageSha256"])
         self.assertNotIn("hardwareVersion", result)
         self.core.remote.assert_called_once_with(("check",), timeout=60)
 
@@ -303,12 +305,12 @@ class CalculatorSetupTests(Base):
         self.assertEqual(json.loads(line[6:]), {"page": True, "ndless": {
             "ndless.cfg.tns": False, self.INSTALLER_NAME: True, core.NDLESS_RESOURCES: False}})
 
-    def test_check_keeps_only_steps_with_pending_copies_incomplete(self):
+    def test_pending_copies_block_the_page_step_only_for_the_checked_device(self):
         self.stage_calculator_files()
         record = self.record()
         self.core.remote = mock.Mock(return_value="CHECK " + json.dumps(record))
         installer = f"{core.NDLESS_FOLDER}/{self.INSTALLER_NAME}"
-        for target, expected in ((installer, ["to do", "done"]),
+        for target, expected in ((installer, ["to do", "to do"]),
                                  (core.PAGE_NAME, ["done", "to do"]),
                                  (None, ["done", "done"])):
             with self.subTest(target=target):
@@ -375,19 +377,30 @@ class CalculatorSetupTests(Base):
         self.assertEqual(steps()[2]["title"], "Ndless files on the calculator")
         self.assertEqual(steps()[2]["help"], "After a reset, open ndless_installer on the calculator.")
 
-    def test_checklist_page_requires_matching_readback(self):
+    def test_checklist_page_uses_the_listed_size(self):
         self.stage_calculator_files()
         for changes, state, help_text in (
             ({}, "done", ""),
-            ({"pageSha256": self.OLD_PAGE_HASH}, "to do", core.OLDER_PAGE_HELP),
-            ({"pageSha256": None}, "unknown", ""),
-            ({"pageSha256": "unreadable"}, "unknown", ""),
+            ({"pageSha256": self.OLD_PAGE_HASH}, "done", ""),
+            ({"pageSize": self.PAGE_SIZE + 1}, "to do", core.OLDER_PAGE_HELP),
+            ({"pageSize": 0}, "to do", core.OLDER_PAGE_HELP),
+            ({"pageSize": None, "pageSha256": self.PAGE_HASH}, "unknown", ""),
+            ({"pageSize": str(self.PAGE_SIZE)}, "unknown", ""),
+            ({"pageSize": True}, "unknown", ""),
+            ({"pageSize": -1}, "unknown", ""),
             ({"pendingCopies": [core.PAGE_NAME]}, "to do", ""),
+            ({"pageSize": None, "pendingCopies": [core.PAGE_NAME]}, "unknown", ""),
+            ({"pageSize": self.PAGE_SIZE + 1, "pendingCopies": [core.PAGE_NAME]}, "to do", core.OLDER_PAGE_HELP),
         ):
             with self.subTest(changes=changes):
                 step = core.setup_steps(ti_found=True, student_running=False, connected=True,
                                         check=self.record(**changes), signed_in=True, api_key_saved=False)[3]
                 self.assertEqual((step["state"], step["help"]), (state, help_text))
+        old_check = self.record(pageSha256=self.PAGE_HASH)
+        del old_check["pageSize"]
+        step = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                check=old_check, signed_in=True, api_key_saved=False)[3]
+        self.assertEqual((step["state"], step["help"]), ("unknown", ""))
 
     def save_check(self, **updates):
         return self.core._save_calculator_check(self.record(**updates))
@@ -396,8 +409,11 @@ class CalculatorSetupTests(Base):
         self.stage_calculator_files()
         self.save_check(page=False)
         before = self.record(ndlessFiles=["ndless.cfg.tns"], page=False)
-        self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(self.record())}")
-        result = self.core.install_calculator(mock.Mock())
+        after = self.record(pageSha256=self.PAGE_HASH)
+        self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
+        progress = mock.Mock()
+        result = self.core.install_calculator(progress)
+        progress.assert_called_once_with("Copying files… press OK on the calculator if it asks")
         self.core.remote.assert_called_once_with(
             ("install", before["id"], before["os"], str(self.page), "false", core.INSTALL_JOURNAL,
              str(self.ndless / "ndless.cfg.tns"),
@@ -435,7 +451,7 @@ class CalculatorSetupTests(Base):
                     remote[target] = self.PAGE_CONTENT
                     on_copy(False, target, self.PAGE_HASH)
                     self.assertNotIn(device, self.core.app_settings()[core.PENDING_COPIES_SETTING])
-                return f"CHECK {json.dumps(self.record())}\nCHECK {json.dumps(self.record())}"
+                return f"CHECK {json.dumps(self.record())}\nCHECK {json.dumps(self.record(pageSha256=self.PAGE_HASH))}"
 
             with self.subTest(file=stopped):
                 self.core.remote = mock.Mock(side_effect=fake_runner)
@@ -443,7 +459,7 @@ class CalculatorSetupTests(Base):
                     self.core.install_calculator(mock.Mock())
                 self.assertEqual(remote[stopped], b"partial")
                 if stopped == core.PAGE_NAME:
-                    check = self.save_check(pageSha256=self.OLD_PAGE_HASH)
+                    check = self.save_check(pageSize=self.PAGE_SIZE + 1)
                     self.assertFalse(self.core.confirm_page_replacement(check))
                     self.core.set_app_setting(core.PENDING_COPIES_SETTING,
                                               {device: {stopped: self.OLD_PAGE_HASH},
@@ -457,12 +473,13 @@ class CalculatorSetupTests(Base):
                 self.assertEqual(self.core.app_settings()[core.PENDING_COPIES_SETTING],
                                  {other_device: {other: self.PAGE_HASH}})
 
-    def test_readback_error_keeps_replaced_page_pending_for_retry(self):
+    def test_readback_timeout_keeps_replaced_page_pending_for_retry(self):
         self.stage_calculator_files()
-        before = self.save_check(pageSha256=self.OLD_PAGE_HASH)
+        before = self.save_check(pageSize=self.PAGE_SIZE + 1)
         device, page = before["id"], core.PAGE_NAME
         written = []
-        ready = "CHECK " + json.dumps(self.record())
+        checked = "CHECK " + json.dumps(self.record())
+        ready = "CHECK " + json.dumps(self.record(pageSha256=self.PAGE_HASH))
 
         def fake_install(args, *, timeout, on_copy):
             self.assertEqual(args[4], "false" if written else "true")
@@ -471,15 +488,15 @@ class CalculatorSetupTests(Base):
             on_copy(True, page, self.PAGE_HASH)
             written.append(self.PAGE_CONTENT)
             if len(written) == 1:
-                raise subprocess.CalledProcessError(1, args, output="ERROR download failed")
+                raise subprocess.CalledProcessError(1, args, output="ERROR " + core.CALCULATOR_READBACK_TIMEOUT)
             on_copy(False, page, self.PAGE_HASH)
-            return f"{ready}\n{ready}"
+            return f"{checked}\n{ready}"
 
         self.core.remote = mock.Mock(side_effect=fake_install)
-        with self.assertRaisesRegex(UserError, "Could not copy all the files"):
+        with self.assertRaisesRegex(UserError, core.CALCULATOR_READBACK_TIMEOUT):
             self.core.install_calculator(mock.Mock(), replace_page=True)
         self.assertEqual(self.core._pending_copies(device), {page: self.PAGE_HASH})
-        self.core.remote = mock.Mock(return_value=ready)
+        self.core.remote = mock.Mock(return_value=checked)
         self.assertFalse(self.core.confirm_page_replacement(self.core.check_calculator()))
         self.core.remote = mock.Mock(side_effect=fake_install)
         self.core.install_calculator(mock.Mock())
@@ -506,7 +523,8 @@ class CalculatorSetupTests(Base):
             with self.subTest(message=message):
                 self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(
                     1, "install", output="ERROR " + message))
-                with self.assertRaisesRegex(UserError, message):
+                expected = core.PAGE_DIFFERS if message == core.RECHECK_PAGE else message
+                with self.assertRaisesRegex(UserError, expected):
                     self.core.install_calculator(mock.Mock())
                 self.core.remote.assert_called_once()
                 self.assertEqual(self.core.last_calculator_check(), last)
@@ -516,15 +534,17 @@ class CalculatorSetupTests(Base):
             self.core.check_calculator()
         self.core.remote.assert_called_once()
 
-    def test_page_replacement_requires_confirmation_for_different_or_unreadable_hash(self):
+    def test_page_replacement_requires_confirmation_for_a_known_different_page(self):
         self.stage_calculator_files()
-        after = self.record()
-        for page, page_hash, replacement in ((True, self.OLD_PAGE_HASH, True), (True, None, True),
-                                             (True, self.PAGE_HASH, False), (False, None, False)):
-            with self.subTest(page=page, page_hash=page_hash):
-                check = self.save_check(page=page, pageSha256=page_hash)
+        after = self.record(pageSha256=self.PAGE_HASH)
+        for page, size, page_hash, replacement in (
+                (True, self.PAGE_SIZE + 1, None, True), (True, self.PAGE_SIZE, self.OLD_PAGE_HASH, True),
+                (True, self.PAGE_SIZE, None, False), (True, None, None, False),
+                (True, self.PAGE_SIZE, self.PAGE_HASH, False), (False, None, None, False)):
+            with self.subTest(page=page, size=size, page_hash=page_hash):
+                check = self.save_check(page=page, pageSize=size, pageSha256=page_hash)
                 self.assertEqual(self.core.confirm_page_replacement(check), replacement)
-                before = self.record(page=page, pageSha256=page_hash)
+                before = self.record(page=page, pageSize=size, pageSha256=page_hash)
                 self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
                 if replacement:
                     with self.assertRaisesRegex(UserError, core.RECHECK_PAGE):
@@ -533,15 +553,36 @@ class CalculatorSetupTests(Base):
                 self.core.install_calculator(mock.Mock(), replace_page=replacement)
                 self.assertEqual(self.core.remote.call_args.args[0][4], str(replacement).lower())
 
+    def test_helper_refusing_a_same_size_page_leads_to_the_replace_prompt(self):
+        self.stage_calculator_files()
+        self.assertFalse(self.core.confirm_page_replacement(self.save_check()))
+        self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(
+            1, "install", output="ERROR " + core.RECHECK_PAGE))
+        with self.assertRaisesRegex(UserError, core.PAGE_DIFFERS):
+            self.core.install_calculator(mock.Mock())
+        self.assertTrue(self.core.confirm_page_replacement(self.save_check()))
+        with self.assertRaisesRegex(UserError, core.RECHECK_PAGE):
+            self.core.install_calculator(mock.Mock())
+        before = "CHECK " + json.dumps(self.record())
+        after = "CHECK " + json.dumps(self.record(pageSha256=self.PAGE_HASH))
+        self.core.remote = mock.Mock(return_value=f"{before}\n{after}")
+        self.core.install_calculator(mock.Mock(), replace_page=True)
+        self.assertEqual(self.core.remote.call_args.args[0][4], "true")
+        self.assertFalse(self.core.confirm_page_replacement(self.save_check()))
+
     def test_install_requires_the_final_page_hash_to_match_the_bundle(self):
         self.stage_calculator_files()
         before = self.record(page=False, pageSha256=None)
-        self.save_check(page=False, pageSha256=None)
-        after = self.record(pageSha256=self.OLD_PAGE_HASH)
-        self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
-        with self.assertRaisesRegex(UserError, "Could not confirm all the files"):
-            self.core.install_calculator(mock.Mock())
-        self.assertTrue(self.core.confirm_page_replacement(self.core.last_calculator_check()))
+        for digest in (None, self.OLD_PAGE_HASH):
+            with self.subTest(digest=digest):
+                after = self.record(pageSha256=digest)
+                self.core.remote = mock.Mock(return_value=f"CHECK {json.dumps(before)}\nCHECK {json.dumps(after)}")
+                self.core._save_calculator_check(before)
+                with self.assertRaisesRegex(UserError, "Could not confirm all the files"):
+                    self.core.install_calculator(mock.Mock())
+                # A wrong final hash asks before replacing; an unread one lets the helper hash it.
+                self.assertEqual(self.core.confirm_page_replacement(self.core.last_calculator_check()),
+                                 digest is not None)
 
     def test_usb_mutex_busy_blocks_check_and_install_across_profiles(self):
         self.core.remote = mock.Mock()
@@ -735,12 +776,17 @@ class AccountControllerTests(Base):
         self.controller.requestInstall()
         self.assertEqual(notices[-1], ("warning", rejected["message"], ""))
         self.assertEqual(confirmations, [])
-        cases = ((False, None, False), (True, None, True), (True, CalculatorSetupTests.OLD_PAGE_HASH, True),
-                 (True, CalculatorSetupTests.PAGE_HASH, False))
+        size = CalculatorSetupTests.PAGE_SIZE
+        cases = ((False, size, None, False), (True, size, None, False), (True, size + 1, None, True),
+                 (True, size, CalculatorSetupTests.OLD_PAGE_HASH, True),
+                 (True, size, CalculatorSetupTests.PAGE_HASH, False))
+        page_file = mock.Mock(**{"stat.return_value.st_size": size})
         with mock.patch.object(core, "bundled_page_hash", return_value=CalculatorSetupTests.PAGE_HASH), \
+                mock.patch.object(core, "calculator_files", return_value=(page_file, self.core.home / "no-ndless")), \
                 mock.patch.object(self.core, "install_calculator", return_value={}) as install:
-            for page, page_hash, replace in cases:
-                self.core._save_calculator_check(CalculatorSetupTests.record(page=page, pageSha256=page_hash))
+            for page, page_size, page_hash, replace in cases:
+                self.core._save_calculator_check(CalculatorSetupTests.record(page=page, pageSize=page_size,
+                                                                             pageSha256=page_hash))
                 self.controller.requestInstall()
                 self.assertEqual(confirmations[-1], replace)
             install.assert_not_called()
