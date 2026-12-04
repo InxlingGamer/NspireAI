@@ -64,6 +64,9 @@ class MemoryStore:
 
     clear = CredentialStore.clear
 
+    def forget(self):
+        self.record = {}
+
 
 class FakeHTTP:
     def __init__(self, replies=(), streams=()):
@@ -292,13 +295,13 @@ class AuthTests(unittest.TestCase):
         self.assertTrue(self.auth.signout())
         self.assertEqual(self.http.requests[-1][2]["data"], dict(token="refresh-secret",
             token_type_hint="refresh_token", client_id="oaiapp_test"))
-        self.assertNotIn("access_token", self.store.load())
+        self.assertEqual(self.store.load(), {})
 
-    def test_signout_unconfirmed_still_clears(self):
+    def test_signout_unconfirmed_still_forgets_account(self):
         self.store.save(credentials())
         with patch.object(self.auth, "configuration", side_effect=ChatGPTError("offline")):
             self.assertFalse(self.auth.signout())
-        self.assertNotIn("refresh_token", self.store.load())
+        self.assertEqual(self.store.load(), {})
 
     def test_signout_retries_network_and_5xx_with_token_available(self):
         for replies in ((ChatGPTError("offline"), Reply(503, {}), Reply(200, {})),
@@ -319,7 +322,7 @@ class AuthTests(unittest.TestCase):
                     self.assertEqual(self.auth.signout(), replies[-1].status_code == 200)
                 self.assertEqual(request.call_count, len(replies))
                 self.assertEqual(self.sleeps, [1, 3] if len(replies) == 3 else [])
-                self.assertNotIn("refresh_token", self.store.load())
+                self.assertEqual(self.store.load(), {})
 
     def test_short_ascii_signin_messages(self):
         for prefix in ("ChatGPT is not signed in. ", "ChatGPT plan use isn't enabled. "):
@@ -465,6 +468,37 @@ class IdentityTests(unittest.TestCase):
 
 
 class DiskStoreTests(unittest.TestCase):
+    def test_signout_removes_active_registration_and_allows_another_account(self):
+        store = CredentialStore(self.home)
+        with store.locked():
+            host = store.host_id()
+            store.save(credentials(client_id="oaiapp_other", subject="other"))
+            other_path = self.home / ((self.home / "active").read_text() + ".dat")
+            store.save(credentials(ext_agent_host_id=host))
+        signed_out_path = self.home / ((self.home / "active").read_text() + ".dat")
+        http = FakeHTTP([Reply(200, dict(jwks_uri=ISSUER + "/keys", revocation_endpoint=ISSUER + "/revoke")),
+                         Reply(200, {}), Reply(200, tokens(id_token="signed-id"))])
+        auth = ChatGPTAuth(store, http, clock=lambda: 1000)
+        self.assertTrue(auth.signout())
+        self.assertFalse((self.home / "active").exists())
+        self.assertFalse(signed_out_path.exists())
+        self.assertTrue(other_path.is_file())
+        self.assertEqual(store.host_id(), host)
+        self.assertEqual(store.load(), {})
+        self.assertTrue(auth.signout())
+
+        attempt = AuthAttempt(store.load(), host, "http://127.0.0.1:1455/auth/callback")
+        params = parse_qs(urlsplit(attempt.url()).query)
+        self.assertEqual(params["client_id"], ["dynamic_agent_client"])
+        self.assertNotIn("login_hint", params)
+        self.assertNotIn("id_token_hint", params)
+        new_client = "oaiapp_new"
+        with patch.object(auth, "validate_id_token", return_value={"sub": "new-account"}) as validate:
+            record = auth.exchange(attempt, dict(state=attempt.state, client_id=new_client, code="fake"))
+        validate.assert_called_once_with("signed-id", new_client, attempt.nonce)
+        self.assertEqual((record["client_id"], record["subject"]), (new_client, "new-account"))
+        self.assertEqual(store.load(), record)
+
     def test_credential_files_have_independent_read_limits(self):
         from bridge import chatgpt_auth
 

@@ -73,9 +73,13 @@ public final class NspireRemoteControl {
                 + " connectionType=" + info.getConnectionType());
     }
 
+    /* TI's API stores the minor version times ten: OS 6.4.0.74 arrives as minor 40
+     * (seen on a CX II CAS; boot2 6.2.0.7 arrives as 6.20.0.7). */
     private static String version(ISoftwareVersion value) {
-        return value == null ? null : value.getMajor() + "." + value.getMinor() + "."
-                + value.getPatch() + "." + value.getBuild();
+        if (value == null) return null;
+        int minor = value.getMinor();
+        if (minor >= 10 && minor % 10 == 0) minor /= 10;
+        return value.getMajor() + "." + minor + "." + value.getPatch() + "." + value.getBuild();
     }
 
     private static <T> T orNull(Callable<T> read) {

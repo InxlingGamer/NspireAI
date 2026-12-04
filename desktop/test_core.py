@@ -266,6 +266,13 @@ class CalculatorSetupTests(Base):
             (self.record(platformName="TI-Nspire CX CAS"), "unsupported", "CX CAS"),
             (self.record(platformName=None), "unknown", "Could not identify"),
             (self.record(os=None), "unknown", "Could not identify"),
+            # The shape a real CX II CAS reported (2026-12-03): TI stores minor x10.
+            (self.record(name="TI-Nspire CX II CAS", platformName=None, os="6.40.0.74",
+                         nodeType=28, hardwareVersion=4), "supported", "CX II CAS, OS 6.4.0.74: supported"),
+            (self.record(name="TI-Nspire CX II CAS", platformName=None, os="6.20.0.333"),
+             "untested", "OS 6.2.0.333"),
+            (self.record(name="TI-Nspire CX II CAS", platformName=None, os="6.50.0.1"),
+             "unsupported", "Don't update your calculator's OS."),
         ):
             with self.subTest(record=record):
                 result = compatibility(record)
@@ -367,6 +374,20 @@ class CalculatorSetupTests(Base):
                          ["done", "done", "unknown", "done", "done"])
         self.assertEqual(steps()[2]["title"], "Ndless files on the calculator")
         self.assertEqual(steps()[2]["help"], "After a reset, open ndless_installer on the calculator.")
+
+    def test_checklist_page_requires_matching_readback(self):
+        self.stage_calculator_files()
+        for changes, state, help_text in (
+            ({}, "done", ""),
+            ({"pageSha256": self.OLD_PAGE_HASH}, "to do", core.OLDER_PAGE_HELP),
+            ({"pageSha256": None}, "unknown", ""),
+            ({"pageSha256": "unreadable"}, "unknown", ""),
+            ({"pendingCopies": [core.PAGE_NAME]}, "to do", ""),
+        ):
+            with self.subTest(changes=changes):
+                step = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                        check=self.record(**changes), signed_in=True, api_key_saved=False)[3]
+                self.assertEqual((step["state"], step["help"]), (state, help_text))
 
     def save_check(self, **updates):
         return self.core._save_calculator_check(self.record(**updates))

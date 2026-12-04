@@ -3,6 +3,8 @@ import io
 import threading
 import time
 
+STOP_POLL_SECONDS = 0.25
+
 
 def remaining(deadline, clock=time.monotonic):
     seconds = deadline - clock()
@@ -35,8 +37,11 @@ class DeadlineReader(io.RawIOBase):
             super().close()
 
 
-def run_with_timeout(function, timeout, slots, name):
-    """Bound uncancellable blocking work without keeping the process alive."""
+def run_with_timeout(function, timeout, slots, name, *, stop=None, poll=STOP_POLL_SECONDS):
+    """Bound uncancellable blocking work without keeping the process alive.
+
+    ``stop`` is checked every ``poll`` seconds; when it returns true the wait ends
+    with ``InterruptedError`` (the caller stops the work itself)."""
     if timeout <= 0 or not slots.acquire(blocking=False):
         raise TimeoutError("no time or worker available")
     result = {}
@@ -55,9 +60,16 @@ def run_with_timeout(function, timeout, slots, name):
     except BaseException:
         slots.release()
         raise
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError("deadline expired")
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        worker.join(max(0.0, min(left, poll)) if stop is not None else max(0.0, left))
+        if not worker.is_alive():
+            break
+        if stop is not None and stop():
+            raise InterruptedError("stopped")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("deadline expired")
     if "error" in result:
         raise result["error"]
     return result["value"]

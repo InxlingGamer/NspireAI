@@ -82,18 +82,24 @@ the generated agent host ID. That folder also contains `active` (the selected
 record's hash), `host-id` (a generated UUID), and a credentials lock file.
 The host ID is sent during OAuth registration/sign-in. Non-Windows development
 uses plaintext credential records with mode 0600 instead of DPAPI.
-Signing out attempts revocation and removes token fields from the selected
-record; it does not erase all local files or other stored account records.
+Signing out attempts token revocation and deletes the selected credential
+record and its `active` pointer. The next sign-in registers a new client.
+The generated host ID, local chats and any other stored account records remain
+on the PC.
 
 ## Web tools
 
 Web search sends the model's search query to a search provider. It can contain
 parts of your question, history or context material. The provider sees the
-query, your network address and HTTP request metadata. NspireAI tries `ddgs`,
-then DuckDuckGo's HTML search (`html.duckduckgo.com`), then Bing (`www.bing.com`)
-until a provider returns results. `NSPIREAI_SEARCH_PROVIDER` selects one of
-these paths; `NSPIREAI_DDGS_BACKEND` selects ddgs engines.
-The ddgs library contacts the search engines directly.
+query, your network address and HTTP request metadata. Calculator searches
+try DuckDuckGo's HTML search (`html.duckduckgo.com`) and then Bing
+(`www.bing.com`). The bridge checks the web setting after DNS and before
+connecting. Set `NSPIREAI_SEARCH_PROVIDER` to `duckduckgo` or `bing` to use
+just that provider. For calculator searches, `auto` and `ddgs` both use the
+two HTML providers.
+
+The standalone search command can also use `ddgs`, which contacts search
+engines directly. `NSPIREAI_DDGS_BACKEND` selects its engines.
 
 The inspected ddgs 9.16.1 text-engine registry enables Brave
 (`search.brave.com`), DuckDuckGo (`html.duckduckgo.com`), Grokipedia

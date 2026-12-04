@@ -8,7 +8,8 @@ Two tools are offered to the model (``TOOL_SPECS``, the OpenAI ``tools`` array):
     Downloads one page and returns its readable text.
 
 Search providers are tried in order and the first one with results wins:
-the optional ``ddgs`` package, then the DuckDuckGo HTML page, then the Bing
+the optional ``ddgs`` package (in a child process that is stopped as soon as
+web access is turned off), then the DuckDuckGo HTML page, then the Bing
 result page (both read with the standard library).
 
 Everything a page or a search result says is attacker-controlled text that is
@@ -97,7 +98,8 @@ DESCRIBE_CHARS = 60
 ERROR_CHARS = 200
 TRUNCATED_MARK = "\n[truncated]"
 
-PROVIDER_ORDER = ("ddgs", "duckduckgo", "bing")
+HTML_PROVIDER_ORDER = ("duckduckgo", "bing")
+PROVIDER_ORDER = ("ddgs", *HTML_PROVIDER_ORDER)
 DDGS_WORKER_FLAG = "--ddgs-worker"
 MAX_DDGS_OUTPUT_BYTES = 256 * 1024
 MAX_DDGS_PIPE_WORKERS = 4
@@ -175,6 +177,10 @@ def tool_specs(today: Optional[str] = None) -> list[dict]:
 
 class WebError(Exception):
     """A search or a page could not be delivered; the message is short and safe to show."""
+
+
+class _WebDisabled(WebError):
+    pass
 
 
 class _ConnectError(WebError):
@@ -773,9 +779,10 @@ class _DeadlineSocket:
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """Speaks to ``host`` but connects to the address that was checked."""
 
-    def __init__(self, host: str, port: int, address: str, timeout: float) -> None:
+    def __init__(self, host: str, port: int, address: str, timeout: float, *, permitted=None) -> None:
         super().__init__(host, port, timeout=timeout)
         self._address = address
+        self._permitted = permitted
         self.deadline = time.monotonic() + timeout
         self.response_class = self._response
 
@@ -786,7 +793,11 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         sock = socket.socket(socket.AF_INET6 if ":" in self._address else socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.settimeout(remaining(self.deadline, time.monotonic))
+            _require_permission(self._permitted)
             sock.connect((self._address, self.port))
+        except WebError:
+            sock.close()
+            raise
         except (socket.timeout, TimeoutError):
             sock.close()
             raise _ConnectError(f"connecting to {self.host} timed out") from None
@@ -807,8 +818,9 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 class _PinnedHTTPSConnection(_PinnedHTTPConnection):
     """TLS to the checked address; SNI and the certificate check use the host name."""
 
-    def __init__(self, host: str, port: int, address: str, timeout: float, context: ssl.SSLContext) -> None:
-        super().__init__(host, port, address, timeout)
+    def __init__(self, host: str, port: int, address: str, timeout: float, context: ssl.SSLContext,
+                 *, permitted=None) -> None:
+        super().__init__(host, port, address, timeout, permitted=permitted)
         self._tls = context
 
     def connect(self) -> None:
@@ -860,7 +872,8 @@ def _request_headers() -> dict:
     }
 
 
-def default_opener(url: str, ip: str, timeout: float, *, deadline=None) -> tuple[int, dict[str, str], bytes]:
+def default_opener(url: str, ip: str, timeout: float, *, deadline=None,
+                   permitted=None) -> tuple[int, dict[str, str], bytes]:
     """One GET of ``url`` over a connection to ``ip``: ``(status, headers, body)``.
 
     No redirect is followed.  Header names are lower-case and the body is cut
@@ -874,9 +887,10 @@ def default_opener(url: str, ip: str, timeout: float, *, deadline=None) -> tuple
     port = parts.port or DEFAULT_PORTS[scheme]
     path = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     if scheme == "https":
-        connection: _PinnedHTTPConnection = _PinnedHTTPSConnection(host, port, ip, timeout, tls_context())
+        connection: _PinnedHTTPConnection = _PinnedHTTPSConnection(
+            host, port, ip, timeout, tls_context(), permitted=permitted)
     else:
-        connection = _PinnedHTTPConnection(host, port, ip, timeout)
+        connection = _PinnedHTTPConnection(host, port, ip, timeout, permitted=permitted)
     connection.deadline = deadline
     response = None
     try:
@@ -922,14 +936,16 @@ def _with_timeout(function: Callable, timeout: float, what: str):
         raise WebError(f"{what} timed out") from None
 
 
-def http_get(url: str, timeout: float) -> str:
+def http_get(url: str, timeout: float, *, permitted=None) -> str:
     """Text of a search provider's page (fixed, public hosts only); raises unless the answer is HTTP 200."""
     parts = urllib.parse.urlsplit(url)
     if (parts.scheme != "https" or parts.hostname not in {"html.duckduckgo.com", "www.bing.com"}
             or parts.port not in (None, 443) or parts.username or parts.password):
         raise WebError("unsupported search provider host")
     deadline = time.monotonic() + timeout
+    _require_permission(permitted)
     addresses = _with_timeout(lambda: default_resolver(parts.hostname, 443), timeout, "search lookup")
+    _require_permission(permitted)
     if not addresses:
         raise WebError("search provider has no address")
     last_error = None
@@ -939,8 +955,9 @@ def http_get(url: str, timeout: float) -> str:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise WebError("the page took too long to download")
+        _require_permission(permitted)
         try:
-            status, headers, body = default_opener(url, address, remaining, deadline=deadline)
+            status, headers, body = default_opener(url, address, remaining, deadline=deadline, permitted=permitted)
             break
         except _ConnectError as exc:
             last_error = exc
@@ -1190,9 +1207,12 @@ def _stop_ddgs_workers() -> None:
             child.kill()
 
 
-def _search_ddgs_isolated(query: str, max_results: int, timeout: float) -> list[SearchResult]:
+def _search_ddgs_isolated(query: str, max_results: int, timeout: float, *,
+                          permitted: Optional[Callable[[], bool]] = None) -> list[SearchResult]:
     # DDGS owns a ThreadPoolExecutor. Even its daemon threads would be joined
-    # by Python at exit if the pool ran inside the bridge process.
+    # by Python at exit if the pool ran inside the bridge process. DDGS makes its
+    # own connections, so turning web access off stops the whole child.
+    _require_permission(permitted)
     command = [sys.executable]
     if not getattr(sys, "frozen", False):
         command.append(str(Path(__file__).resolve()))
@@ -1213,7 +1233,12 @@ def _search_ddgs_isolated(query: str, max_results: int, timeout: float) -> list[
         with child:
             try:
                 deadline = time.monotonic() + timeout
-                output = run_with_timeout(exchange, timeout, _DDGS_PIPE_SLOTS, "ddgs-pipe")
+                stop = None if permitted is None else (lambda: not permitted())
+                try:
+                    output = run_with_timeout(exchange, timeout, _DDGS_PIPE_SLOTS, "ddgs-pipe", stop=stop)
+                except InterruptedError:
+                    child.kill()
+                    raise _WebDisabled(WEB_OFF) from None
                 if len(output) > MAX_DDGS_OUTPUT_BYTES or child.wait(timeout=remaining(deadline)):
                     raise WebError("the ddgs worker failed")
             finally:
@@ -1244,10 +1269,10 @@ def ddgs_worker() -> int:
     return 0
 
 
-def search_duckduckgo(query: str, max_results: int, timeout: float) -> list[SearchResult]:
+def search_duckduckgo(query: str, max_results: int, timeout: float, *, permitted=None) -> list[SearchResult]:
     """The DuckDuckGo HTML page, read with the standard library."""
     url = "https://html.duckduckgo.com/html/?" + urllib.parse.urlencode({"q": query})
-    markup = http_get(url, timeout)
+    markup = http_get(url, timeout, permitted=permitted)
     results = parse_duckduckgo(markup)
     if not results and ("anomaly" in markup or "bots use DuckDuckGo" in markup):
         raise WebError("DuckDuckGo wants a human check instead of answering")
@@ -1294,17 +1319,18 @@ def looks_related(query: str, results: list[SearchResult]) -> bool:
     return related * 2 >= len(results)
 
 
-def search_bing(query: str, max_results: int, timeout: float) -> list[SearchResult]:
+def search_bing(query: str, max_results: int, timeout: float, *, permitted=None) -> list[SearchResult]:
     """The Bing result page, read with the standard library."""
     options = {"q": query, "setlang": "en-US", "cc": "US", "mkt": "en-US"}
-    results = parse_bing(http_get("https://www.bing.com/search?" + urllib.parse.urlencode(options), timeout))
+    url = "https://www.bing.com/search?" + urllib.parse.urlencode(options)
+    results = parse_bing(http_get(url, timeout, permitted=permitted))
     if not looks_related(query, results):
         raise WebError("Bing answered with results about something else")
     return results
 
 
 # Looked up by name at call time, so a test can replace an entry.
-PROVIDERS: dict[str, Callable[[str, int, float], list[SearchResult]]] = {
+PROVIDERS: dict[str, Callable[..., list[SearchResult]]] = {
     "ddgs": _search_ddgs_isolated,
     "duckduckgo": search_duckduckgo,
     "bing": search_bing,
@@ -1355,7 +1381,7 @@ def clean_results(results: object, max_results: int, *, fallback_title: bool = T
 
 def _require_permission(permitted: Optional[Callable[[], bool]]) -> None:
     if permitted is not None and not permitted():
-        raise WebError(WEB_OFF)
+        raise _WebDisabled(WEB_OFF)
 
 
 class WebTools:
@@ -1425,7 +1451,12 @@ class WebTools:
         for name in names:
             _require_permission(permitted)
             try:
-                found = clean_results(PROVIDERS[name](query, self.max_results, self.timeout), self.max_results)
+                provider = PROVIDERS[name]
+                args = (query, self.max_results, self.timeout)
+                results = provider(*args) if permitted is None else provider(*args, permitted=permitted)
+                found = clean_results(results, self.max_results)
+            except _WebDisabled:
+                raise
             except Exception as exc:
                 failed = True
                 problems.append(f"{name}: {_clip(_short_error(exc), 80)}")
@@ -1457,7 +1488,7 @@ class WebTools:
         for _hop in range(MAX_REDIRECTS + 1):
             _require_permission(permitted)
             target = parse_public_url(current)
-            status, headers, body = self._open(target, deadline)
+            status, headers, body = self._open(target, deadline, permitted=permitted)
             if status in REDIRECT_STATUSES:
                 location = str(headers.get("location") or "").strip()
                 if not location:
@@ -1479,7 +1510,7 @@ class WebTools:
         except TimeoutError:
             raise WebError("the page took too long to download") from None
 
-    def _addresses(self, target: _Target, deadline: float) -> list[str]:
+    def _addresses(self, target: _Target, deadline: float, *, permitted=None) -> list[str]:
         """The checked addresses of the host, IPv4 first."""
         if target.literal is not None:
             found = [target.literal]
@@ -1497,6 +1528,7 @@ class WebTools:
                 raise
             except Exception as exc:
                 raise WebError(f"{target.host} could not be looked up: {_short_error(exc)}") from exc
+        _require_permission(permitted)
         addresses = [str(address) for address in (found or [])]
         if not addresses:
             raise WebError(f"{target.host} has no address")
@@ -1507,15 +1539,17 @@ class WebTools:
                 raise WebError(f"{target.host} points to a {reason} address and must not be opened")
         return sorted(addresses, key=lambda address: ":" in address)
 
-    def _open(self, target: _Target, deadline: float) -> tuple[int, dict[str, str], bytes]:
+    def _open(self, target: _Target, deadline: float, *, permitted=None) -> tuple[int, dict[str, str], bytes]:
         self._time_left(deadline)
-        addresses = self._addresses(target, deadline)[:MAX_CONNECT_ATTEMPTS]
+        addresses = self._addresses(target, deadline, permitted=permitted)[:MAX_CONNECT_ATTEMPTS]
         last_error: Optional[WebError] = None
         for address in addresses:
             try:
                 seconds = self._time_left(deadline)
+                _require_permission(permitted)
                 if self._opener is None:
-                    status, headers, body = default_opener(target.url, address, seconds, deadline=deadline)
+                    status, headers, body = default_opener(
+                        target.url, address, seconds, deadline=deadline, permitted=permitted)
                 else:
                     status, headers, body = self._opener(target.url, address, seconds)
                 self._time_left(deadline)

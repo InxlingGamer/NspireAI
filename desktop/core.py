@@ -72,6 +72,7 @@ PENDING_COPIES_SETTING = "pending_calculator_copies"
 INSTALL_JOURNAL = "--retry:"
 COPY_INTERRUPTED = "A copy was interrupted; use Install on calculator again."
 NDLESS_HELP = "After a reset, open ndless_installer on the calculator."
+OLDER_PAGE_HELP = "An older NspireAI is on the calculator; use Install on calculator"
 CHECK_FIRST = "Run Check calculator before installing."
 RECHECK_PAGE = "Run Check calculator before replacing NspireAI."
 DIFFERENT_CALCULATOR = "A different calculator is connected; check it again"
@@ -222,14 +223,27 @@ def bundled_page_hash(page: Path) -> str:
 def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: Optional[bool],
                 check: dict, signed_in: Optional[bool], api_key_saved: bool) -> list[dict]:
     software = False if not ti_found else None if student_running is None else not student_running
-    ndless = ndless_present(check, bundled_ndless_files(calculator_files()[1])) if check else None
+    page_file, ndless_folder = calculator_files()
+    ndless = ndless_present(check, bundled_ndless_files(ndless_folder)) if check else None
     pending = check.get("pendingCopies", ())
     if any(name.startswith(NDLESS_FOLDER + "/") for name in pending):
         ndless = False
     page = False if PAGE_NAME in pending else check.get("page")
+    page_help = ""
+    if page is True:
+        digest = check.get("pageSha256")
+        page = None
+        if isinstance(digest, str) and PAGE_HASH_FORMAT.fullmatch(digest):
+            try:
+                page = digest == bundled_page_hash(page_file)
+            except UserError:
+                pass
+            if page is False:
+                page_help = OLDER_PAGE_HELP
     values = (software, True if check else connected, ndless, page,
               True if api_key_saved else signed_in)
-    return [dict(title=title, anchor=anchor, help=NDLESS_HELP if anchor == "install-ndless" else "",
+    help_texts = {"install-ndless": NDLESS_HELP, "copy-nspireai-to-the-calculator": page_help}
+    return [dict(title=title, anchor=anchor, help=help_texts.get(anchor, ""),
                  state="done" if value is True else
                  "to do" if value is False else "unknown")
             for (title, anchor), value in zip(SETUP_STEPS, values)]

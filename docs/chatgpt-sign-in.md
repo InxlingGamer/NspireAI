@@ -62,11 +62,13 @@ Choose **Sign out** in Settings (from a source checkout you can also run
 `bridge\.venv\Scripts\python.exe scripts\chatgpt.py signout`). NspireAI asks
 OpenAI's discovered revocation endpoint to revoke the refresh token. Network
 failures and server errors are retried twice, after 1 and 3 seconds, while
-the token is still available. Local tokens are then cleared. If remote
+the token is still available. NspireAI then deletes the selected account's local
+record, including its tokens, client registration and account identity. The
+next sign-in starts a fresh registration and lets you choose any eligible
+ChatGPT account. NspireAI keeps the generated host ID and local chats. If remote
 revocation is not confirmed, NspireAI tells you to disconnect the app in
 ChatGPT settings. If credentials leak or are compromised, disconnect NspireAI
-in ChatGPT settings. Signing out clears token fields from the selected account;
-it does not delete other stored account records or local chats.
+in ChatGPT settings.
 
 Temporary network or infrastructure failures do not erase credentials. If a
 request or refresh confirms a revoked or disconnected session, NspireAI stops

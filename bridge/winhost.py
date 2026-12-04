@@ -140,6 +140,9 @@ def helper_command(repo: Path = None, *, remote_args=None):
     return [str(java.resolve()), "-cp", str(build) + ";" + str(ti / "lib" / "*"), *args], ti / "lib"
 
 
+REMOTE_STDERR_TAIL_BYTES = 4096
+
+
 def _wait_remote_copy(process, output_path, command, timeout, on_copy):
     deadline = time.monotonic() + timeout
     partial = b""
@@ -175,10 +178,13 @@ def run_remote(args, *, timeout, on_copy=None):
     # avoids holding the timeout open on a pipe inherited by that server.
     capture = (tempfile.NamedTemporaryFile(delete_on_close=False) if on_copy
                else tempfile.TemporaryFile())
-    with capture as output:
+    # TI's NavNet client misbehaves with stderr on the null device (installs exited
+    # 1 with no output on a real CX II CAS, 2026-12-03), so keep it in a file; its
+    # last lines also explain a failure.
+    with capture as output, tempfile.TemporaryFile() as errors:
         stdin = subprocess.PIPE if on_copy else subprocess.DEVNULL
         with subprocess.Popen(command, cwd=cwd, env=env, stdin=stdin,
-                              stdout=output, stderr=subprocess.DEVNULL,
+                              stdout=output, stderr=errors,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
             try:
                 if on_copy:
@@ -194,7 +200,9 @@ def run_remote(args, *, timeout, on_copy=None):
         output.seek(0)
         text = output.read().decode("utf-8", errors="replace")
         if exit_code:
-            raise subprocess.CalledProcessError(exit_code, command, output=text)
+            errors.seek(max(0, errors.seek(0, os.SEEK_END) - REMOTE_STDERR_TAIL_BYTES))
+            raise subprocess.CalledProcessError(exit_code, command, output=text,
+                                                stderr=errors.read().decode("utf-8", errors="replace"))
         return text
 
 

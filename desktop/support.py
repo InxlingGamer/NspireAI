@@ -18,6 +18,14 @@ MODEL_NAMES = (
 )
 
 
+def normalize_version(version: tuple) -> tuple:
+    """TI's API stores the minor version times ten: OS 6.4.0.74 arrives as 6.40.0.74
+    (seen on a CX II CAS, 2026-12-03; boot2 6.2.0.7 arrived as 6.20.0.7)."""
+    if len(version) == 4 and version[1] >= 10 and version[1] % 10 == 0:
+        return (version[0], version[1] // 10, *version[2:])
+    return version
+
+
 def compatibility(record: dict) -> dict:
     # Provisional model detection. CHECK logs include the raw nodeType and
     # hardwareVersion so we can map them once we have records from hardware.
@@ -28,7 +36,8 @@ def compatibility(record: dict) -> dict:
     os_version = record.get("os")
     if not isinstance(os_version, str) or not re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,10}){3}", os_version):
         os_version = ""
-    version = tuple(map(int, os_version.split("."))) if os_version else ()
+    version = normalize_version(tuple(map(int, os_version.split(".")))) if os_version else ()
+    os_version = ".".join(map(str, version))
     if not model or not version:
         verdict, message = "unknown", "Could not identify the calculator model or OS."
     elif (model, version) in SUPPORT:

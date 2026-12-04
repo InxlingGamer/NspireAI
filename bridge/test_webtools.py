@@ -319,11 +319,11 @@ class ProviderChainTests(QuietTestCase):
         self.assertEqual(tools.last_provider, "bing")
 
     def test_opt_out_stops_the_provider_chain(self):
-        for name, failure in (("ddgs", None), ("ddgs", OSError()), ("duckduckgo", None)):
+        for name, failure in (("duckduckgo", None), ("duckduckgo", OSError())):
             with self.subTest(provider=name, failure=type(failure).__name__):
                 permitted = True
 
-                def opt_out(*_):
+                def opt_out(*_, **_kwargs):
                     nonlocal permitted
                     permitted = False
                     if failure is not None:
@@ -338,6 +338,56 @@ class ProviderChainTests(QuietTestCase):
                 providers[name].assert_called_once()
                 for provider in webtools.PROVIDER_ORDER[webtools.PROVIDER_ORDER.index(name) + 1:]:
                     providers[provider].assert_not_called()
+
+    def test_live_permission_is_passed_to_every_provider(self):
+        ddgs = mock.Mock(return_value=[])
+        duckduckgo = mock.Mock(return_value=[result("https://a.example/")])
+        self.providers(ddgs=ddgs, duckduckgo=duckduckgo)
+        permitted = lambda: True
+        tools = WebTools()
+        found = tools.search("words", permitted=permitted)
+        self.assertEqual(found[0].url, "https://a.example/")
+        self.assertEqual(tools.last_provider, "duckduckgo")
+        self.assertIs(ddgs.call_args.kwargs["permitted"], permitted)
+        self.assertIs(duckduckgo.call_args.kwargs["permitted"], permitted)
+
+    def test_turning_web_off_stops_the_ddgs_child(self):
+        released = threading.Event()
+
+        class Child:
+            returncode = None
+            def __init__(self, *args, **kwargs):
+                self.stdin = io.BytesIO()
+                self.stdout = self
+                self.killed = False
+            def read(self, size):
+                released.wait(5)
+                return b""
+            def kill(self):
+                self.killed = True
+                released.set()
+            def poll(self):
+                return 0 if self.killed else None
+            def wait(self, timeout=None):
+                return 0
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        children = []
+        def popen(*args, **kwargs):
+            children.append(Child())
+            return children[-1]
+
+        answers = iter([True, True, False])
+        with mock.patch.object(webtools.subprocess, "Popen", side_effect=popen):
+            started = time.monotonic()
+            with self.assertRaises(WebError) as caught:
+                webtools._search_ddgs_isolated("q", 3, 30, permitted=lambda: next(answers, False))
+        self.assertIn("web access is off", str(caught.exception))
+        self.assertTrue(children[0].killed)
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_every_provider_failing_is_an_error(self):
         self.providers(
@@ -374,7 +424,7 @@ class ProviderChainTests(QuietTestCase):
     def test_without_the_ddgs_package_the_page_readers_are_used(self):
         pages = {"html.duckduckgo.com": DUCKDUCKGO_PAGE}
 
-        def getter(url, timeout):
+        def getter(url, timeout, *, permitted=None):
             return pages[url.split("/")[2]]
 
         with mock.patch.dict(webtools.PROVIDERS, {"ddgs": mock.Mock(side_effect=WebError("ddgs missing"))}), \
@@ -794,6 +844,43 @@ class RedirectTests(QuietTestCase):
         self.assertEqual(session.call("open_url", json.dumps({"url": first})), "error: web access is off")
         self.assertEqual(web.requests, [(first, PUBLIC_IP), (second, PUBLIC_IP)])
         self.assertEqual(web.lookups, [("first.example", 443), ("second.example", 443)])
+
+    def test_opt_out_stops_after_dns_or_a_failed_connection(self):
+        url = "https://example.com/"
+        arguments = {
+            "open_url": json.dumps({"url": url}),
+            "web_search": json.dumps({"query": "words"}),
+        }
+        for tool, provider in (("open_url", "auto"), ("web_search", "duckduckgo"), ("web_search", "bing")):
+            for after_dns in (True, False):
+                with self.subTest(tool=tool, provider=provider, after_dns=after_dns):
+                    allowed = True
+
+                    def resolve(*args):
+                        nonlocal allowed
+                        allowed = not after_dns
+                        return [PUBLIC_IP, "8.8.8.8"]
+
+                    def open_page(*args, **kwargs):
+                        nonlocal allowed
+                        allowed = False
+                        raise webtools._ConnectError("unreachable")
+
+                    session = WebTools(provider=provider).session(url, permitted=lambda: allowed)
+                    with mock.patch.object(webtools, "default_resolver", side_effect=resolve) as resolver, \
+                            mock.patch.object(webtools, "default_opener", side_effect=open_page) as opener:
+                        self.assertEqual(session.call(tool, arguments[tool]), webtools.ERROR_WEB_OFF)
+                    resolver.assert_called_once()
+                    self.assertEqual(opener.call_count, 0 if after_dns else 1)
+
+    def test_opt_out_during_socket_setup_stops_the_connection(self):
+        sock = mock.Mock()
+        with mock.patch.object(webtools.socket, "socket", return_value=sock):
+            with self.assertRaisesRegex(WebError, webtools.WEB_OFF):
+                webtools.default_opener("http://example.com/", PUBLIC_IP, 5,
+                                        permitted=lambda: not sock.settimeout.called)
+        sock.connect.assert_not_called()
+        sock.close.assert_called_once()
 
     def test_a_redirect_is_followed_and_checked(self):
         web = FakeWeb({

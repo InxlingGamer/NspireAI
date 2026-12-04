@@ -330,11 +330,15 @@ class CredentialStore:
         except (OSError, ValueError):
             raise ChatGPTError("Cannot read the ChatGPT host ID; check the PC configuration.") from None
 
+    def _active_name(self):
+        name = read_bytes(self.home / "active", MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
+        if not re.fullmatch(r"[0-9a-f]{64}", name):
+            raise ValueError()
+        return name
+
     def load(self):
         try:
-            name = read_bytes(self.home / "active", MAX_CREDENTIAL_METADATA_BYTES).decode("ascii")
-            if not re.fullmatch(r"[0-9a-f]{64}", name):
-                raise ValueError()
+            name = self._active_name()
             raw = read_bytes(self.home / (name + ".dat"), MAX_CREDENTIAL_BLOB_BYTES)
             record = json.loads(dpapi(raw, decrypt=True) if os.name == "nt" else raw)
             self._validate_record(record)
@@ -373,6 +377,16 @@ class CredentialStore:
                     "scopes", "earliest_refresh_at"):
             record.pop(key, None)
         self.save(record)
+
+    def forget(self):
+        try:
+            name = self._active_name()
+            (self.home / (name + ".dat")).unlink(missing_ok=True)
+            (self.home / "active").unlink(missing_ok=True)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError):
+            raise ChatGPTError("Could not remove the ChatGPT account from this PC.") from None
 
 
 class AuthAttempt:
@@ -549,8 +563,6 @@ class ChatGPTAuth:
     def signout(self):
         with self.store.locked():
             record = self.store.load()
-            if not record.get("client_id"):
-                return True
             confirmed = not record.get("refresh_token")
             try:
                 if record.get("refresh_token"):
@@ -573,7 +585,7 @@ class ChatGPTAuth:
             except Exception:
                 confirmed = False
             finally:
-                self.store.clear(record)
+                self.store.forget()
             return confirmed
 
     def signin(self, opener=None, output=print, timeout=180):

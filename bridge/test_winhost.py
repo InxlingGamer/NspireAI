@@ -487,7 +487,7 @@ class WindowsEntrypointTests(unittest.TestCase):
                         patch.object(winhost, "require_student_closed", side_effect=discover) as student, \
                         patch.object(self.launcher.subprocess, "run", side_effect=probe) as usb_probe, \
                         patch.object(webtools.subprocess, "Popen", side_effect=worker) as ddgs, \
-                        patch.object(webtools, "run_with_timeout", side_effect=lambda work, *_: work()), \
+                        patch.object(webtools, "run_with_timeout", side_effect=lambda work, *_, **__: work()), \
                         patch("bridge.navnet_bridge.main", side_effect=run):
                     self.assertEqual(self.launcher.main([backend]), 0)
                 self.assertEqual(student.call_count, 2)

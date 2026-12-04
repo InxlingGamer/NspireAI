@@ -9,12 +9,17 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
 
-from .core import (CHECK_FIRST, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR, RECHECK_PAGE,
-                   bundled_ndless_files, calculator_files, setup_steps)
+from .core import (CHECK_FIRST, COPY_INTERRUPTED, COPYING_CALCULATOR_FILES, DIFFERENT_CALCULATOR,
+                   PAGE_NAME, RECHECK_PAGE, UserError, bundled_ndless_files, bundled_page_hash,
+                   calculator_files, setup_steps)
 from .support import compatibility
 
 FILES_READY = dict(ndlessFolder=True, ndlessFiles=[path.name for path in bundled_ndless_files(calculator_files()[1])],
                    page=True)
+try:
+    FILES_READY["pageSha256"] = bundled_page_hash(calculator_files()[0])
+except UserError:
+    FILES_READY["pageSha256"] = None
 EXAMPLE_OLD_PAGE_SHA256 = "0" * 64
 CONTEXT_CUT_PACKS = [dict(name="Calculus", files=["notes.txt"], tokens=1800, cut=True),
                      dict(name="Linear algebra", files=[], tokens=0, cut=True)]
@@ -31,6 +36,15 @@ SETUP_STUDENT_OPEN = setup_steps(ti_found=True, student_running=True, connected=
 def checked(model, version, **files):
     record = dict(platformName=model, os=version, **files)
     return dict(compatibility(record), **files, id="serial:example", time="2026-12-03T12:00:00-05:00")
+
+
+def checked_setup(**updates):
+    check = checked("CX II CAS", "6.4.0.74", **(FILES_READY | updates))
+    if check.get("pendingCopies"):
+        check["message"] += "\n" + COPY_INTERRUPTED
+    steps = setup_steps(ti_found=True, student_running=False, connected=True, check=check,
+                        signed_in=True, api_key_saved=False)
+    return dict(lastCheck=check, setupSteps=steps)
 
 
 STATES = {
@@ -50,6 +64,9 @@ STATES = {
     "setup-first-run": dict(setupSteps=SETUP_INCOMPLETE, signedIn=False, planUsage=False),
     "setup-missing-ti": dict(setupSteps=SETUP_MISSING_TI, tiFound=False, signedIn=False, planUsage=False),
     "setup-reopened": dict(forceSetup=True, lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
+    "setup-older-page": checked_setup(pageSha256=EXAMPLE_OLD_PAGE_SHA256),
+    "setup-unreadable-page": checked_setup(pageSha256=None),
+    "setup-pending-page": checked_setup(pendingCopies=[PAGE_NAME]),
     "check-running": dict(setupSteps=SETUP_INCOMPLETE, busy="check-calculator",
                           calculatorProgress="Checking the calculator…"),
     "check-supported": dict(lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
@@ -117,6 +134,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps.append(("context", 1, STATES["stopped"]))
     steps.append(("context-cache-limit", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
+    steps.append(("settings-signedout", 2, STATES["signedout"]))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
     steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
     steps.append(("settings-advanced-off", 2, STATES["stopped"]))
