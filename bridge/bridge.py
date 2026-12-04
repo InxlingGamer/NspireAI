@@ -410,7 +410,7 @@ class SetupNeededBackend:
 def make_backend(name: str, model: str, api_key: Optional[str], base_url: Optional[str], timeout: float):
     if name == "chatgpt":
         from .chatgpt_backend import ChatGPTPlanBackend
-        return ChatGPTPlanBackend(timeout=timeout)
+        return ChatGPTPlanBackend(timeout=timeout, save_usage=True)
     if name == "echo":
         return EchoBackend()
     return OpenAIBackend(model=model, api_key=api_key, base_url=base_url, timeout=timeout)

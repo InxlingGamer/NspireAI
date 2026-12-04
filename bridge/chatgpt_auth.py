@@ -262,10 +262,14 @@ class CredentialStore:
         self._secure_folder()
 
     @contextmanager
-    def locked(self):
-        with self.lock:
+    def locked(self, timeout=30):
+        """Hold the credentials for this thread and process. ``timeout=0``
+        tries once and raises ChatGPTError if another holder has them."""
+        if not (self.lock.acquire(timeout=timeout) if timeout > 0 else self.lock.acquire(blocking=False)):
+            raise ChatGPTError("ChatGPT credentials are busy; try again.")
+        try:
             self._ensure_folder()
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + timeout
             while True:
                 try:
                     lock = InstanceLock(self.home / "credentials.lock")
@@ -278,6 +282,8 @@ class CredentialStore:
                 yield
             finally:
                 lock.close()
+        finally:
+            self.lock.release()
 
     def _write(self, name, data):
         self._ensure_folder()

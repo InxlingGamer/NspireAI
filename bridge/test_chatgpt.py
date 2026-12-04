@@ -52,9 +52,13 @@ class MemoryStore:
         self.writes = 0
 
     @contextmanager
-    def locked(self):
-        with self.lock:
+    def locked(self, timeout=30):
+        if not self.lock.acquire(timeout=timeout) if timeout > 0 else not self.lock.acquire(blocking=False):
+            raise ChatGPTError("ChatGPT credentials are busy; try again.")
+        try:
             yield
+        finally:
+            self.lock.release()
 
     def load(self):
         return copy.deepcopy(self.record)

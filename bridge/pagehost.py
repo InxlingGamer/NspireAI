@@ -51,6 +51,10 @@ SCREEN_CATEGORY_BASE = 10   # + 10 * category index + page
 SCREEN_SESSIONS = 200
 SCREEN_PACKS = 201
 SCREEN_USAGE = 202
+# The page keeps at most this many screens (src/page/page.c MAX_SCREENS) and
+# drops new ones when full, so the static menus leave room for these three.
+PAGE_MAX_SCREENS = 40
+DYNAMIC_SCREENS = (SCREEN_SESSIONS, SCREEN_PACKS, SCREEN_USAGE)
 
 # Image strips keep each message small, so an answer appears progressively
 # and the page's receive buffer stays modest.
@@ -476,8 +480,13 @@ class PageHost:
         root.append(("9", "Help", ACT_GOTO, bytes([SCREEN_HELP])))
         screens.append(self._screen(SCREEN_ROOT, "Menu", root, "number = choose · esc = close"))
 
+        # Room for category pages after the root, help and dynamic screens; each
+        # category keeps at least one page.
+        room = PAGE_MAX_SCREENS - len(DYNAMIC_SCREENS) - 1 - len(HELP_PAGES)
         for index, category in enumerate(categories):
-            pages = self.commands.pages(category.id, per_page=9)[:9]
+            later = len(categories) - index - 1
+            pages = self.commands.pages(category.id, per_page=9)[:max(1, min(9, room - later))]
+            room -= len(pages)
             for page_number, page in enumerate(pages):
                 items: list[tuple[str, str, int, bytes]] = []
                 for slot, item in enumerate(page):
@@ -546,8 +555,11 @@ class PageHost:
             lines = ["**Usage**", "", "Usage limits show here when NspireAI uses your ChatGPT plan.",
                      "With an OpenAI API key, see platform.openai.com/usage."]
         else:
+            reason = None
             try:
                 result = state()
+            except usage.UsageUnavailable as exc:
+                result, reason = False, str(exc)
             except Exception as exc:  # a damaged credential file must not break the menu
                 log.warning("usage state failed (%s)", type(exc).__name__)
                 result = False
@@ -555,7 +567,7 @@ class PageHost:
                 lines = ["**ChatGPT plan usage**", "",
                          "Not signed in. Sign in with ChatGPT in the NspireAI app on the PC."]
             elif result is False:
-                lines = ["**ChatGPT plan usage**", "", "Could not read the sign-in on the PC.",
+                lines = ["**ChatGPT plan usage**", "", reason or "Could not read the sign-in on the PC.",
                          f"Manage usage: {usage.MANAGE_USAGE_URL}"]
             else:
                 lines = usage.usage_lines(*result, now)

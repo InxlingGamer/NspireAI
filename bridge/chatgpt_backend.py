@@ -12,10 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .bridge import CALCULATOR_SYSTEM_PROMPT, MAX_TOOL_ROUNDS, env_file_path, read_env_file
-from .chatgpt_auth import ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, HTTP, RESOURCE, Reply, log_error
+from .chatgpt_auth import (ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, DIRECT_SCOPE, HTTP, RESOURCE, Reply,
+                           SIGNIN, log_error)
 from .http_limits import ResponseLimitError, bounded_body_chunks
 from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
-from .usage import RATE_LIMITS_EVENT, UsageTracker
+from .usage import RATE_LIMITS_EVENT, UsageTracker, UsageUnavailable
 
 USAGE_LIMIT_PAUSE_SECONDS = 60
 USAGE_FILE = "usage.json"
@@ -143,7 +144,7 @@ class ChatGPTPlanBackend:
     supports_chat_binding = True
 
     def __init__(self, timeout=45, auth=None, http=None, sleep=time.sleep, on_delta=None,
-                 clock=time.monotonic, wall_clock=time.time, usage=None):
+                 clock=time.monotonic, wall_clock=time.time, usage=None, save_usage=False):
         self.auth = auth if auth is not None else ChatGPTAuth(timeout=timeout)
         self.http = http if http is not None else InferenceHTTP(timeout)
         self.sleep, self.on_delta = sleep, on_delta
@@ -157,10 +158,11 @@ class ChatGPTPlanBackend:
         self._usage_limit_until = None
         self._answer_lock = threading.Lock()
         if usage is None:
-            # Next to the credentials' folder, in <home>/cache; no file for injected test auth.
+            # Only the bridge saves reports (in <home>/cache, next to the credentials'
+            # folder), so one process writes the file; other users keep them in memory.
             home = getattr(getattr(self.auth, "store", None), "home", None)
-            usage = UsageTracker(home.parent / "cache" / USAGE_FILE if isinstance(home, Path) else None,
-                                 clock=wall_clock)
+            path = home.parent / "cache" / USAGE_FILE if save_usage and isinstance(home, Path) else None
+            usage = UsageTracker(path, clock=wall_clock)
         self.usage = usage
 
     def _check_usage_limit(self):
@@ -187,15 +189,21 @@ class ChatGPTPlanBackend:
 
     def usage_state(self):
         """(snapshot, limit time) for the signed-in account, or None when signed out.
-        Reads only the local credential file: the page host calls this under its lock."""
+        Reads only the local credential file and never waits for it: the page host
+        calls this under its lock, and a token refresh or sign-in can hold the
+        credential lock for a long time."""
         store = self.auth.store
-        with store.locked():
-            record = store.load()
+        try:
+            with store.locked(timeout=0):
+                record = store.load()
+        except ChatGPTError:
+            raise UsageUnavailable("Sign-in is busy on the PC. Try again in a moment.") from None
         client_id, subject = record.get("client_id"), record.get("subject")
         if not record.get("refresh_token") or not isinstance(client_id, str) or not isinstance(subject, str):
             return None
-        self.usage.set_account(UsageTracker.account_key(client_id, subject))
-        return self.usage.state()
+        if DIRECT_SCOPE not in record.get("scopes", []):
+            raise UsageUnavailable("ChatGPT plan use isn't enabled. " + SIGNIN)
+        return self.usage.state_for(UsageTracker.account_key(client_id, subject))
 
     @staticmethod
     def _message(status, error):
@@ -276,7 +284,7 @@ class ChatGPTPlanBackend:
             budget.check_request()
             with self.http.stream(body, record["access_token"]) as (response, events):
                 status = response.status_code
-                self.usage.note_headers(getattr(response, "headers", None) or {}, usage_key)
+                self.usage.note_headers(getattr(response, "headers", None) or {}, usage_key, response)
                 if status != 200:
                     error = log_error(response, tuple(record.get(k) for k in ("access_token", "refresh_token", "id_token")))
                 else:
@@ -295,7 +303,7 @@ class ChatGPTPlanBackend:
                             if self.on_delta is not None:
                                 self.on_delta(delta)
                         elif kind == RATE_LIMITS_EVENT:
-                            self.usage.note_event(event, usage_key)
+                            self.usage.note_event(event, usage_key, response)
                         elif kind == "response.completed":
                             output = event.get("response", {}).get("output", [])
                             # The terminal event repeats the streamed answer.

@@ -41,6 +41,7 @@ class UsageWindow:
     used_percent: float
     window_minutes: Optional[int]
     resets_at: Optional[float]
+    slot: str = "primary"
 
 
 @dataclass(frozen=True)
@@ -49,26 +50,37 @@ class UsageSnapshot:
     observed_at: float
 
 
+class UsageUnavailable(Exception):
+    """A short reason the Usage screen can show as is."""
+
+
 def _number(value, *, integer=False):
     if isinstance(value, bool):
         return None
     if isinstance(value, str):
         if len(value) > MAX_HEADER_CHARS:
             return None
-        try:
-            value = float(value.strip())
-        except ValueError:
+        # A repeated header arrives joined as "25, 25": keep it only if all agree.
+        parts = {part.strip() for part in value.split(",")}
+        if len(parts) != 1:
             return None
-    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        value = parts.pop()
+    if not isinstance(value, (str, int, float)):
+        return None
+    try:
+        value = float(value)    # huge JSON integers raise OverflowError here
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
         return None
     if integer:
-        return int(value) if float(value).is_integer() else None
-    return float(value)
+        return int(value) if value.is_integer() else None
+    return value
 
 
-def _window(used, minutes, resets, now: float) -> Optional[UsageWindow]:
+def _window(used, minutes, resets, now: float, slot: str) -> Optional[UsageWindow]:
     used = _number(used)
-    if used is None or not -1 <= used <= 1000:
+    if used is None or not 0 <= used <= 1000:
         return None
     minutes = _number(minutes, integer=True)
     if minutes is not None and not 0 < minutes <= MAX_WINDOW_MINUTES:
@@ -78,7 +90,7 @@ def _window(used, minutes, resets, now: float) -> Optional[UsageWindow]:
         resets /= 1000
     if resets is not None and abs(resets - now) > MAX_RESET_DISTANCE_SECONDS:
         resets = None
-    return UsageWindow(min(max(used, 0.0), 100.0), minutes, resets)
+    return UsageWindow(min(used, 100.0), minutes, resets, slot)
 
 
 def from_headers(headers: Mapping[str, str], now: float) -> Optional[UsageSnapshot]:
@@ -93,7 +105,7 @@ def from_headers(headers: Mapping[str, str], now: float) -> Optional[UsageSnapsh
     for slot in SLOTS:
         base = f"{HEADER_PREFIX}{slot}-"
         window = _window(get(base + "used-percent"), get(base + "window-minutes"),
-                         get(base + "reset-at"), now)
+                         get(base + "reset-at"), now, slot)
         if window is not None:
             windows.append(window)
     return UsageSnapshot(tuple(windows), now) if windows else None
@@ -112,7 +124,7 @@ def from_event(event: Mapping, now: float) -> Optional[UsageSnapshot]:
             if resets is None and item.get("reset_after_seconds") is not None:
                 after = _number(item.get("reset_after_seconds"))
                 resets = None if after is None else now + after
-            window = _window(item.get("used_percent"), item.get("window_minutes"), resets, now)
+            window = _window(item.get("used_percent"), item.get("window_minutes"), resets, now, slot)
             if window is not None:
                 windows.append(window)
     return UsageSnapshot(tuple(windows), now) if windows else None
@@ -131,6 +143,7 @@ class UsageTracker:
         self._snapshot: Optional[UsageSnapshot] = None
         self._limit_at: Optional[float] = None
         self._account: Optional[str] = None
+        self._response: object = None
         self._load()
 
     def _load(self) -> None:
@@ -156,8 +169,8 @@ class UsageTracker:
         if observed is not None and abs(observed - now) <= MAX_RESET_DISTANCE_SECONDS \
                 and isinstance(windows, list):
             parsed = [w for w in (_window(item.get("used_percent"), item.get("window_minutes"),
-                                          item.get("resets_at"), now)
-                                  for item in windows[:len(SLOTS)] if isinstance(item, dict)) if w]
+                                          item.get("resets_at"), now, slot)
+                                  for slot, item in zip(SLOTS, windows) if isinstance(item, dict)) if w]
             if parsed:
                 self._snapshot = UsageSnapshot(tuple(parsed), observed)
         limit_at = _number(data.get("limit_at"))
@@ -169,9 +182,12 @@ class UsageTracker:
             return
         data = {"account": self._account, "limit_at": self._limit_at}
         if self._snapshot is not None:
+            by_slot = {w.slot: w for w in self._snapshot.windows}
             data.update(observed_at=self._snapshot.observed_at,
-                        windows=[{"used_percent": w.used_percent, "window_minutes": w.window_minutes,
-                                  "resets_at": w.resets_at} for w in self._snapshot.windows])
+                        windows=[None if slot not in by_slot else
+                                 {"used_percent": by_slot[slot].used_percent,
+                                  "window_minutes": by_slot[slot].window_minutes,
+                                  "resets_at": by_slot[slot].resets_at} for slot in SLOTS])
         temporary = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,24 +209,35 @@ class UsageTracker:
         """Forget reports from another ChatGPT account."""
         with self._lock:
             if key != self._account:
-                self._account, self._snapshot, self._limit_at = key, None, None
+                self._account, self._snapshot, self._limit_at, self._response = key, None, None, None
                 self._save()
 
     # Each report names the account whose request produced it, so an answer
     # that finishes after a sign-in change never lands on the new account.
-    def note_headers(self, headers, account: str) -> None:
-        self._update(from_headers(headers, self.clock()), account)
+    # ``response`` identifies one answer's response: its headers and stream
+    # events are merged field by field, so a partial event keeps the rest.
+    def note_headers(self, headers, account: str, response: object = None) -> None:
+        self._update(from_headers(headers, self.clock()), account, response)
 
-    def note_event(self, event, account: str) -> None:
-        self._update(from_event(event, self.clock()), account)
+    def note_event(self, event, account: str, response: object = None) -> None:
+        self._update(from_event(event, self.clock()), account, response)
 
-    def _update(self, snapshot: Optional[UsageSnapshot], account: str) -> None:
+    def _update(self, snapshot: Optional[UsageSnapshot], account: str, response: object) -> None:
         if snapshot is None:
             return
         with self._lock:
             if self._account is None or account != self._account:
                 return
-            self._snapshot = snapshot
+            if response is not None and response is self._response and self._snapshot is not None:
+                merged = {w.slot: w for w in self._snapshot.windows}
+                for new in snapshot.windows:
+                    old = merged.get(new.slot)
+                    merged[new.slot] = new if old is None else UsageWindow(
+                        new.used_percent,
+                        old.window_minutes if new.window_minutes is None else new.window_minutes,
+                        old.resets_at if new.resets_at is None else new.resets_at, new.slot)
+                snapshot = UsageSnapshot(tuple(merged[s] for s in SLOTS if s in merged), snapshot.observed_at)
+            self._snapshot, self._response = snapshot, response
             self._save()
 
     def note_limit(self, account: str) -> None:
@@ -222,6 +249,15 @@ class UsageTracker:
 
     def state(self) -> tuple[Optional[UsageSnapshot], Optional[float]]:
         with self._lock:
+            return self._snapshot, self._limit_at
+
+    def state_for(self, key: str) -> tuple[Optional[UsageSnapshot], Optional[float]]:
+        """The state for this account, switching to it first (one step, so a
+        concurrent answer can't swap the account in between)."""
+        with self._lock:
+            if key != self._account:
+                self._account, self._snapshot, self._limit_at, self._response = key, None, None, None
+                self._save()
             return self._snapshot, self._limit_at
 
 
@@ -277,13 +313,13 @@ def usage_lines(snapshot: Optional[UsageSnapshot], limit_at: Optional[float], no
     """Markdown lines for the calculator's Usage screen."""
     lines = ["**ChatGPT plan usage**", ""]
     if snapshot is None:
-        lines.append("No usage report yet. It appears after the next answer.")
+        lines.append("No usage report yet. ChatGPT sends one with its answers.")
     else:
         for window in sorted(snapshot.windows, key=lambda w: w.window_minutes or 0):
             name = window_name(window.window_minutes)
             if window.resets_at is not None and window.resets_at <= now:
                 lines.append(f"{name}: reset at {when(window.resets_at, now, tz)}")
-                lines.append("(new numbers after the next answer)")
+                lines.append("(new numbers with ChatGPT's next report)")
                 continue
             left = 100 - window.used_percent
             lines.append(f"{name}: **{left:.0f}% left** ({window.used_percent:.0f}% used)")

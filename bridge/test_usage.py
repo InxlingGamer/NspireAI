@@ -29,7 +29,7 @@ class ParseTests(unittest.TestCase):
             primary_used_percent=62.5, primary_window_minutes=300, primary_reset_at=int(NOW + 3600),
             secondary_used_percent=31, secondary_window_minutes=10080, secondary_reset_at=int(NOW + 86400)), NOW)
         self.assertEqual(snapshot, UsageSnapshot((UsageWindow(62.5, 300, NOW + 3600),
-                                                  UsageWindow(31.0, 10080, NOW + 86400)), NOW))
+                                                  UsageWindow(31.0, 10080, NOW + 86400, "secondary")), NOW))
 
     def test_header_names_are_case_insensitive_and_others_ignored(self):
         snapshot = usage.from_headers({"X-Codex-Primary-Used-Percent": "10", "Content-Type": "x"}, NOW)
@@ -39,7 +39,8 @@ class ParseTests(unittest.TestCase):
         for bad in ({}, {"content-type": "text/event-stream"}, None, 5, "x-codex-primary-used-percent",
                     headers(primary_used_percent="nan"), headers(primary_used_percent="inf"),
                     headers(primary_used_percent="1" * 40), headers(primary_used_percent="-5"),
-                    headers(primary_used_percent="5000"), headers(primary_used_percent="50, 60")):
+                    headers(primary_used_percent="5000"), headers(primary_used_percent="50, 60"),
+                    headers(primary_used_percent="-1"), headers(primary_used_percent="-0.5")):
             with self.subTest(bad=bad):
                 self.assertIsNone(usage.from_headers(bad, NOW))
 
@@ -47,8 +48,22 @@ class ParseTests(unittest.TestCase):
         snapshot = usage.from_headers(headers(primary_used_percent="100.4", primary_window_minutes="300.5",
                                               primary_reset_at=str(NOW + 10 ** 9)), NOW)
         self.assertEqual(snapshot.windows, (UsageWindow(100.0, None, None),))
-        snapshot = usage.from_headers(headers(primary_used_percent="-0.5", primary_window_minutes="0"), NOW)
+        snapshot = usage.from_headers(headers(primary_used_percent="0", primary_window_minutes="0"), NOW)
         self.assertEqual(snapshot.windows, (UsageWindow(0.0, None, None),))
+
+    def test_repeated_header_values(self):
+        snapshot = usage.from_headers(headers(primary_used_percent="25, 25", primary_window_minutes="300,300"), NOW)
+        self.assertEqual(snapshot.windows, (UsageWindow(25.0, 300, None),))
+
+    def test_huge_numbers_are_dropped_not_raised(self):
+        huge = 10 ** 400
+        self.assertIsNone(usage.from_event({"rate_limits": {"primary": {"used_percent": huge}}}, NOW))
+        snapshot = usage.from_event({"rate_limits": {"primary": {
+            "used_percent": 5, "window_minutes": huge, "resets_at": huge, "reset_after_seconds": huge}}}, NOW)
+        self.assertEqual(snapshot.windows, (UsageWindow(5.0, None, None),))
+        snapshot = usage.from_event({"rate_limits": {"primary": {
+            "used_percent": 5, "reset_after_seconds": huge}}}, NOW)
+        self.assertEqual(snapshot.windows, (UsageWindow(5.0, None, None),))
 
     def test_millisecond_reset_times(self):
         snapshot = usage.from_headers(headers(primary_used_percent=1, primary_reset_at=int((NOW + 60) * 1000)), NOW)
@@ -60,7 +75,7 @@ class ParseTests(unittest.TestCase):
             "secondary": {"used_percent": 31, "window_minutes": 10080, "reset_after_seconds": 7200}}}
         snapshot = usage.from_event(event, NOW)
         self.assertEqual(snapshot.windows, (UsageWindow(100.0, 300, NOW + 600),
-                                            UsageWindow(31.0, 10080, NOW + 7200)))
+                                            UsageWindow(31.0, 10080, NOW + 7200, "secondary")))
         for bad in (None, [], {}, {"rate_limits": []}, {"rate_limits": {"primary": "full"}},
                     {"rate_limits": {"primary": {"used_percent": True}}}):
             with self.subTest(bad=bad):
@@ -136,7 +151,37 @@ class TrackerTests(unittest.TestCase):
                                           "windows": [window, "bad", {"used_percent": "nan"}]}).encode())
         self.assertEqual(self.tracker().state(), (None, None))
         self.path.write_bytes(json.dumps({**good, "windows": [{"used_percent": "nan"}, window]}).encode())
-        self.assertEqual(self.tracker().state()[0].windows, (UsageWindow(5.0, 300, NOW),))
+        self.assertEqual(self.tracker().state()[0].windows, (UsageWindow(5.0, 300, NOW, "secondary"),))
+        self.path.write_bytes(json.dumps({**good, "observed_at": 10 ** 400}).encode())
+        self.assertEqual(self.tracker().state(), (None, NOW))
+
+    def test_weekly_only_report_keeps_its_slot_across_restarts(self):
+        tracker = self.tracker()
+        tracker.set_account(self.key)
+        tracker.note_headers(headers(secondary_used_percent=31, secondary_window_minutes=10080), self.key)
+        self.assertEqual(self.tracker().state()[0].windows, (UsageWindow(31.0, 10080, None, "secondary"),))
+
+    def test_one_response_merges_and_a_new_response_replaces(self):
+        tracker = self.tracker()
+        tracker.set_account(self.key)
+        first = object()
+        tracker.note_headers(headers(primary_used_percent=10, primary_window_minutes=300,
+                                     primary_reset_at=int(NOW + 60), secondary_used_percent=20), self.key, first)
+        tracker.note_event({"rate_limits": {"primary": {"used_percent": 11}}}, self.key, first)
+        self.assertEqual(tracker.state()[0].windows, (UsageWindow(11.0, 300, NOW + 60),
+                                                      UsageWindow(20.0, None, None, "secondary")))
+        tracker.note_event({"rate_limits": {"primary": {"used_percent": 12}}}, self.key, object())
+        self.assertEqual(tracker.state()[0].windows, (UsageWindow(12.0, None, None),))
+
+    def test_state_for_switches_accounts_in_one_step(self):
+        tracker = self.tracker()
+        tracker.set_account(self.key)
+        tracker.note_limit(self.key)
+        self.assertEqual(tracker.state_for(self.key), (None, NOW))
+        other = UsageTracker.account_key("client", "other")
+        self.assertEqual(tracker.state_for(other), (None, None))
+        tracker.note_limit(self.key)      # a late answer from the old account
+        self.assertEqual(tracker.state_for(other), (None, None))
 
     def test_unwritable_folder_keeps_memory_copy(self):
         self.path.parent.parent.joinpath("cache").write_text("a file, not a folder")
@@ -181,7 +226,7 @@ class TextTests(unittest.TestCase):
         snapshot = UsageSnapshot((UsageWindow(100.0, 300, NOW - 60),), NOW - 3600)
         lines = usage.usage_lines(snapshot, NOW - 3600, NOW, UTC)
         self.assertIn("5-hour limit: reset at 7:59 am", lines)
-        self.assertIn("(new numbers after the next answer)", lines)
+        self.assertIn("(new numbers with ChatGPT's next report)", lines)
         self.assertIn("Limit reached at 7:00 am", lines)
         # An old limit hit that a newer report has replaced is left out.
         later = UsageSnapshot((UsageWindow(5.0, 300, None),), NOW)
@@ -189,7 +234,7 @@ class TextTests(unittest.TestCase):
 
     def test_no_report_yet(self):
         lines = usage.usage_lines(None, None, NOW, UTC)
-        self.assertIn("No usage report yet. It appears after the next answer.", lines)
+        self.assertIn("No usage report yet. ChatGPT sends one with its answers.", lines)
         self.assertEqual(lines[-1], "Manage usage: chatgpt.com/settings/usage")
 
 
@@ -224,7 +269,7 @@ class BackendUsageTests(unittest.TestCase):
         self.stream(events=[{"type": "codex.rate_limits", "rate_limits": {
             "secondary": {"used_percent": 31, "window_minutes": 10080}}}])
         self.assertEqual(self.backend.complete(self.messages), "answer")
-        self.assertEqual(self.backend.usage_state()[0].windows, (UsageWindow(31.0, 10080, None),))
+        self.assertEqual(self.backend.usage_state()[0].windows, (UsageWindow(31.0, 10080, None, "secondary"),))
 
     def test_usage_limit_is_recorded(self):
         from bridge.chatgpt_auth import ChatGPTUsageLimit
@@ -243,6 +288,41 @@ class BackendUsageTests(unittest.TestCase):
         self.assertIsNone(self.backend.usage_state())
         self.store.save(self.credentials(subject=None))
         self.assertIsNone(self.backend.usage_state())
+
+    def test_usage_read_never_waits_for_the_credentials(self):
+        from bridge.usage import UsageUnavailable
+        import threading
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with self.store.locked():
+                held.set()
+                release.wait(5)
+        worker = threading.Thread(target=hold)
+        worker.start()
+        held.wait(5)
+        try:
+            with self.assertRaisesRegex(UsageUnavailable, "busy"):
+                self.backend.usage_state()
+        finally:
+            release.set()
+            worker.join()
+        self.assertEqual(self.backend.usage_state(), (None, None))
+
+    def test_grant_without_plan_use(self):
+        from bridge.usage import UsageUnavailable
+        self.store.save(self.credentials(scopes=["openid"]))
+        with self.assertRaisesRegex(UsageUnavailable, "plan use isn't enabled"):
+            self.backend.usage_state()
+
+    def test_only_the_bridge_saves_the_file(self):
+        from bridge.chatgpt_auth import ChatGPTAuth, CredentialStore
+        from bridge.chatgpt_backend import ChatGPTPlanBackend
+        with tempfile.TemporaryDirectory() as folder:
+            store = CredentialStore(Path(folder) / "chatgpt")
+            self.assertIsNone(ChatGPTPlanBackend(auth=ChatGPTAuth(store=store)).usage.path)
+            saved = ChatGPTPlanBackend(auth=ChatGPTAuth(store=store), save_usage=True).usage.path
+            self.assertEqual(saved, Path(folder) / "cache" / "usage.json")
 
     def test_report_from_previous_account_is_dropped(self):
         self.stream(events=[dict(type="response.output_text.delta", delta="a"),
@@ -315,6 +395,27 @@ class PageHostUsageTests(unittest.TestCase):
         self.backend.usage_state = lambda: (None, None)
         self.assertIn("No usage report yet", self.host.usage_text(NOW))
         self.assertTrue(self.host.usage_text(NOW).endswith("**0** back · **esc** close"))
+
+    def test_unavailable_reason_is_shown(self):
+        from bridge.usage import UsageUnavailable
+
+        def busy():
+            raise UsageUnavailable("Sign-in is busy on the PC. Try again in a moment.")
+        self.backend.usage_state = busy
+        self.assertIn("Sign-in is busy on the PC.", self.host.usage_text(NOW))
+
+    def test_static_menus_leave_room_for_dynamic_screens(self):
+        from unittest.mock import patch
+        from bridge.pagehost import DYNAMIC_SCREENS, PAGE_MAX_SCREENS, SCREEN_ROOT
+        many = [[unittest.mock.Mock(display=f"item {n}", type="insert", text="x")] for n in range(40)]
+        with patch.object(self.host.commands, "pages", return_value=many):
+            screens = self.host.build_screens()
+        self.assertLessEqual(len(screens) + len(DYNAMIC_SCREENS), PAGE_MAX_SCREENS)
+        categories = len(self.host.commands.categories[:5])
+        ids = {screen[0] for screen in screens}
+        for index in range(categories):
+            self.assertIn(10 + 10 * index, ids)   # every root entry has its first page
+        self.assertIn(SCREEN_ROOT, ids)
 
     def test_long_text_is_cropped_to_the_menu(self):
         from bridge import imagecodec
