@@ -243,8 +243,10 @@ class ContextPackTests(unittest.TestCase):
         reader.pages = [Mock(), Mock()]
         reader.pages[0].extract_text.return_value = "first"
         reader.pages[1].extract_text.return_value = None
-        with patch.dict(sys.modules, {"pymupdf": None}), \
-                patch("pypdf.PdfReader", return_value=reader):
+        # pypdf is optional (not in requirements.txt), so stand in for it.
+        pypdf = type(sys)("pypdf")
+        pypdf.PdfReader = Mock(return_value=reader)
+        with patch.dict(sys.modules, {"pymupdf": None, "pypdf": pypdf}):
             self.assertEqual(wordcomplete.extract_pages(Path("slides.pdf")), ["first", ""])
 
     def test_other_suffix_has_no_pages(self):

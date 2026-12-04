@@ -73,4 +73,9 @@ bridge\.venv\Scripts\python.exe -m unittest discover -s bridge -p "test_*.py"
 app-build\.venv\Scripts\python.exe -m unittest desktop.test_core
 ```
 
+GitHub Actions runs these tests, the OS dump analysis tests and the page syscall check on
+every push and pull request (`.github/workflows/ci.yml`). CI can't compile the Java helper
+or build the release ZIP, because both need TI's own jars; those are built on a PC with
+TI-Nspire Student Software.
+
 [Windows toolchain notes](dev/windows-build.md) · [Test and hardware evidence](dev/test-status.md) · [Third-party notices](../NOTICE.md)
