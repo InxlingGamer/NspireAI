@@ -47,7 +47,15 @@ Type at least two letters of a word. With suggestions on, a numbered list can ap
 
 ## Reasoning effort
 
+![An answer with thinking set to high (th:high in the title bar)](images/calculator-photosynthesis.png)
+
 Press **Var** to cycle **off → low → high → max**. The title bar shows the current choice after `th:`. For ChatGPT sign-in, **off** uses the PC's **Reasoning** setting and **max** is sent as **high**. Model support can vary. A higher setting can take longer. The desktop API key mode uses the model's default reasoning.
+
+## Long answers
+
+Answers can be longer than the screen. Use the arrow keys to scroll through the chat.
+
+![The start of a word problem and its working](images/calculator-word-problem-question.png)
 
 ## Web search
 
