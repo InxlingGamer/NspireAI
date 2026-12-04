@@ -381,10 +381,8 @@ class CalculatorSetupTests(Base):
         self.stage_calculator_files()
         for changes, state, help_text in (
             ({}, "done", ""),
-            ({"pageSha256": self.OLD_PAGE_HASH}, "done", ""),
             ({"pageSize": self.PAGE_SIZE + 1}, "to do", core.OLDER_PAGE_HELP),
             ({"pageSize": 0}, "to do", core.OLDER_PAGE_HELP),
-            ({"pageSize": None, "pageSha256": self.PAGE_HASH}, "unknown", ""),
             ({"pageSize": str(self.PAGE_SIZE)}, "unknown", ""),
             ({"pageSize": True}, "unknown", ""),
             ({"pageSize": -1}, "unknown", ""),
@@ -396,11 +394,31 @@ class CalculatorSetupTests(Base):
                 step = core.setup_steps(ti_found=True, student_running=False, connected=True,
                                         check=self.record(**changes), signed_in=True, api_key_saved=False)[3]
                 self.assertEqual((step["state"], step["help"]), (state, help_text))
-        old_check = self.record(pageSha256=self.PAGE_HASH)
-        del old_check["pageSize"]
-        step = core.setup_steps(ti_found=True, student_running=False, connected=True,
-                                check=old_check, signed_in=True, api_key_saved=False)[3]
-        self.assertEqual((step["state"], step["help"]), ("unknown", ""))
+    def test_checklist_prefers_known_page_hash_over_size(self):
+        self.stage_calculator_files()
+        for check, expected in (
+            (self.record(pageSha256=self.OLD_PAGE_HASH), ("to do", core.OLDER_PAGE_HELP)),
+            (self.record(pageSha256=self.PAGE_HASH, pageSize=self.PAGE_SIZE + 1), ("done", "")),
+            (self.record(pageSha256=self.PAGE_HASH, pageSize=None), ("done", "")),
+        ):
+            with self.subTest(check=check):
+                step = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                        check=check, signed_in=True, api_key_saved=False)[3]
+                self.assertEqual((step["state"], step["help"]), expected)
+
+    def test_malformed_saved_pending_copies_are_ignored_at_startup(self):
+        from PySide6.QtCore import QCoreApplication
+        from desktop.ui import Controller
+
+        self.application = QCoreApplication.instance() or QCoreApplication([])
+        self.stage_calculator_files()
+        for pending in (None, 1, True, core.PAGE_NAME, {core.PAGE_NAME: self.PAGE_HASH}, [None, 1]):
+            with self.subTest(pending=pending), mock.patch("desktop.ui.ti_status", return_value=(True, "")), \
+                    mock.patch.object(self.core, "api_key_stamp", return_value=None):
+                self.core.set_app_setting(core.LAST_CALCULATOR_CHECK_SETTING, self.record(pendingCopies=pending))
+                controller = Controller(self.core)
+                self.addCleanup(controller.deleteLater)
+                self.assertEqual([step["state"] for step in controller.state["setupSteps"]][2:4], ["done", "done"])
 
     def save_check(self, **updates):
         return self.core._save_calculator_check(self.record(**updates))
@@ -520,11 +538,12 @@ class CalculatorSetupTests(Base):
         self.stage_calculator_files()
         last = self.save_check(page=False)
         for message in (*core.CALCULATOR_REFUSALS, "Could not copy all the files"):
+            if message == core.RECHECK_PAGE:
+                continue  # Covered by the same-size page refusal test.
             with self.subTest(message=message):
                 self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(
                     1, "install", output="ERROR " + message))
-                expected = core.PAGE_DIFFERS if message == core.RECHECK_PAGE else message
-                with self.assertRaisesRegex(UserError, expected):
+                with self.assertRaisesRegex(UserError, message):
                     self.core.install_calculator(mock.Mock())
                 self.core.remote.assert_called_once()
                 self.assertEqual(self.core.last_calculator_check(), last)
@@ -555,11 +574,18 @@ class CalculatorSetupTests(Base):
 
     def test_helper_refusing_a_same_size_page_leads_to_the_replace_prompt(self):
         self.stage_calculator_files()
-        self.assertFalse(self.core.confirm_page_replacement(self.save_check()))
+        stale_check = self.save_check(pageSha256=self.PAGE_HASH)
+        self.assertFalse(self.core.confirm_page_replacement(stale_check))
         self.core.remote = mock.Mock(side_effect=subprocess.CalledProcessError(
             1, "install", output="ERROR " + core.RECHECK_PAGE))
         with self.assertRaisesRegex(UserError, core.PAGE_DIFFERS):
             self.core.install_calculator(mock.Mock())
+        self.assertTrue(self.core.confirm_page_replacement(stale_check))
+        saved = self.core.last_calculator_check()
+        self.assertIsNone(saved["pageSha256"])
+        step = core.setup_steps(ti_found=True, student_running=False, connected=True,
+                                check=saved, signed_in=True, api_key_saved=False)[3]
+        self.assertEqual((step["state"], step["help"]), ("to do", core.OLDER_PAGE_HELP))
         self.assertTrue(self.core.confirm_page_replacement(self.save_check()))
         with self.assertRaisesRegex(UserError, core.RECHECK_PAGE):
             self.core.install_calculator(mock.Mock())
@@ -747,6 +773,23 @@ class AccountControllerTests(Base):
             self.controller.signOut()
         self.assertEqual(notices, [("info", message, "")])
         self.controller.refresh_chat.assert_called_once()
+
+    def test_expired_account_can_be_forgotten(self):
+        record = {"client_id": "oaiapp_test", "subject": "old-account"}
+
+        def sign_out(command, **kwargs):
+            self.assertEqual(command[-1], "signout")
+            record.clear()
+            return mock.Mock(stdout="Signed out.\n", stderr="")
+
+        with mock.patch("bridge.chatgpt_auth.CredentialStore") as store, \
+                mock.patch("desktop.ui.subprocess.run", side_effect=sign_out):
+            store.return_value.load.side_effect = lambda: dict(record)
+            self.controller.refresh_chat()
+            self.assertFalse(self.controller.state["signedIn"])
+            self.assertTrue(self.controller.state["canForgetAccount"])
+            self.controller.signOut()
+            self.assertFalse(self.controller.state["canForgetAccount"])
 
     def test_api_mode_hides_plan_notice_and_marks_running_bridge_for_restart(self):
         self.controller._set(bridge="running", backend="chatgpt", planNoticePending=True)

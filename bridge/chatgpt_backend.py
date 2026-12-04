@@ -15,6 +15,8 @@ from .model_limits import AnswerBudget, MAX_ANSWER_CHARS
 
 USAGE_LIMIT_PAUSE_SECONDS = 60
 MAX_SSE_EVENT_BYTES = 1024 * 1024
+TEXT_DELTA_EVENTS = ("response.output_text.delta", "response.refusal.delta")
+FINAL_TEXT_FIELDS = {"output_text": "text", "refusal": "refusal"}
 _LINE_BREAK = re.compile(rb"[\r\n]")
 
 
@@ -180,6 +182,7 @@ class ChatGPTPlanBackend:
 
     def _get_models(self, record):
         self._check_usage_limit()
+        account = (record["client_id"], record["subject"])
         refreshed = False
         for retry in range(3):
             response = self.http.get(RESOURCE + "/models",
@@ -193,29 +196,32 @@ class ChatGPTPlanBackend:
             if error.get("code") in NO_RETRY:
                 break
             if response.status_code == 401 and not refreshed:
-                record = self.auth.credentials(force=True, rejected_token=record["access_token"])
+                record = self.auth.credentials(force=True, rejected_token=record["access_token"],
+                                               expected_account=account)
                 refreshed = True
                 continue
             if response.status_code == 503 and retry < 2:
                 self.sleep((2, 5)[retry])
+                record = self.auth.credentials(expected_account=account)
                 continue
             break
         raise ChatGPTError(self._message(response.status_code, error))
 
     def list_models(self):
         self._check_usage_limit()
-        record = self._credentials()
+        return self._list_models(self._credentials())
+
+    def _list_models(self, record):
         if self._models is None:
             self._models = self._get_models(record)
         return list(self._models)
 
-    def _request(self, body, budget=None):
+    def _request(self, body, budget, account):
         self._check_usage_limit()
-        budget = budget or AnswerBudget(self.clock)
         refreshed, retries, dropped = False, 0, False
         while True:
             budget.check()
-            record = self._credentials()
+            record = self.auth.credentials(expected_account=account)
             with self.http.stream(body, record["access_token"]) as (response, events):
                 status = response.status_code
                 if status != 200:
@@ -226,7 +232,7 @@ class ChatGPTPlanBackend:
                     for event in events:
                         budget.check()
                         kind = event.get("type")
-                        if kind == "response.output_text.delta":
+                        if kind in TEXT_DELTA_EVENTS:
                             delta = event.get("delta", "")
                             if not isinstance(delta, str):
                                 raise ChatGPTError("ChatGPT returned an invalid stream.")
@@ -239,13 +245,12 @@ class ChatGPTPlanBackend:
                             output = event.get("response", {}).get("output", [])
                             # The terminal event repeats the streamed answer.
                             # Check its size independently without charging it twice.
-                            size = sum(len(part.get("text", "")) for item in output
-                                       if item.get("type") == "message"
-                                       for part in item.get("content", [])
-                                       if part.get("type") == "output_text")
-                            if size > MAX_ANSWER_CHARS:
+                            final = [part.get(FINAL_TEXT_FIELDS[part["type"]], "") for item in output
+                                     if item.get("type") == "message" for part in item.get("content", [])
+                                     if part.get("type") in FINAL_TEXT_FIELDS]
+                            if sum(map(len, final)) > MAX_ANSWER_CHARS:
                                 raise ChatGPTError("ChatGPT answer was too long")
-                            return "".join(chunks), output
+                            return "".join(final if any(final) else chunks), output
                         elif kind in ("response.failed", "response.incomplete", "error"):
                             payload = event.get("response", event)
                             error = payload.get("error") or {"code": "incomplete_response"}
@@ -273,7 +278,7 @@ class ChatGPTPlanBackend:
                 dropped = True
                 continue
             if status == 401 and not refreshed:
-                self.auth.credentials(force=True, rejected_token=record["access_token"])
+                self.auth.credentials(force=True, rejected_token=record["access_token"], expected_account=account)
                 refreshed = True
                 continue
             if status == 503 and retries < 2:
@@ -287,7 +292,10 @@ class ChatGPTPlanBackend:
         return budget.run(self._answer_lock, self._complete, messages, effort, tools, progress, budget)
 
     def _complete(self, messages, effort, tools, progress, budget):
-        models = self.list_models()
+        self._check_usage_limit()
+        record = self._credentials()
+        account = (record["client_id"], record["subject"])
+        models = self._list_models(record)
         budget.check()
         if not models:
             raise ChatGPTError("No ChatGPT plan models are available for this account.")
@@ -312,7 +320,7 @@ class ChatGPTPlanBackend:
         for round_number in range(MAX_TOOL_ROUNDS + 1):
             if tools is not None and round_number == MAX_TOOL_ROUNDS:
                 body["tool_choice"] = "none"
-            answer, output = self._request(body, budget)
+            answer, output = self._request(body, budget, account)
             if not any(item.get("type") == "function_call" for item in output):
                 self.usage_limit_at = self._usage_limit_until = None
                 return answer.strip()

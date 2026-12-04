@@ -26,6 +26,7 @@ import uuid
 from bridge.chatgpt_auth import (AuthAttempt, ChatGPTAuth, ChatGPTError, ChatGPTUsageLimit, CredentialStore,
     DIRECT_SCOPE, ISSUER, RESOURCE, TOKEN, TERMINAL_REFRESH, SIGNIN, Reply, dpapi, log_error)
 from bridge.chatgpt_backend import ChatGPTPlanBackend, InferenceHTTP, NO_RETRY, USAGE_LIMIT_PAUSE_SECONDS, sse_events
+from bridge.model_limits import AnswerBudget
 
 
 def credentials(**changes):
@@ -468,6 +469,29 @@ class IdentityTests(unittest.TestCase):
 
 
 class DiskStoreTests(unittest.TestCase):
+    def test_forget_expired_account_allows_a_different_signin(self):
+        store = CredentialStore(self.home)
+        with store.locked():
+            host = store.host_id()
+            store.save(credentials(expires_at=1000, ext_agent_host_id=host))
+        expired_path = self.home / (store._active_name() + ".dat")
+        http = FakeHTTP([Reply(400, {"error": "invalid_grant"}), Reply(200, tokens(id_token="signed-id"))])
+        auth = ChatGPTAuth(store, http, clock=lambda: 1000)
+        with self.assertRaisesRegex(ChatGPTError, "sign-in was rejected"):
+            auth.credentials()
+        saved = store.load()
+        self.assertEqual((saved["client_id"], saved["subject"]), ("oaiapp_test", "subject"))
+        self.assertNotIn("refresh_token", saved)
+        self.assertTrue(auth.signout())
+        self.assertEqual(len(http.requests), 1)
+        self.assertFalse(expired_path.exists())
+        self.assertEqual(store.load(), {})
+
+        attempt = AuthAttempt(store.load(), host, "http://127.0.0.1:1455/auth/callback")
+        with patch.object(auth, "validate_id_token", return_value={"sub": "other"}):
+            record = auth.exchange(attempt, dict(state=attempt.state, client_id="oaiapp_new", code="fake"))
+        self.assertEqual((record["client_id"], record["subject"]), ("oaiapp_new", "other"))
+
     def test_signout_removes_active_registration_and_allows_another_account(self):
         store = CredentialStore(self.home)
         with store.locked():
@@ -672,6 +696,23 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.backend.complete(self.messages), "A")
         self.assertEqual(deltas, ["A"])
 
+    def test_refusal_delta_and_final_content_are_saved_as_an_answer(self):
+        refusal = "I can't help with that request."
+        delta = dict(type="response.refusal.delta", delta=refusal)
+        text = dict(type="message", content=[dict(type="refusal", refusal=refusal)])
+        for events, output in (([delta], []), ([], [text]), ([delta], [text])):
+            with self.subTest(events=events, output=output):
+                self.backend.reset()
+                on_delta = self.backend.on_delta = Mock()
+                _, terminal = completed("", output)
+                self.http.streams = [(Reply(200, {}), [*events, terminal[-1]])]
+                self.assertEqual(self.backend.answer("hello"), refusal)
+                self.assertEqual(self.backend.messages[-1], dict(role="assistant", content=refusal))
+                if events:
+                    on_delta.assert_called_once_with(refusal)
+                else:
+                    on_delta.assert_not_called()
+
     def test_sse_failed_incomplete_truncated(self):
         for events in ([dict(type="response.failed", response={"error": {"code": "failed"}})],
                        [dict(type="response.incomplete", response={})],
@@ -707,7 +748,8 @@ class BackendTests(unittest.TestCase):
         count = len(self.http.requests)
         now[0] += USAGE_LIMIT_PAUSE_SECONDS - 0.01
         for action in (lambda: self.backend.complete(self.messages), self.backend.list_models,
-                       lambda: self.backend._request({}), lambda: self.backend._get_models(credentials())):
+                       lambda: self.backend._request({}, AnswerBudget(self.backend.clock), self.backend._account),
+                       lambda: self.backend._get_models(credentials())):
             with self.assertRaises(ChatGPTUsageLimit):
                 action()
         self.assertEqual(len(self.http.requests), count)
@@ -824,6 +866,32 @@ class BackendTests(unittest.TestCase):
         self.assertNotIn("function", body["tools"][0])
         self.assertEqual(notes, ["Searching"])
         self.assertEqual(tools.called[0], "web_search")
+
+    def test_account_change_stops_the_second_tool_round(self):
+        call = dict(type="function_call", name="web_search", arguments="{}", call_id="call1")
+        for switched in (credentials(client_id="oaiapp_other"), credentials(subject="other"), {}):
+            with self.subTest(client_id=switched.get("client_id"), subject=switched.get("subject")):
+                self.store.save(credentials())
+                self.http.bodies.clear()
+                self.http.streams = [completed("", [call]), completed("done")]
+
+                def switch_account(*args):
+                    self.store.save(switched)
+                    return "tool result"
+
+                tools = Mock()
+                tools.call.side_effect = switch_account
+                with self.assertRaisesRegex(ChatGPTError, "account changed while answering"):
+                    self.backend.complete(self.messages, tools=tools)
+                tools.call.assert_called_once()
+                self.assertEqual(len(self.http.bodies), 1)
+
+    def test_account_change_blocks_a_retry_after_backoff(self):
+        self.http.streams = [failure("unavailable", 503), completed()]
+        self.backend.sleep = lambda _: self.store.save(credentials(subject="other", expires_at=1000))
+        with self.assertRaisesRegex(ChatGPTError, "account changed while answering"):
+            self.backend.complete(self.messages)
+        self.assertEqual([method for method, *_ in self.http.requests], ["GET", "STREAM"])
 
     def test_tool_round_limit(self):
         from bridge.bridge import MAX_TOOL_ROUNDS

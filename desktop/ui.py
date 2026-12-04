@@ -76,7 +76,8 @@ class Controller(QObject):
         self._state = {"bridge": "stopped", "bridgeText": "Stopped", "pageState": "", "helperState": "",
                        "helperRestarts": 0, "chatgptUsageLimitAt": None, "planNoticePending": False,
                        "pageMayBeOpen": False, "busy": "", "signedIn": False,
-                       "email": "", "planUsage": False, "chatError": "", "signingIn": False,
+                       "email": "", "planUsage": False, "canForgetAccount": False,
+                       "chatError": "", "signingIn": False,
                        "model": "", "reasoning": "high", "keepAwake": "display", "web": True,
                        "extraPrompt": "", "autoStart": False, "restartPending": False, "tiFound": True, "tiError": "",
                        "backend": "", "calculatorConnected": None, "showPageHint": False, "lastCheck": {},
@@ -215,6 +216,7 @@ class Controller(QObject):
         def done(chat):
             using_api = self._state["useApiKey"]
             self._set(signedIn=chat.signed_in, email=chat.email, planUsage=chat.plan_usage,
+                      canForgetAccount=chat.can_forget_account,
                       chatError=chat.error, chatChecked=not chat.error,
                       planNoticePending=bool(not using_api and chat.signed_in and chat.plan_usage
                       and not self.core.app_settings().get("plan_notice_shown", False)))

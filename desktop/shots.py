@@ -5,6 +5,7 @@ Polling is stopped and states are set by hand, so no bridge is needed.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer
@@ -21,6 +22,7 @@ try:
 except OSError:
     FILES_READY["pageSize"] = None
 EXAMPLE_OLD_PAGE_SIZE = (FILES_READY["pageSize"] or 0) + 1
+EXAMPLE_OLD_PAGE_HASH = hashlib.sha256(b"example older NspireAI page").hexdigest()
 CONTEXT_CUT_PACKS = [dict(name="Calculus", files=["notes.txt"], tokens=1800, cut=True),
                      dict(name="Linear algebra", files=[], tokens=0, cut=True)]
 SETUP_DONE = setup_steps(ti_found=True, student_running=False, connected=True, check=FILES_READY,
@@ -65,6 +67,8 @@ STATES = {
     "setup-missing-ti": dict(setupSteps=SETUP_MISSING_TI, tiFound=False, signedIn=False, planUsage=False),
     "setup-reopened": dict(forceSetup=True, lastCheck=checked("CX II CAS", "6.4.0.74", **FILES_READY)),
     "setup-older-page": checked_setup(pageSize=EXAMPLE_OLD_PAGE_SIZE),
+    "setup-same-size-older-page": checked_setup(pageSha256=EXAMPLE_OLD_PAGE_HASH),
+    "setup-page-refused": checked_setup(pageDiffers=True),
     "setup-unknown-page-size": checked_setup(pageSize=None),
     "setup-pending-page": checked_setup(pendingCopies=[PAGE_NAME]),
     "check-running": dict(setupSteps=SETUP_INCOMPLETE, busy="check-calculator",
@@ -135,6 +139,7 @@ def capture(app, window, controller, folder: Path, scheme: str):
     steps.append(("context-cache-limit", 1, STATES["stopped"]))
     steps.append(("settings", 2, STATES["stopped"]))
     steps.append(("settings-signedout", 2, STATES["signedout"]))
+    steps.append(("settings-expired-account", 2, dict(STATES["signedout"], canForgetAccount=True)))
     steps.append(("settings-running", 2, dict(STATES["ready"], restartPending=True)))
     steps.append(("settings-full", 2, STATES["stopped"]))  # tall window: the whole page
     steps.append(("settings-advanced-off", 2, STATES["stopped"]))

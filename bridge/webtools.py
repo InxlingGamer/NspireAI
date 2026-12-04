@@ -896,6 +896,8 @@ def default_opener(url: str, ip: str, timeout: float, *, deadline=None,
     try:
         headers = _request_headers()
         headers["Connection"] = "close"
+        connection.connect()
+        _require_permission(permitted)
         connection.request("GET", path, headers=headers)
         # HTTPConnection can detach its socket in getresponse() for Connection: close.
         sock = connection.sock

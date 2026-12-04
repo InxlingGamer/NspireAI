@@ -91,15 +91,13 @@ on the PC.
 
 Web search sends the model's search query to a search provider. It can contain
 parts of your question, history or context material. The provider sees the
-query, your network address and HTTP request metadata. Calculator searches
-try DuckDuckGo's HTML search (`html.duckduckgo.com`) and then Bing
-(`www.bing.com`). The bridge checks the web setting after DNS and before
-connecting. Set `NSPIREAI_SEARCH_PROVIDER` to `duckduckgo` or `bing` to use
-just that provider. For calculator searches, `auto` and `ddgs` both use the
-two HTML providers.
-
-The standalone search command can also use `ddgs`, which contacts search
-engines directly. `NSPIREAI_DDGS_BACKEND` selects its engines.
+query, your network address and HTTP request metadata. By default, calculator
+searches try `ddgs` first, which may contact the search engines it uses, then
+DuckDuckGo's HTML search (`html.duckduckgo.com`) and Bing (`www.bing.com`).
+`NSPIREAI_DDGS_BACKEND` selects the ddgs engines for calculator searches and
+the standalone search command. Set `NSPIREAI_SEARCH_PROVIDER` to `duckduckgo`
+or `bing` to use just that provider. For HTML requests, the bridge checks the
+web setting before connecting and again before sending the request.
 
 The inspected ddgs 9.16.1 text-engine registry enables Brave
 (`search.brave.com`), DuckDuckGo (`html.duckduckgo.com`), Grokipedia

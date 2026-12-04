@@ -44,6 +44,7 @@ ScrollView {
             glyph: Theme.iconAccount
             title: s.signedIn && s.planUsage ? "Using ChatGPT plan" : "Use your ChatGPT plan"
             description: s.signedIn ? (s.planUsage ? s.email : "ChatGPT plan use isn't enabled")
+                                    : s.canForgetAccount ? "Sign in again or forget the saved account."
                                     : "Use your ChatGPT plan to answer questions from the calculator."
             Button {
                 visible: !s.signedIn || !s.planUsage
@@ -58,8 +59,8 @@ ScrollView {
                 onClicked: Qt.openUrlExternally("https://chatgpt.com/settings/usage")
             }
             Button {
-                visible: s.signedIn
-                text: "Sign out"
+                visible: s.signedIn || s.canForgetAccount
+                text: s.signedIn ? "Sign out" : "Forget account"
                 enabled: !s.signingIn
                 onClicked: app.signOut()
             }

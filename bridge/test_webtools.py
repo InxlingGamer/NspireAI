@@ -1681,6 +1681,26 @@ class PinnedConnectionTests(QuietTestCase):
 
 
 class DownloadAndLogTests(unittest.TestCase):
+    def test_permission_revoked_during_tls_handshake_blocks_request(self):
+        raw, encrypted = mock.Mock(), mock.Mock()
+        permitted = mock.Mock(return_value=True)
+        tls = mock.Mock()
+
+        def handshake(sock, **kwargs):
+            permitted.return_value = False
+            return encrypted
+
+        tls.wrap_socket.side_effect = handshake
+        with mock.patch.object(webtools.socket, "socket", return_value=raw), \
+                mock.patch.object(webtools, "tls_context", return_value=tls):
+            with self.assertRaisesRegex(WebError, webtools.WEB_OFF):
+                webtools.default_opener("https://example.test/path?private=query", "1.1.1.1", 5,
+                                        permitted=permitted)
+        raw.connect.assert_called_once_with(("1.1.1.1", 443))
+        tls.wrap_socket.assert_called_once_with(raw, server_hostname="example.test")
+        encrypted.sendall.assert_not_called()
+        encrypted.close.assert_called_once()
+
     def test_opener_keeps_detached_socket_and_closes_response(self):
         connection = mock.Mock()
         sock = connection.sock

@@ -41,6 +41,7 @@ TOKEN = ISSUER + "/api/accounts/oauth/token"
 DIRECT_SCOPE = "chatgpt.tokens.use.direct"
 SCOPES = "openid profile email offline_access resource.invoke " + DIRECT_SCOPE
 SIGNIN = "Sign in again in the NspireAI app on the PC."
+ACCOUNT_CHANGED = "The ChatGPT account changed while answering. Ask again after signing in on the PC."
 TERMINAL_REFRESH = {"invalid_grant", "invalid_refresh_token", "token_expired",
                     "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"}
 log = logging.getLogger(__name__)
@@ -524,9 +525,11 @@ class ChatGPTAuth:
         self.store.save(record)
         return record
 
-    def credentials(self, force=False, rejected_token=None):
+    def credentials(self, force=False, rejected_token=None, *, expected_account=None):
         with self.store.locked():
             record = self.store.load()
+            if expected_account is not None and (record.get("client_id"), record.get("subject")) != expected_account:
+                raise ChatGPTError(ACCOUNT_CHANGED)
             if not record.get("refresh_token") or not record.get("access_token"):
                 raise ChatGPTError("ChatGPT is not signed in. " + SIGNIN)
             if DIRECT_SCOPE not in record.get("scopes", []):

@@ -68,6 +68,7 @@ SETUP_STEPS = (
 PAGE_NAME = "nspire_ai.tns"
 NDLESS_FOLDER = "ndless"
 NDLESS_RESOURCES = "ndless_resources.tns"
+LAST_CALCULATOR_CHECK_SETTING = "last_calculator_check"
 PENDING_COPIES_SETTING = "pending_calculator_copies"
 INSTALL_JOURNAL = "--retry:"
 COPY_INTERRUPTED = "A copy was interrupted; use Install on calculator again."
@@ -152,6 +153,7 @@ class ChatStatus:
     email: str = ""
     plan_usage: bool = False
     error: str = ""
+    can_forget_account: bool = False
 
 
 @dataclass
@@ -228,23 +230,28 @@ def setup_steps(*, ti_found: bool, student_running: Optional[bool], connected: O
     software = False if not ti_found else None if student_running is None else not student_running
     page_file, ndless_folder = calculator_files()
     ndless = ndless_present(check, bundled_ndless_files(ndless_folder)) if check else None
-    pending = check.get("pendingCopies", ())
+    pending = check.get("pendingCopies")
+    pending = [name for name in pending if isinstance(name, str)] if isinstance(pending, list) else []
     if any(name.startswith(NDLESS_FOLDER + "/") for name in pending):
         ndless = False
     page = check.get("page")
     page_help = ""
     if page is True:
-        size = check.get("pageSize")
+        page_hash, size = check.get("pageSha256"), check.get("pageSize")
         page = None
-        if type(size) is int and size >= 0:
-            try:
-                matches = size == page_file.stat().st_size
-            except OSError:
-                pass
-            else:
-                page = matches and not pending
-                if not matches:
-                    page_help = OLDER_PAGE_HELP
+        try:
+            if check.get("pageDiffers") is True:
+                page = False
+            elif page_hash is not None:
+                page = page_hash == bundled_page_hash(page_file)
+            elif type(size) is int and size >= 0:
+                page = size == page_file.stat().st_size
+        except (OSError, UserError):
+            pass
+        if page is False:
+            page_help = OLDER_PAGE_HELP
+        elif page is True:
+            page = not pending
     values = (software, True if check else connected, ndless, page,
               True if api_key_saved else signed_in)
     help_texts = {"install-ndless": NDLESS_HELP, "copy-nspireai-to-the-calculator": page_help}
@@ -394,11 +401,13 @@ class AppCore:
         self.home.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as stream:
             stream.write("CHECK " + json.dumps({"ndless": flags, "page": result["page"]}) + "\n")
-        self.set_app_setting("last_calculator_check", result)
+        if result["page"] is True and result["pageSha256"] is None and result["id"] in self._different_pages:
+            result["pageDiffers"] = True
+        self.set_app_setting(LAST_CALCULATOR_CHECK_SETTING, result)
         return self._check_with_pending_copies(result)
 
     def last_calculator_check(self) -> dict:
-        check = self.app_settings().get("last_calculator_check")
+        check = self.app_settings().get(LAST_CALCULATOR_CHECK_SETTING)
         return self._check_with_pending_copies(check) if isinstance(check, dict) else {}
 
     def _check_with_pending_copies(self, check: dict) -> dict:
@@ -453,10 +462,10 @@ class AppCore:
             return False
         if pending_hash is not None:
             return pending_hash != page_hash
+        if check.get("id") in self._different_pages or check.get("pageDiffers") is True:
+            return True
         if check.get("pageSha256") is not None:
             return check["pageSha256"] != page_hash
-        if check.get("id") in self._different_pages:
-            return True
         size = check.get("pageSize")
         try:
             return type(size) is int and size != page.stat().st_size
@@ -502,6 +511,12 @@ class AppCore:
                 if str(exc) != RECHECK_PAGE or replacement_needed:
                     raise
                 self._different_pages.add(device)
+                with self._settings_lock:
+                    settings = self.app_settings()
+                    saved = settings.get(LAST_CALCULATOR_CHECK_SETTING)
+                    if isinstance(saved, dict) and saved.get("id") == device:
+                        saved.update(page=True, pageSha256=None, pageDiffers=True)
+                        self._write_app_settings(settings)
                 raise UserError(PAGE_DIFFERS) from None
             try:
                 record = self._check_record(output, count=2)
@@ -684,7 +699,8 @@ class AppCore:
             with store.locked():
                 record = store.load()
             return ChatStatus(bool(record.get("refresh_token")), str(record.get("email") or ""),
-                              DIRECT_SCOPE in record.get("scopes", []))
+                              DIRECT_SCOPE in record.get("scopes", []),
+                              can_forget_account=bool(record.get("client_id") or record.get("subject")))
         except Exception as exc:  # never let a damaged token file break the window
             return ChatStatus(error=f"{type(exc).__name__}: {exc}")
 
