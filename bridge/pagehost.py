@@ -24,6 +24,7 @@ import re
 from .bridge import SetupNeeded
 from .contextpacks import ContextPacks, context_instructions
 from .localfiles import read_web_settings
+from . import usage
 from .model_limits import AnswerBudget
 from .protocol import (
     OP_BLOCK,
@@ -49,6 +50,7 @@ SCREEN_HELP = 3             # first help page; the second is SCREEN_HELP + 1
 SCREEN_CATEGORY_BASE = 10   # + 10 * category index + page
 SCREEN_SESSIONS = 200
 SCREEN_PACKS = 201
+SCREEN_USAGE = 202
 
 # Image strips keep each message small, so an answer appears progressively
 # and the page's receive buffer stays modest.
@@ -105,7 +107,7 @@ HELP_PAGES = [
 - **var** thinking effort: off, low, high, max
 - **doc** word suggestions on/off: **1-9** picks
   a word, **esc** hides them for this word
-- **menu 7** web search on/off
+- **menu 6** usage limits · **menu 7** web search
 
 **0** next page
 """,
@@ -464,8 +466,9 @@ class PageHost:
         for index, category in enumerate(categories):
             root.append((str(index + 1), category.display, ACT_GOTO,
                          bytes([SCREEN_CATEGORY_BASE + 10 * index])))
-        # 6 is free: it was Chinese input (removed 2026-12-01); the other
-        # numbers stay where the user learned them.
+        # 6 was Chinese input until 2026-12-01; the other numbers stay where
+        # the user learned them.
+        root.append(("6", "Usage", ACT_SEND_STAY, b"usage.show"))
         if self.web is not None and getattr(self.backend, "supports_tools", False):
             state = "on" if self.web_enabled else "off"
             root.append(("7", f"Web search: {state}", ACT_SEND, b"web.toggle"))
@@ -535,6 +538,37 @@ class PageHost:
                       f"session.delete {active.id}".encode("ascii")))
         footer = f"page {page_number + 1}/{pages} · esc = close"
         self._send(OP_SCREEN, self._screen(SCREEN_SESSIONS, "Chats", items, footer, show=True))
+
+    def usage_text(self, now: Optional[float] = None) -> str:
+        now = time.time() if now is None else now
+        state = getattr(self.backend, "usage_state", None)
+        if not callable(state):
+            lines = ["**Usage**", "", "Usage limits show here when NspireAI uses your ChatGPT plan.",
+                     "With an OpenAI API key, see platform.openai.com/usage."]
+        else:
+            try:
+                result = state()
+            except Exception as exc:  # a damaged credential file must not break the menu
+                log.warning("usage state failed (%s)", type(exc).__name__)
+                result = False
+            if result is None:
+                lines = ["**ChatGPT plan usage**", "",
+                         "Not signed in. Sign in with ChatGPT in the NspireAI app on the PC."]
+            elif result is False:
+                lines = ["**ChatGPT plan usage**", "", "Could not read the sign-in on the PC.",
+                         f"Manage usage: {usage.MANAGE_USAGE_URL}"]
+            else:
+                lines = usage.usage_lines(*result, now)
+        return "\n".join(lines) + "\n\n**0** back · **esc** close"
+
+    def send_usage_screen(self) -> None:
+        cfg = self.render.RenderConfig(**{**self.cfg.__dict__, "width": MENU_WIDTH,
+                                          "max_height": MENU_HEIGHT, "font_size": 12})
+        image = self.render.render_markdown(self.usage_text(), cfg)
+        if image.size[1] > MENU_HEIGHT:
+            image = image.crop((0, 0, MENU_WIDTH, MENU_HEIGHT))
+        keys = [self.imagecodec.ScreenKey(key="0", action=ACT_GOTO, arg=bytes([SCREEN_ROOT]))]
+        self._send(OP_SCREEN, self.imagecodec.encode_screen(SCREEN_USAGE, 1, keys, image, bpp=4))
 
     def send_packs_screen(self, page_number: int = 0) -> None:
         packs = self.packs.list()
@@ -664,6 +698,8 @@ class PageHost:
                         self.send_state()
                         self.send_history()
                     self.send_sessions_screen(0)
+                elif name == "usage.show":
+                    self.send_usage_screen()
                 elif name == "web.toggle" and self.web is not None \
                         and getattr(self.backend, "supports_tools", False):
                     if self.set_web(not self.web_enabled):
