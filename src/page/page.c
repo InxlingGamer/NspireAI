@@ -4,7 +4,7 @@
  * (Markdown, LaTeX, CJK) and menus into grayscale images and keeps the
  * sessions; this page shows them, edits one input line and sends requests.
  *
- * Architecture (each piece verified on the handheld, see docs/test-status.md
+ * Architecture (each piece verified on the handheld, see docs/dev/test-status.md
  * 2026-09-28/29):
  *
  * - The page runs in main(), in the OS UI task.  main() re-enables IRQs
@@ -60,7 +60,7 @@
 
 /* ---- CX II CAS private ABI (Ndless IDC map + disassembly) ----
  * Nucleus TCC_Task_Sleep is not in the Ndless maps.  6.2.0.333: found by hand
- * (docs/test-status.md, 2026-09-29).  6.4.0.74: identified in an osdump taken
+ * (docs/dev/test-status.md, 2026-09-29).  6.4.0.74: identified in an osdump taken
  * from the handheld on 2026-10-23 (scripts/analyze-osdump.py: called by
  * usbd_delay_ms, Check_Stack/Protect, suspend(current, NU_SLEEP_SUSPEND),
  * tail call to Unprotect; TCC_Suspend_Task and TCC_Resume_Task follow).
@@ -212,6 +212,12 @@ static void callback_copy(void *dst, const void *src, uint32_t len) {
 #define LINK_QUIET_SECONDS 6
 #define START_DELAY_FRAMES 50 /* ~1.5 s before the NavNet service is registered */
 #define ANSWER_TIMEOUT_SECONDS 240 /* > the bridge's API timeout, thinking included */
+/* Fork: left open and idle, the handheld froze inside OS calls after 73 min
+ * on 6.4.0.74 (and 2 h 06 earlier; docs/dev/test-status.md, 2026-12-04).
+ * The page closes itself, through the same exit as Esc, after this long
+ * without a key press or a pending answer, and warns a minute before. */
+#define IDLE_CLOSE_SECONDS (20 * 60)
+#define IDLE_WARN_SECONDS 60
 
 /* ---- display ---- */
 #define W 320
@@ -1052,6 +1058,8 @@ static int wc_seen_cursor = -1;
 static char wc_word[COMP_CAP];
 static int waiting;
 static uint32_t waiting_since;
+static uint32_t idle_since; /* RTC second of the last key press or answer */
+static int idle_warned;
 static uint32_t awaited_id;
 static uint32_t next_id = 2;
 /* Thinking effort, cycled with the Var key and sent as a "#think:<level> "
@@ -1769,6 +1777,7 @@ static void overlay_key(int ch) {
 
 /* Returns 0 when the page should close. */
 static int handle_event(int ev) {
+    idle_since = RTC_SECONDS;
     if (overlay) {
         if (ev == EV_ESC || ev == EV_MENU) {
             overlay = 0;
@@ -1883,6 +1892,7 @@ static int poll_keys(void) {
         int ev = inject_event(inject_q[inject_tail]);
         inject_tail = (inject_tail + 1) % (int)sizeof(inject_q);
         if (ev && !handle_event(ev)) stay = 0;
+        wc_update();
     }
 
     USTEP(31);
@@ -2274,6 +2284,7 @@ int main(void) {
     }
     lut_init();
     uint32_t boot = RTC_SECONDS;
+    idle_since = boot;
     conversation_id = (uint16_t)(boot | 1u);
     next_id = (boot & 0xFFFFu) << 12 | 2u;
 
@@ -2353,6 +2364,21 @@ int main(void) {
         STEP(4);
         int stay = poll_keys();
         wc_update();
+        {
+            uint32_t now = RTC_SECONDS;
+            if (waiting || matrix_any_pressed()) idle_since = now;
+            int32_t idle = (int32_t)(now - idle_since);
+            if (idle < IDLE_CLOSE_SECONDS - IDLE_WARN_SECONDS) {
+                idle_warned = 0;
+            } else if (idle >= IDLE_CLOSE_SECONDS) {
+                info("Closed after 20 minutes without use.");
+                stay = 0;
+            } else if (!idle_warned) {
+                idle_warned = 1;
+                info("Idle: closing in 1 minute. Press a key to stay.");
+                dirty = 1;
+            }
+        }
         if (link_up && wc_len > 0 && ime_rev != ime_sent_rev && !tx[TX_IME].pending) {
             ime_sent_rev = ime_rev;
             ime_req[0] = 0x80; /* English */

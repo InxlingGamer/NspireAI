@@ -12,6 +12,7 @@ This file follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The calculator page closes itself after 20 minutes without use, with a warning a minute before. Left open and idle for about an hour, the calculator could freeze.
 - Use wordfreq for the English word suggestions base.
 - Harden chat isolation, request limits and release build checks.
 

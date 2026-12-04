@@ -29,6 +29,8 @@ If Windows says **Windows protected your PC**, make sure the ZIP came from the p
 
 ## Frozen calculator
 
+Left open and idle for about an hour or more, the page can freeze the calculator. The page now closes itself after 20 minutes without use. Close it with **Esc** when you are done.
+
 Press the reset button on the back. When the calculator restarts, open **Home → My Documents → ndless** and run `ndless_installer_4.5.5-6.2.0-6.4.0` again. See [reset and recovery](INSTALL.md#reset-and-recovery).
 
 ## Document Sent dialogs

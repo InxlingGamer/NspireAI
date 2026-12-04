@@ -61,6 +61,10 @@ Answers can be longer than the screen. Use the arrow keys to scroll through the 
 
 With ChatGPT sign-in, use **Menu → 7** on the calculator while the bridge is running. When the bridge is stopped, use **Web search** in Windows **Settings**. The menu shows whether search is on or off. With search on, the model can search the web or fetch public pages if needed. With search off, the next request uses the chat and any selected pack without web tools. Web tools are unavailable in the desktop API key mode. [Privacy details](PRIVACY.md)
 
+## Closing when idle
+
+The page closes itself after 20 minutes without a key press or a pending answer. A minute before, it shows **Idle: closing in 1 minute**. Press any key to keep it open. Your chats stay on the PC, so open `nspire_ai` again to continue. The calculator can freeze when the page stays open and idle for about an hour, so close the page with **Esc** when you are done.
+
 ## Title bar
 
 The left side shows the chat number and title once the bridge loads the chat.
