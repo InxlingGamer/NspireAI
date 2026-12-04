@@ -118,7 +118,7 @@ class FakeProcess:
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name) / "home"
+        self.home = Path(self.tmp.name).resolve() / "home"  # CI temp dirs can be 8.3 short paths
         self.home.mkdir()
         self.win = FakeWinapi()
         self.replies = []           # control replies, consumed in order; last one repeats
